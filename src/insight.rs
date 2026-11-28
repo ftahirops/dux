@@ -520,7 +520,8 @@ pub fn projects(tree: &Tree) -> Vec<Project> {
             "/.pyenv/",
         ]
         .iter()
-        .any(|c| format!("{path}/").contains(c));
+        .any(|c| format!("{path}/").contains(c))
+            || in_home_dot_dir(path);
         if in_cache {
             return;
         }
@@ -639,6 +640,22 @@ pub(crate) fn git_config_lines(text: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// A hidden folder in a home (~/.opencode, ~/.vscode-server...) belongs to an
+/// app: its node_modules are the app's own plugins, not a project's output.
+fn in_home_dot_dir(path: &str) -> bool {
+    let rest = if let Some(r) = path.strip_prefix("/root/") {
+        r
+    } else if let Some(r) = path.strip_prefix("/home/") {
+        match r.split_once('/') {
+            Some((_, r)) => r,
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+    rest.starts_with('.')
 }
 
 pub fn fill_details(p: &mut Project) {
@@ -902,6 +919,15 @@ pub fn describe(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_folders_in_a_home_are_not_projects() {
+        assert!(in_home_dot_dir("/root/.opencode"));
+        assert!(in_home_dot_dir("/home/vpn/.opencode/x"));
+        assert!(!in_home_dot_dir("/home/vpn/velrix-repo/client"));
+        assert!(!in_home_dot_dir("/home/vpn"));
+        assert!(!in_home_dot_dir("/srv/.app"));
+    }
 
     #[test]
     fn generic_build_names_count_only_next_to_their_project_file() {

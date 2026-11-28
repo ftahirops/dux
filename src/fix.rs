@@ -10,6 +10,9 @@
 use crate::cleanup::{Action, Item};
 use std::io::{BufRead, IsTerminal, Write};
 
+/// Fixes smaller than this are listed only with --details.
+const SMALL: u64 = 1 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Safety {
     /// Rebuilds itself or is an old copy: no real data is lost.
@@ -73,6 +76,9 @@ pub struct FixArgs {
     /// List the fixes but never ask or apply
     #[arg(long, hide = true)]
     pub no_fix: bool,
+    /// Show why and how to undo each fix, and the items under 1 MiB
+    #[arg(long)]
+    pub details: bool,
 }
 
 pub fn suggestion(
@@ -321,6 +327,27 @@ pub fn offer(title: &str, mut s: Vec<Suggestion>, args: &FixArgs) -> anyhow::Res
         }
         return Ok(0);
     }
+    // Short by default: items under 1 MiB are left out (and cannot be
+    // picked) unless --details is given.
+    let mut small = (0usize, 0u64);
+    if !args.details {
+        s.retain(|x| {
+            let keep = x.frees >= SMALL || x.title.starts_with("[never touch]");
+            if !keep {
+                small.0 += 1;
+                small.1 += x.frees;
+            }
+            keep
+        });
+        if s.is_empty() {
+            println!(
+                "\nFixes: only {} small items ({}) for {title}; --details shows them.",
+                small.0,
+                h(small.1)
+            );
+            return Ok(0);
+        }
+    }
     // By category (biggest category first), then biggest first (spec A6.25).
     let mut cat_total: std::collections::HashMap<&str, u64> = Default::default();
     for x in &s {
@@ -367,28 +394,64 @@ pub fn offer(title: &str, mut s: Vec<Suggestion>, args: &FixArgs) -> anyhow::Res
         h(t[1]),
         h(t[2])
     );
+    let c = crate::util::Colors::detect();
     let mut last_group = "";
     for (i, x) in s.iter().enumerate() {
         if group(x) != last_group {
             last_group = group(x);
             println!(
-                "\n  {last_group} ({})",
+                "\n  {}{last_group}{} ({})",
+                c.bold,
+                c.reset,
                 h(cat_total.get(last_group).copied().unwrap_or(0))
             );
+            // One explanation for the whole category when its items share it.
+            let mut same = s.iter().filter(|y| group(y) == last_group);
+            let first = same.next().unwrap_or(x);
+            if !args.details && same.all(|y| y.why == first.why) {
+                println!(
+                    "       {}{}  Undo: {}{}",
+                    c.dim, first.why, first.undo, c.reset
+                );
+            }
         }
+        let col = match x.safety {
+            Safety::Safe => c.green,
+            Safety::Caution => c.yellow,
+            Safety::Risky => c.red,
+        };
         println!(
-            "  {:>3}. {:<7} {:>10}  {}",
+            "  {:>3}. {col}{:<7}{} {:>10}  {}",
             i + 1,
             x.safety.label(),
+            c.reset,
             h(x.frees),
             x.title
         );
-        println!("                          {}  Undo: {}", x.why, x.undo);
+        if args.details {
+            println!("                          {}  Undo: {}", x.why, x.undo);
+        } else if x.safety == Safety::Risky {
+            println!("                          {}!! {}{}", c.red, x.why, c.reset);
+        }
         if x.item.is_none() {
             if let Some(m) = &x.manual {
                 println!("                          by hand: {m}");
             }
         }
+    }
+    if small.0 > 0 {
+        println!(
+            "\n  {}+{} small items ({}) not shown; --details lists them with why and undo.{}",
+            c.dim,
+            small.0,
+            h(small.1),
+            c.reset
+        );
+    } else if !args.details {
+        println!(
+            "\n  {}--details shows why and undo for each item.{}",
+            c.dim, c.reset
+        );
     }
     let picked: Vec<usize> = if let Some(list) = &args.select {
         choose(list, &s).map_err(|e| anyhow::anyhow!(e))?
@@ -661,6 +724,7 @@ mod tests {
         assert_eq!(offer("test", sample(), &no).unwrap(), 0);
         let risky = FixArgs {
             select: Some("4".into()),
+            details: true,
             ..FixArgs::default()
         };
         assert!(
