@@ -231,8 +231,11 @@ fn has_program(name: &str) -> bool {
 }
 
 fn dir_bytes(dir: &Path) -> u64 {
+    // A hard-linked file takes its space once, like du counts it.
+    let mut seen = std::collections::HashSet::new();
     files_under(dir, 8)
         .iter()
+        .filter(|(_, m)| m.nlink() < 2 || seen.insert((m.dev(), m.ino())))
         .map(|(_, m)| m.blocks() * 512)
         .sum()
 }
