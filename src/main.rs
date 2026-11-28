@@ -1145,9 +1145,8 @@ fn real_main() -> Result<()> {
                 };
                 cleanup::plan(&opts).into_iter().map(fix::assess).collect()
             } else {
-                gather::gather("/", 4, None).fixes
+                gather::gather_with("/", 4, None, stale_days).fixes
             };
-            let _ = stale_days;
             if let Some(l) = level {
                 // Items carry the cleanup level they belong to; hand-only
                 // explanations stay visible at every level.

@@ -192,6 +192,16 @@ pub fn log_fixes(logs: &[LogFile], journal: Option<u64>) -> Vec<Suggestion> {
 
 /// Gather everything. `progress` counts walked entries for display.
 pub fn gather(root: &str, threads: usize, progress: Option<Arc<AtomicU64>>) -> Gathered {
+    gather_with(root, threads, progress, 10)
+}
+
+/// `gather`, offering build output of projects idle `stale_days` or more.
+pub fn gather_with(
+    root: &str,
+    threads: usize,
+    progress: Option<Arc<AtomicU64>>,
+    stale_days: u64,
+) -> Gathered {
     let mut g = Gathered {
         at: crate::util::now_secs(),
         disks: disks(),
@@ -280,13 +290,13 @@ pub fn gather(root: &str, threads: usize, progress: Option<Arc<AtomicU64>>) -> G
         .cloned()
         .collect();
     fixes.extend(
-        insight::pp_plan(&idle, 10, g.at)
+        insight::pp_plan(&idle, stale_days, g.at)
             .into_iter()
             .map(|i| fix::assess(i).with_category(crate::catalog::PROJECTS)),
     );
     let idle10: Vec<insight::Project> = idle
         .iter()
-        .filter(|p| g.at - p.last_activity >= 10 * 86_400)
+        .filter(|p| g.at - p.last_activity >= stale_days as i64 * 86_400)
         .cloned()
         .collect();
     if let Some(t) = &g.tree {

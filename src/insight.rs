@@ -819,8 +819,9 @@ pub fn apps(tree: &Tree) -> Vec<(String, String, u64, i64)> {
 /// Does a `pp_plan` title say the project has been idle at least `days`?
 pub fn idle_at_least(title: &str, days: u64) -> bool {
     title
-        .split("(idle ")
-        .nth(1)
+        .rsplit("idle ")
+        .next()
+        .filter(|_| title.contains("idle "))
         .and_then(|s| s.split(' ').next())
         .and_then(|n| n.parse::<u64>().ok())
         .is_some_and(|n| n >= days)
@@ -919,6 +920,14 @@ pub fn describe(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_days_are_read_from_the_title() {
+        let t = "/p/build (build output, project p idle 111 days)";
+        assert!(idle_at_least(t, 30));
+        assert!(!idle_at_least(t, 200));
+        assert!(!idle_at_least("/p/build (build output)", 0));
+    }
 
     #[test]
     fn app_folders_in_a_home_are_not_projects() {

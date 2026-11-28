@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 (unreleased, on branch dev/spec-1.0)
+## 1.0.0 (2026-11-28)
 
 Built to the approved specification, docs/SPEC.md. License: PolyForm
 Noncommercial 1.0.0 from this version on; v0.8.4 and earlier stay MIT.
@@ -18,6 +18,16 @@ Noncommercial 1.0.0 from this version on; v0.8.4 and earlier stay MIT.
 - Web: read-only dashboard, /api/v1, /metrics, OpenAPI file.
 - Packages: .deb, .rpm, static binary, install script with checksum checks.
 - Security: file actions never follow a swapped symlink or hard link.
+- Instant start from the last scan; live progress on every walk.
+- Doctor redesigned: usage bar, top 5 folders, top 10 space users with what
+  `dux fix` frees there; inodes, deleted-open files and writers only when
+  there is a problem.
+- One Cleanup list for the UI, web, `dux fix`, doctor and the API, grouped by
+  category; `dux fix --dry-run` checks every item; `--details` for why/undo.
+- Only verified commands in hints; Docker images judged by arrival time;
+  generic build folders need their project file; app folders in a home are
+  not projects; hard links counted once; `--stale-days` honoured.
+- x86_64 only in this release; arm64 follows.
 - Removed: the 0.6 per-file index and 16 commands (walk, cleanup, tunnel, ...),
   `--allow-actions`, the browse delete key.
 

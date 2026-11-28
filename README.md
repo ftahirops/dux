@@ -7,13 +7,13 @@ cleanup that frees the space, rated SAFE, CAUTION or RISKY.
 ```
 dux                 terminal UI: Disk usage, Activity, Usage by group, Cleanup, History
 dux setup           guided setup: alerts (with a test), thresholds, never-touch, automatic cleanup
-dux doctor /        disk health report, ending with the fixes
+dux doctor /        health report: usage, top folders, known space users, what dux fix frees
 dux where /var      where the space is under any folder, and what grew
 dux biggest         biggest files and folders (-n 30, --files, --folders, -l)
 dux logs            every log by owner, size, growth and writer
 dux docker          Docker and Podman: stacks, images, containers, volumes, inside a container
 dux projects        projects and apps: source, build output, caches, git
-dux fix             every cleanup suggestion, rated; pick and apply (--level 1-3)
+dux fix             every cleanup suggestion, rated; pick and apply (--dry-run, --details)
 dux leaks           deleted files still held open: space you cannot see
 dux io              live disk I/O: who writes and reads which files
 dux web             read-only web dashboard, JSON API and Prometheus metrics
@@ -23,14 +23,44 @@ dux actions off     emergency brake: dux refuses every change until `dux actions
 dux never-touch     paths dux must never change: add, remove, list
 ```
 
-Reports are short by default; switches show more. Nothing changes on disk
-unless you ask (`--fix`, `dux fix`, the Cleanup view) or approve automatic
-cleanup. Every read command takes `--json`.
+Reports are short by default; switches show more. Every walk shows live
+progress. Nothing changes on disk unless you ask (`--fix`, `dux fix`, the
+Cleanup view) or approve automatic cleanup. Every read command takes `--json`.
 
-> **Status: 1.0.0 release candidate** on branch `dev/spec-1.0`, built to the
-> approved specification [docs/SPEC.md](docs/SPEC.md). The 1.0 gate (a 72-hour
-> soak on the final build and arm64 testing) is still open. The latest release
-> is [v0.8.4](https://github.com/ftahirops/dux/releases/tag/v0.8.4).
+> **Release 1.0.0**, built to the approved specification
+> [docs/SPEC.md](docs/SPEC.md). This release ships for x86_64 (`.deb`, `.rpm`,
+> static binary); arm64 packages follow in a later release.
+
+## What is new in 1.0
+
+- **Instant start:** `dux` opens at once from the last scan (marked read-only
+  with its age) while a fresh scan runs; disk usage, Activity, Docker and
+  History work straight away.
+- **Live progress** on every command that walks the disk (`doctor`,
+  `biggest`, `logs`, `projects`, `fix`, `docker`, `auto`).
+- **A clear doctor:** a usage bar, the 5 biggest folders, the 10 biggest known
+  space users, and for each one what `dux fix` can free there. Inodes, deleted
+  files still open, and writers appear only when there is a problem.
+- **One Cleanup list** shared by the UI, the web dashboard, `dux fix`,
+  `dux doctor` and `/api/v1/fixes`, grouped by category (tool caches, project
+  build output, logs, leftover files, Docker...).
+- **Every suggestion is checked:** `dux fix --dry-run` runs all safety checks
+  and the tool's own dry run where it has one (`go clean -n`), and says what
+  would run or be refused, with the size counted like `du`. Advice printed by
+  `doctor`, alerts and `where` only names commands that do what they say.
+- **Short fix list:** one line per fix; `--details` adds why and undo for each
+  item, plus items under 1 MiB.
+- **Safer detection:** generic build names (`dist`, `build`, `bin`, `out`...)
+  count only next to their project file and only when git does not track
+  them; home folders, tool caches and app folders in a home (`~/.opencode`...)
+  are never projects; old Playwright/Puppeteer browser builds are offered, the
+  newest kept.
+- **Docker:** unused images are judged by when they arrived on this host;
+  only anonymous volumes 30+ days old are offered; images and volumes are
+  grouped in use / unused.
+- **Full warnings:** RISKY items (such as a `.pulumi` state folder) print the
+  full warning and need a typed confirmation; removing the package warns
+  first.
 
 ## Install
 
@@ -94,6 +124,15 @@ cleaned:
 | CAUTION | recoverable | big active logs emptied in place (last 10 MiB kept aside), unused images, idle projects' build output |
 | RISKY | can lose data; needs a typed confirmation | unused volumes, stopped containers, a biggest file |
 
+Check before changing anything:
+
+```
+sudo dux fix --dry-run         # every check runs, nothing changes
+dux fix --details              # why and undo for each item
+dux fix --level 2              # only journal and logs
+dux fix --stale-days 30        # only projects idle 30+ days
+```
+
 Security, database, mail and kernel logs are protected. dux never touches a
 never-touch path, never crosses into another filesystem, and never follows a
 symlink while deleting.
@@ -115,12 +154,13 @@ emptied stay watched; if one grows back fast, dux alerts and names the writer.
 
 ## Terminal UI
 
-`dux` opens five views:
+`dux` opens five views, instantly from the last scan while a new one runs:
 
 1. **Disk usage**: folder browser, biggest first, with a disk selector. Read-only.
 2. **Activity**: disk I/O now and who writes.
 3. **Usage by group**: Docker, Projects, Services, Logs.
-4. **Cleanup**: everything cleanable, summed per group.
+4. **Cleanup**: everything cleanable, folded by category (Enter opens one,
+   Space picks, F9 applies after a confirmation that shows every warning).
 5. **History**: every action dux took.
 
 The key bar is htop-style (F1 help, F5 rescan, F10 quit) and clickable. Mouse
@@ -145,7 +185,7 @@ dux web --listen 127.0.0.1:8099        # prints the URL with its access token
 
 ## Platforms
 
-Linux on x86_64 and arm64. Tested on ext4, xfs, btrfs, vfat, tmpfs,
+Linux on x86_64 (arm64 packages in a later release). Tested on ext4, xfs, btrfs, vfat, tmpfs,
 overlayfs, NFS and bind mounts. A dead network mount never hangs dux. The
 sentinel runs at the lowest CPU and I/O priority.
 
