@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.1.0 (unreleased, on branch dev/spec-1.0)
+
+Spec section 4.8 (owner decision 2026-11-29).
+
+- Faster detection: free space sampled every 2 s; a disk that would be full
+  within 10 minutes is judged at once (a test fill was alerted within 1 s);
+  a level reached and left between judgements is alerted as a spike.
+- The journal is followed for "No space left on device", quota and
+  filesystem errors, named by unit; dux ignores its own lines.
+- Writers per unit remembered for 10 minutes, so a job that exited is named.
+- Deleted-but-open files are named in alerts, each file once.
+- Rescan where it grows: the folder of the fastest-growing open file is
+  walked alone and patched into the snapshot; 1 GiB of growth since the last
+  full walk alerts with the folder and writer (`growing:<folder>`).
+- The snapshot is the cache: v2 adds owners, project markers and the files
+  reports need; `analyze`, `doctor`, `fix`, `biggest`, `logs`, `projects`,
+  the UI at start and `dux web` read it instead of walking (`fix --json`
+  58 s -> 7 s on 3.6 M files); `--fresh` walks now.
+- `dux analyze --json`: one versioned document (`dux.analyze/1`) for
+  platforms; `--json` now works for `where`, `doctor`, `actions`, `auto`,
+  `never-touch list`.
+- Memory: sentinel peak 150 MB -> 80 MB, idle 75 MB -> 8 MB.
+- Fixed: the sentinel's sandbox hid /tmp, /var/tmp and /usr/lib/modules from
+  its walks (PrivateTmp, ProtectKernelModules removed; a warning if a folder
+  is hidden); the walk filter no longer allocates for every file.
+
 ## 1.0.0 (2026-11-28)
 
 Built to the approved specification, docs/SPEC.md. License: PolyForm

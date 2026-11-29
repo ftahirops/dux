@@ -174,7 +174,7 @@ writer that exits is never named; and every report walks the disk again.
 | RT-7 MUST | Rescan where it grows: while a disk grows fast, the folders holding the files being written are re-walked alone (seconds) and patched into the snapshot, at most once per minute per folder |
 | CACHE-1 MUST | Snapshot format v2 adds bytes and files per owner (uid), project markers per folder, and the log files found; v1 snapshots are still read |
 | CACHE-2 MUST | `dux analyze [PATH] --json` returns one versioned document (`"schema": "dux.analyze/1"`, see docs/INTEGRATION.md) from the snapshot without walking: disks, the N biggest folders at any depth, the N folders with most files, biggest files, owners, deleted-open files, known space users, the Cleanup list. Fields are only added under that schema, never renamed or removed |
-| CACHE-3 MUST | Reports and the web dashboard read the snapshot when it is younger than a max age (default 1 h) and say its age; `--fresh` walks now. Items a report offers for cleanup are re-checked at their real paths before being listed or applied (SAFE-5) |
+| CACHE-3 MUST | Reports and the web dashboard read the snapshot when it is younger than a max age (75 min: the 1 h walk interval plus the walk) and say its age; `--fresh` walks now. Items a report offers for cleanup are re-checked at their real paths before being listed or applied (SAFE-5) |
 | CACHE-4 MUST | `--json` works on every read command, including `where`, `doctor` (the analyze document), `actions`, `auto` and `never-touch list` (OUT-5) |
 | CACHE-5 SHOULD | `dux web` no longer walks on its own timer when the sentinel's snapshot is fresh |
 

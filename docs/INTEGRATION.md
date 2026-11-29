@@ -1,13 +1,15 @@
-# dux 1.0.0: integration specification for xgenstack
+# dux 1.0 / 1.1: integration specification for xgenstack
 
-This document describes what dux **1.0.0** provides today, so that xgenstack
-(or any other platform) can use it as a disk-analysis backend. Every command,
-field and figure below was checked against the released binary on 2026-11-29
+This document describes what dux **1.0.0** provides, plus the 1.1 work
+(snapshot as cache, `dux analyze`, faster detection) built on branch
+`dev/spec-1.0` and not yet released, so that xgenstack (or any other
+platform) can use it as a disk-analysis backend. Every command, field and
+figure below was checked by running it on 2026-11-29
 (vps1, Ubuntu 24.04, 185 GiB root, 3.7 M files, 12 CPUs).
 
 Labels used:
 
-- **BUILT**: in the 1.0.0 release, checked by running it.
+- **BUILT**: built and checked by running it (1.0.0 release, or 1.1 on the branch where marked).
 - **GAP**: missing or wrong in 1.0.0; do not rely on it.
 - **PROPOSED**: designed, not built, waiting for the owner's approval.
 
@@ -95,16 +97,20 @@ and `dux: <word> is not a folder or a dux command`.
 
 What a 0.6 integration ran, and the 1.0 replacement:
 
-| 0.6 call | 1.0 replacement | Notes |
+What a 0.6 integration ran, and the replacement. Everything in the 0.6 list
+is covered by **one** call since the snapshot-cache work (section 10):
+`dux analyze / --json`.
+
+| 0.6 call | Replacement | Notes |
 | --- | --- | --- |
-| `dux status` (df, inodes, last scan) | `dux sentinel --once --json`, or `/api/v1/disks` | per mount: size, used, avail, %, inodes. Last snapshot time: `/api/v1/health` or `history/folders` |
-| `dux scan / --one-file-system --quiet` | none needed | no index to build. The sentinel snapshots each disk every hour (`attribution.every`) and on growth |
-| `dux top / --dirs --limit N` | `dux biggest --json -n N --folders` | **GAP:** only folders one and two levels down, not N at any depth |
-| `dux top PATH --dirs` (children of PATH) | `/api/v1/folders?path=PATH&n=N` (needs `dux web`) | children with bytes and entries. **GAP:** no CLI JSON (`where --json` prints text) |
-| `dux top / --files --limit N` | `dux biggest --json -n N --files --min 1M` | size, apparent size, mtime, owner, what it is |
-| `dux top / --inodes` | `/api/v1/folders` `entries` per child | **GAP:** no "folders with most files" list |
-| `dux by-owner` | none | **GAP:** no per-owner totals in 1.0 |
-| `dux deleted-open` | `dux leaks --json` | field `size` (bytes), not `bytes` |
+| `dux status` (df, inodes, last scan) | `analyze` `disks`, `snapshot_at`; or `dux sentinel --once --json` | per mount: size, used, avail, %, inodes |
+| `dux scan / --one-file-system --quiet` | none needed | no index. The sentinel walks each disk hourly (`attribution.every`), on growth, and rescans growing folders |
+| `dux top / --dirs --limit N` | `analyze --folders N` → `folders` | the N biggest folders at **any depth** (default 8000) |
+| `dux top PATH --dirs` (children of PATH) | `dux where PATH --json` or `dux analyze PATH` | from the snapshot, no walk |
+| `dux top / --files --limit N` | `analyze --files N` → `files` | files of 50 MiB and more, with uid and owner |
+| `dux top / --inodes` | `analyze --inode-folders N` → `inode_folders` | `entries` (cumulative) and `own_files` (directly inside) |
+| `dux by-owner` | `analyze` → `owners` | `uid` (numeric) and `owner` (name or null), bytes, files; whole disk only |
+| `dux deleted-open` | `analyze` → `deleted_open`, or `dux leaks --json` | field `size` (bytes) |
 | `dux daemon --alert-exec …` | `dux-sentinel` + `[alerts] webhook_url` | JSON webhook, see section 6 |
 
 ---
@@ -127,25 +133,29 @@ and similar.
 a terminal, so captured output has no spinner. Colours are off when output is
 not a terminal or `NO_COLOR` is set.
 
-**Times below** were measured on vps1 (3.7 M files on `/`, warm cache). The
-cost of a walk grows with the number of files, not with their size.
+**Times below** were measured on vps1 (3.3–3.7 M files on `/`, warm cache).
+Since 1.1, reports use the sentinel's snapshot when it is younger than 75
+minutes and say so ("from the snapshot of 12m ago"); `--fresh` (any command)
+walks now. Every file a report lists is re-checked on disk first. The cost of
+a walk grows with the number of files, not with their size.
 
 | Command | Purpose | `--json` | Time / peak memory |
 | --- | --- | --- | --- |
 | `dux` / `dux ui [PATH]` | terminal UI | no | n/a |
 | `dux sentinel --once` | df-style check of every disk; alerts on thresholds | **yes** | < 1 s |
-| `dux where [PATH] [--top N]` | folders and growth from the last snapshot (instant) | **GAP: prints text** | 0.15 s / 147 MB |
-| `dux biggest [-n N] [--files\|--folders] [--min SIZE] [-l]` | biggest files and folders (walks) | yes | 12 s / 81 MB |
-| `dux logs [-n N] [--min SIZE] [--sample S] [-l]` | every log: size, growth/min, writer, service, container | yes | 16 s / 81 MB |
+| `dux analyze [PATH] [--folders N] [--inode-folders N] [--files N]` | the `dux.analyze/1` document (section 4) | always JSON | 5.7 s / 84 MB (snapshot) |
+| `dux where [PATH] [--top N]` | folders and growth from the last snapshot (instant) | yes | 0.6 s |
+| `dux biggest [-n N] [--files\|--folders] [--min SIZE] [-l]` | biggest files and folders | yes | 0.2 s / 79 MB (snapshot); 12 s walking |
+| `dux logs [-n N] [--min SIZE] [--sample S] [-l]` | every log: size, growth/min, writer, service, container | yes | 3.2 s (3 s is the growth sample) / 79 MB |
 | `dux docker [--top N] [--big-log SIZE]` | Docker/Podman: stacks, images, containers, volumes, build cache | yes | 2 s / 44 MB |
-| `dux projects [-n N] [--stale-days D]` | projects and apps: source, build output, git | yes | ~15 s |
+| `dux projects [-n N] [--stale-days D]` | projects and apps: source, build output, git | yes | 2.9 s (snapshot) |
 | `dux leaks` | deleted files still held open | yes | 0.02 s |
 | `dux io [--interval S] [--count N] [--top N]` | live I/O per disk, process and file | yes | interval × count |
-| `dux fix [--level 1-3] [--stale-days D] [--quick]` | the checked Cleanup list | yes | 58 s / 116 MB |
-| `dux doctor [PATH]` | health report: usage, top folders, space users, fixes | **GAP: prints text** | ~55 s |
-| `dux never-touch add\|remove\|list` | manage the never-touch list | **GAP: list prints text** | instant |
-| `dux actions on\|off` | emergency brake for every change | **GAP: prints text** | instant |
-| `dux auto` | automatic-cleanup state | **GAP: prints text** | instant |
+| `dux fix [--level 1-3] [--stale-days D] [--quick]` | the checked Cleanup list | yes | 6.9 s / 81 MB (snapshot); 58 s walking |
+| `dux doctor [PATH]` | health report: usage, top folders, space users, fixes | yes (= `analyze`) | 7.8 s (snapshot) |
+| `dux never-touch add\|remove\|list` | manage the never-touch list | `list`: `{file, paths}` | instant |
+| `dux actions on\|off` | emergency brake for every change | status: `{actions_allowed, kill_switch}` | instant |
+| `dux auto` | automatic-cleanup state | `{enabled, start_pct, stop_pct, approved, folders, announced, kept, watched}` | instant |
 | `dux setup [--print-example]` | guided setup / print the example config | no | n/a |
 | `dux notify-test [--severity S]` | test alert on every channel | no | n/a |
 | `dux web [--listen A] [--token T] [--refresh S]` | read-only dashboard, API, metrics | n/a | one walk per refresh |
@@ -309,8 +319,33 @@ dux web --listen 127.0.0.1:8099 [--token T] [--refresh 300]
 
 ## 6. Sentinel and alerts (BUILT)
 
-`dux-sentinel.service` checks each disk every 60 s, and every 5 s once a
-disk is past its warning level. It runs at the lowest CPU and I/O priority.
+`dux-sentinel.service` judges each disk every 60 s, and every 5 s once a
+disk is past its warning level. Since 1.1 it also samples free space every
+2 s (about 1 µs per disk), judges a disk at once when it would be full
+within 10 minutes, and remembers the peak between two judgements. It runs at
+the lowest CPU and I/O priority.
+
+**Faster detection (1.1):**
+- **Fast fill:** measured on a test disk, a fill to 96 % was alerted within
+  1 s (1.0: up to 60 s later).
+- **Spike:** a level reached and left between two judgements is alerted once
+  as a spike (`spike:<mount>`), with how much was written and freed.
+- **Write failures from the journal:** "No space left on device", "Disk
+  quota exceeded" and filesystem errors (EXT4, XFS, BTRFS, remount
+  read-only), named by systemd unit or program, at most once per unit per
+  10 minutes with a repeat count. dux ignores its own log lines. Without
+  journald, kernel messages from /dev/kmsg.
+- **Writers per unit** from cgroup `io.stat`: every 60 s, every 2 s while a
+  disk is hot; each unit's writes are remembered for 10 minutes, so a cron
+  job that already exited is still named ("(exited or idle)").
+- **Deleted-but-open files** are named in the alert (each file once, with
+  the processes holding it) when no folder explains the growth or the walk
+  total is well below used space.
+- **Rescan where it grows:** while a disk grows 1 MiB/s or faster (or would
+  be full within 10 minutes), the folder of the fastest-growing open file is
+  walked on its own (at most once a minute per folder) and patched into the
+  snapshot. If it grew by 1 GiB or more since the snapshot, an alert names
+  the folder and its writer: key `growing:<folder>`.
 
 **Levels:**
 - **Space:** warning 85 %, critical 95 %.
@@ -342,14 +377,24 @@ space went, what grew and who writes it.
 - **`severity`:** `info`, `warning`, `critical` or `recovered`.
 - **`key`:** stays the same for one condition, so a platform can group alerts
   by it: `space:<mount>`, `inodes:<mount>`, `fill:<mount>`, `burst:<mount>`,
-  `readonly:<mount>`, `unresponsive:<mount>`, `auto:readonly`.
+  `readonly:<mount>`, `unresponsive:<mount>`, `auto:readonly`,
+  `where:<mount>` (folder attribution), and since 1.1 `spike:<mount>`,
+  `growing:<folder>`, `enospc:<unit>`, `quota:<unit>`, `fserror:<unit>`.
 - **Lowest severity sent:** set by `min_push` (default `warning`).
 - **Rate limit:** `max_per_hour` (30); extra alerts are summarised.
 
-**Folder snapshots:** each disk is walked hourly, and also when it grew by
-1 GiB, but never more often than every 10 minutes. The last two snapshots are
-kept. `dux where` and `/api/v1/history/folders` read them; `/api/v1/health`
-says whether the sentinel is alive.
+**Folder snapshots:** each disk is walked hourly (`attribution.every`), and
+also when it grew by 1 GiB, but never more often than every 10 minutes. The
+last two snapshots are kept. Since 1.1 a snapshot (format v2) also holds the
+owners, project markers and the files reports need, and reports read it
+instead of walking (section 10). `/api/v1/health` says whether the sentinel
+is alive.
+
+**Sandbox note (fixed in 1.1):** the 1.0 unit had `PrivateTmp` and
+`ProtectKernelModules`, which mount empty folders over `/tmp`, `/var/tmp`
+and `/usr/lib/modules` inside the service, so its walks missed them (about
+15 GB on vps1). Both are removed; the sentinel logs a warning at start if any
+folder is hidden from it.
 
 ---
 
@@ -405,51 +450,74 @@ last good settings stay in force.
 
 ---
 
-## 9. Known gaps in 1.0.0
+## 9. Known gaps (1.1)
 
-1. **`--json` ignored:** `where`, `doctor`, `never-touch list`, `actions` and
-   `auto` print text even with `--json`.
-2. **No single-walk analysis:** `biggest`, `logs`, `projects` and `fix` each
-   walk the disk separately (12–58 s each on 3.7 M files). A platform that
-   needs all of them pays for several walks.
-3. **No deep folder list from the CLI:** there is no list of the N biggest
-   folders at any depth, and no list of the folders with the most files.
-   `/api/v1/folders` gives the children of one path, from the web scan.
-4. **No per-owner (uid) totals.**
-5. **No log content analysis:** dux shows which log grows, how fast and who
-   writes it, but does not read what the lines say.
-6. **No arm64 packages, and no signature on `SHA256SUMS`.**
-7. **72-hour soak not repeated** on the final 1.0.0 build.
+1. **Not released yet:** the 1.1 work is on branch `dev/spec-1.0`; the
+   release (version, files, checksums) is waiting for the owner.
+2. **No arm64 packages, and no signature on `SHA256SUMS`.**
+3. **No log content analysis:** dux shows which log grows, how fast and who
+   writes it, but does not read what the lines say (proposal in 10.3).
+4. **Owners are known for a whole disk only**, not for a sub-folder.
+5. **A snapshot is up to ~75 minutes old** between walks, except folders the
+   rescan patched; every answer says its age, and `--fresh` walks now.
+6. **72-hour soak not repeated** on the final build.
 
 ---
 
-## 10. Proposed (not built; needs the owner's approval)
+## 10. Built in 1.1: snapshot as cache, `dux analyze`
 
-### 10.1 `dux analyze [PATH] --json`: one walk, one versioned document
+### 10.1 `dux analyze [PATH] --json` (BUILT)
 
-This would close gaps 1–4 for platforms.
+One versioned document. From the sentinel's snapshot when it is younger than
+75 minutes (no walk), otherwise one walk. `doctor --json` prints the same.
 
 ```
-{schema: "dux.analyze/1", version, path, started_at, seconds,
+{schema: "dux.analyze/1", version, path, generated_at,
+ source: "snapshot"|"walk", snapshot_at: int|null, snapshot_age_seconds,
  disks: [... as /api/v1/disks],
- walk: {entries, files, folders, unreadable, hardlinks_counted_once},
- folders: [{path, bytes, apparent, entries, newest_change}],     # N biggest at any depth (default 8000)
- inode_folders: [{path, entries, bytes}],                         # N folders with most files
- files: [{path, bytes, apparent, mtime, uid, owner, what}],
- owners: [{uid, owner, bytes, files}],
- deleted_open: [... as leaks],
- space_users: [{path, bytes, what, hint}],                        # doctor's known space users
- cleanup: [... as fix --json]}
+ walk: {entries, files, folders, unreadable, hardlinks_counted_once, seconds, started_at},
+ total_bytes,
+ folders:       [{path, bytes, apparent, entries, own_files, newest_change}],  # N biggest at any depth (--folders, 8000)
+ inode_folders: [{path, bytes, apparent, entries, own_files, newest_change}],  # N with most entries (--inode-folders, 200)
+ files:  [{path, bytes, apparent, mtime, uid, owner, what}],                   # 50 MiB and up (--files, 50)
+ owners: [{uid, owner, bytes, files}],                                         # whole disk only
+ deleted_open: [{path, pid, process, uid, size}],
+ space_users:  [{path, bytes, what, hint, cleanup_frees, cleanup_items}],      # known space users of 100 MiB+
+ cleanup: [... as fix --json],
+ errors: [str]}
 ```
 
 - **Contract:** fields are only ever added under `dux.analyze/1`, never
-  renamed or removed.
-- **Cost:** expected about the same as `dux fix --json` (one walk: ~55 s and
-  ~120 MB on 3.7 M files). A platform would run it in the background and
-  serve the last result with its age.
-- **Related fixes:** `where --json` and `doctor --json` would output JSON.
+  renamed or removed. `entries` counts files and folders under a folder,
+  itself included; `own_files` counts files directly inside it.
+- **Measured on vps1** (3.3 M files, from the snapshot): 5.7 s, 84 MB peak.
+  Sizes match `du` (checked on `/etc` and `/usr`).
 
-### 10.2 Log content analysis
+### 10.2 Snapshot as cache (BUILT)
+
+- **Snapshot v2:** besides every folder, it stores per-owner totals, project
+  markers, and the files reports need: logs of 10 MiB and up, files of
+  50 MiB and up, and leftover files the catalog knows (dumps and backups of
+  1 MiB and up, any size inside a web root). 7.9 MB for 3.3 M files.
+- **Used by:** `analyze`, `doctor`, `fix`, `biggest` (with `--min` 50M or
+  more), `logs` (`--min` 10M or more), `projects`, the terminal UI at start,
+  and `dux web`. F5 in the UI, the UI after a cleanup, and `--fresh` walk.
+- **`where --json`:** `{path, filesystem, bytes, entries, snapshot_at,
+  snapshot_age_seconds, folders: [{path, bytes}], previous_at,
+  changes: [{path, before, after, delta}]}`.
+- **Memory (peak, vps1, 3.3–3.7 M files):**
+
+| Process | 1.0 | 1.1 |
+| --- | --- | --- |
+| sentinel during a walk | 150 MB | 80 MB |
+| sentinel idle | 75 MB | 8 MB |
+| `dux analyze` | n/a | 84 MB |
+| `dux fix --json` | 116 MB | 81 MB |
+| `dux web` | 176 MB | 82 MB |
+| `dux doctor` (text) | ~130 MB | 119 MB |
+| `dux where` | 147 MB | below the sentinel's peak (previous snapshot trimmed first) |
+
+### 10.3 Log content analysis (PROPOSED, not decided)
 
 This would answer why a log grows (DEBUG noise, an error loop, statement
 logging), not just which log grows.

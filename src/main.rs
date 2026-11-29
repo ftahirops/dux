@@ -17,6 +17,7 @@ mod probes;
 mod protect;
 #[cfg(test)]
 mod qa;
+mod rescan;
 mod sentinel;
 mod setup;
 mod snapshot;

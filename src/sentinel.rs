@@ -623,6 +623,13 @@ impl Sampler {
         avail as f64 / rate < FAST_FILL_SECS
     }
 
+    /// Bytes per second over the last minute of samples (at least 20 s).
+    pub fn rate(&self, path: &str) -> Option<f64> {
+        let r = self.recent.get(path)?;
+        let (&(t0, u0, _), &(t1, u1, _)) = (r.front()?, r.back()?);
+        (t1 - t0 >= 20).then(|| (u1 as f64 - u0 as f64) / (t1 - t0) as f64)
+    }
+
     /// The peak since the last judgement; the next judgement starts afresh.
     pub fn take(&mut self, path: &str) -> Option<Peak> {
         self.peaks.remove(path)
@@ -1271,6 +1278,9 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
     let mut sampler = Sampler::default();
     let mut hot_mounts: HashMap<String, bool> = HashMap::new();
     let journal_rx = (!once).then(crate::journal::follow);
+    // Rescan where it grows (spec RT-7): only where walks are on.
+    let mut rescanner = (sched.is_some() && !once)
+        .then(|| crate::rescan::Rescanner::new(settings.snapshot_dir.clone()));
     let mut limiter = crate::journal::Limiter::default();
     let mut last_status = 0i64;
     let mut last_writers = 0i64;
@@ -1456,6 +1466,21 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                     }
                 }
             }
+        }
+        // Rescan where it grows (spec RT-7, INT-4): disks filling fast or
+        // growing 1 MiB/s or more over the last 20+ s.
+        if let Some(r) = rescanner.as_mut() {
+            let growing: Vec<String> = mount_list
+                .iter()
+                .filter(|m| !is_remote(&m.fstype) && attrib::walkable(&m.fstype))
+                .filter(|m| {
+                    sampler.fast(&m.path)
+                        || sampler.rate(&m.path).is_some_and(|r| r >= (1 << 20) as f64)
+                })
+                .map(|m| m.path.clone())
+                .collect();
+            r.tick(&growing, now);
+            alerts.extend(r.collect(&host, now));
         }
         // Writers per unit: every minute, every 2 s while a disk is past its
         // warning level or filling fast (spec RT-5), so short jobs are seen.

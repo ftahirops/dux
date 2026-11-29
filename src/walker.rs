@@ -659,6 +659,46 @@ pub fn prune(n: &DirNode, min: u64) -> DirNode {
     }
 }
 
+/// Put `new` at `parts` (a path below `n`, split on '/') and recompute the
+/// totals of every folder above it. Returns the replaced folder's old size
+/// (0 when it is new), or None when its parent is not in the tree.
+pub fn graft(n: &mut DirNode, parts: &[&str], new: DirNode) -> Option<u64> {
+    let (first, rest) = parts.split_first()?;
+    let own_apparent = n
+        .total_apparent
+        .saturating_sub(n.children.iter().map(|c| c.total_apparent).sum::<u64>());
+    let old = if rest.is_empty() {
+        let mut new = new;
+        new.name = first.to_string();
+        match n.children.binary_search_by(|c| c.name.as_str().cmp(first)) {
+            Ok(i) => {
+                let o = n.children[i].total_bytes;
+                n.children[i] = new;
+                o
+            }
+            Err(i) => {
+                n.children.insert(i, new);
+                0
+            }
+        }
+    } else {
+        let i = n
+            .children
+            .binary_search_by(|c| c.name.as_str().cmp(first))
+            .ok()?;
+        graft(&mut n.children[i], rest, new)?
+    };
+    n.total_bytes = n.own_bytes + n.children.iter().map(|c| c.total_bytes).sum::<u64>();
+    n.total_apparent = own_apparent + n.children.iter().map(|c| c.total_apparent).sum::<u64>();
+    n.total_entries = 1 + n.own_files + n.children.iter().map(|c| c.total_entries).sum::<u64>();
+    n.newest_change = n
+        .children
+        .iter()
+        .map(|c| c.newest_change)
+        .fold(n.own_change, i64::max);
+    Some(old)
+}
+
 /// The smallest change `diff` reports for a tree of this size.
 pub fn diff_threshold(total: u64) -> u64 {
     (64 << 20).max(total / 1000)
@@ -886,6 +926,25 @@ mod tests {
                 .any(|c| c.path.ends_with("/var") || c.path.ends_with("var/log")),
             "parents explained by a child are not listed: {ch:?}"
         );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn graft_replaces_a_folder_and_fixes_the_totals_above() {
+        let d = tmpdir("graft");
+        std::fs::create_dir_all(d.join("var/log/app")).unwrap();
+        write(&d.join("var/log/app/a.log"), 100_000);
+        write(&d.join("var/x"), 50_000);
+        let mut before = walk(d.to_str().unwrap(), 2).unwrap();
+        write(&d.join("var/log/app/a.log"), 3 << 20);
+        let sub = walk(d.join("var/log").to_str().unwrap(), 1).unwrap();
+        let after = walk(d.to_str().unwrap(), 2).unwrap();
+        let old = graft(&mut before.root, &["var", "log"], sub.root).unwrap();
+        assert!(old > 0);
+        assert_eq!(before.root.total_bytes, after.root.total_bytes);
+        assert_eq!(before.root.total_entries, after.root.total_entries);
+        assert_eq!(before.root.find("var/log").unwrap().name, "log");
+        assert!(graft(&mut before.root, &["nope", "x"], DirNode::default()).is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
