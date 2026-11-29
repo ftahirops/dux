@@ -419,6 +419,63 @@ fn fuzz_round(rng: &mut Rng) {
     let _ = crate::insight::clean_text(&r, rng.below(80));
     let _ = crate::insight::git_config_lines(&m(rng, GITCFG));
     let _ = crate::insight::toml_value(&m(rng, TOML), "package", "name");
+    // 1.1 inputs: journal lines, kernel messages, cgroup io.stat, snapshots.
+    let _ = crate::journal::classify(&m(
+        rng,
+        r#"{"MESSAGE":"write failed: No space left on device","_SYSTEMD_UNIT":"a.service","_PID":"7"}"#,
+    ));
+    let _ = crate::journal::classify_kmsg(&m(rng, "3,1,2,-;EXT4-fs error (device sda1): x"));
+    let _ = crate::attrib::parse_io_stat(&m(rng, "8:0 rbytes=1 wbytes=2 rios=3 wios=4\n"));
+    let mut snap = snapshot_sample();
+    for _ in 0..rng.below(6) {
+        if snap.is_empty() {
+            break;
+        }
+        let i = rng.below(snap.len());
+        match rng.below(3) {
+            0 => snap[i] = rng.below(256) as u8,
+            1 => snap.truncate(i),
+            _ => snap.insert(i, rng.below(256) as u8),
+        }
+    }
+    let _ = crate::snapshot::decode_full(&snap);
+    let _ = crate::snapshot::decode_full(rng.text(200).as_bytes());
+}
+
+/// A valid v2 snapshot with a folder, owners and a file, for mutation.
+fn snapshot_sample() -> Vec<u8> {
+    use crate::walker::{DirNode, FoundFile, Tree, WalkStats};
+    let kid = DirNode {
+        name: "var".into(),
+        own_bytes: 4096,
+        total_bytes: 4096,
+        markers: 1,
+        ..DirNode::default()
+    };
+    let t = Tree {
+        root_path: "/".into(),
+        root: DirNode {
+            name: "/".into(),
+            total_bytes: 4096,
+            children: vec![kid],
+            ..DirNode::default()
+        },
+        stats: WalkStats {
+            owners: vec![(0, 4096, 1)],
+            ..WalkStats::default()
+        },
+        started_at: 1,
+    };
+    let f = FoundFile {
+        path: "/var/x.log".into(),
+        bytes: 1,
+        apparent: 1,
+        mtime: 1,
+        uid: 0,
+        dev: 1,
+        ino: 2,
+    };
+    crate::snapshot::encode_full(&t, &[f])
 }
 
 #[test]

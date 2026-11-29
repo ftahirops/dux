@@ -394,6 +394,16 @@ fn gather_opts(
     });
     // An action that frees nothing measurable is noise, not a suggestion.
     fixes.retain(|x| x.item.is_none() || x.frees > 0);
+    // From a snapshot, a folder or file may be gone since the walk (spec
+    // CACHE-3): offer only what is still there.
+    if g.snapshot_at.is_some() {
+        fixes.retain(|x| {
+            x.item
+                .as_ref()
+                .and_then(cleanup::targets)
+                .is_none_or(|t| t.iter().all(|p| std::fs::symlink_metadata(p).is_ok()))
+        });
+    }
     // Final guard (spec A6.18): nothing in a never-listed place, whatever
     // produced it.
     fixes.retain(|x| crate::fix::target_path(x).is_none_or(|p| !crate::catalog::never(&p)));

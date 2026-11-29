@@ -18,7 +18,13 @@ pub const MIN_GAP: i64 = 60;
 /// Growth since the snapshot that makes a folder worth an alert.
 pub const ALERT_BYTES: u64 = 1 << 30;
 /// Files being written are looked at this often while a disk grows fast.
-const LOOK_EVERY: i64 = 5;
+const LOOK_EVERY: i64 = 15;
+/// At most one rescan this often, whatever the folder.
+const ANY_GAP: i64 = 30;
+/// Only a file growing this fast points at a folder worth a rescan.
+const MIN_FILE_RATE: f64 = (1 << 20) as f64;
+/// A rescan rewrites the snapshot only when the folder changed this much.
+const PATCH_MIN: u64 = 64 << 20;
 
 struct Request {
     mount: String,
@@ -45,6 +51,7 @@ pub struct Rescanner {
     rx: Receiver<Done>,
     busy: bool,
     dir: PathBuf,
+    last_request: i64,
 }
 
 impl Rescanner {
@@ -93,19 +100,28 @@ impl Rescanner {
             rx,
             busy: false,
             dir: snapshot_dir,
+            last_request: 0,
         }
     }
 
     /// `growing`: mounts that grow fast now. Starts at most one rescan.
     pub fn tick(&mut self, growing: &[String], now: i64) {
-        if growing.is_empty() || self.busy || now - self.last_look < LOOK_EVERY {
+        if growing.is_empty()
+            || self.busy
+            || now - self.last_look < LOOK_EVERY
+            || now - self.last_request < ANY_GAP
+        {
             return;
         }
         self.last_look = now;
         let live = self.live.sample();
         // The folder of each growing file, on a growing disk, biggest growth first.
         let mut best: Option<(f64, String, String, String)> = None;
-        for f in live.writing.iter().filter(|f| f.growth_bps > 0.0) {
+        for f in live
+            .writing
+            .iter()
+            .filter(|f| f.growth_bps >= MIN_FILE_RATE)
+        {
             let Some((folder, _)) = f.path.rsplit_once('/') else {
                 continue;
             };
@@ -147,6 +163,7 @@ impl Rescanner {
                 .is_ok()
             {
                 self.busy = true;
+                self.last_request = now;
             }
         }
     }
@@ -164,7 +181,7 @@ impl Rescanner {
             }
         };
         let after = node.total_bytes;
-        let (old, at) = match patch(&self.dir, &done.mount, &done.folder, node, found) {
+        let (old, at) = match patch(&self.dir, &done.mount, &done.folder, node, found, PATCH_MIN) {
             Ok(Some(x)) => x,
             Ok(None) => return None,
             Err(e) => {
@@ -237,6 +254,7 @@ pub fn patch(
     folder: &str,
     node: DirNode,
     found: Vec<FoundFile>,
+    min_change: u64,
 ) -> anyhow::Result<Option<(u64, i64)>> {
     let Some((mut tree, mut files)) = crate::snapshot::load_full(dir, mount)? else {
         return Ok(None);
@@ -247,6 +265,12 @@ pub fn patch(
     let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
         return Ok(None);
+    }
+    let new_total = node.total_bytes;
+    let before = tree.root.find(&parts.join("/")).map(|n| n.total_bytes);
+    if before.is_some_and(|b| b.abs_diff(new_total) < min_change) {
+        // Not worth rewriting the snapshot; report the size it holds.
+        return Ok(before.map(|b| (b, tree.started_at)));
     }
     let Some(old) = crate::walker::graft(&mut tree.root, &parts, node) else {
         return Ok(None);
@@ -279,7 +303,7 @@ mod tests {
         let folder = format!("{root}/data/logs");
         let (sub, found) =
             crate::walker::walk_with(&folder, 1, crate::gather::report_walk_options(None)).unwrap();
-        let (old, _) = patch(&snaps, &root, &folder, sub.root, found)
+        let (old, _) = patch(&snaps, &root, &folder, sub.root, found, 0)
             .unwrap()
             .unwrap();
         assert!(old < 1 << 20);

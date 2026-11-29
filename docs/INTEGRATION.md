@@ -343,7 +343,7 @@ the lowest CPU and I/O priority.
   total is well below used space.
 - **Rescan where it grows:** while a disk grows 1 MiB/s or faster (or would
   be full within 10 minutes), the folder of the fastest-growing open file is
-  walked on its own (at most once a minute per folder) and patched into the
+  walked on its own (at most once a minute per folder, one rescan per 30 s, only for a file growing 1 MiB/s or more; open files are checked every 15 s) and patched into the
   snapshot. If it grew by 1 GiB or more since the snapshot, an alert names
   the folder and its writer: key `growing:<folder>`.
 
