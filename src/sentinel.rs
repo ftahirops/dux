@@ -1167,6 +1167,32 @@ fn mounts(settings: &Settings) -> Result<Vec<Mount>> {
     Ok(ms)
 }
 
+/// Mount points that exist in this process's mount namespace but not in the
+/// system's (pid 1): a service sandbox hiding real folders from the walk.
+pub fn hidden_by_sandbox() -> Vec<String> {
+    let mine = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let host = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
+    if host.is_empty() {
+        return Vec::new();
+    }
+    let paths = |t: &str| -> std::collections::HashSet<String> {
+        t.lines()
+            .filter_map(|l| l.split(' ').nth(4))
+            .map(unescape_mount)
+            .collect()
+    };
+    let host = paths(&host);
+    let mut v: Vec<String> = paths(&mine)
+        .into_iter()
+        .filter(|p| !host.contains(p) && !p.starts_with("/proc") && !p.starts_with("/sys"))
+        .filter(|p| !p.starts_with("/run/") && !p.starts_with("/dev"))
+        // The service's own state and log folders are bound in place: same files.
+        .filter(|p| !p.starts_with("/var/lib/dux") && !p.starts_with("/var/log/dux"))
+        .collect();
+    v.sort();
+    v
+}
+
 /// Whether a mount answers its usage check: a warning while it hangs (a
 /// network filesystem whose server is gone), Ok when it answers again.
 fn responding(path: &str, error: Option<&str>) -> crate::probes::Finding {
@@ -1261,6 +1287,11 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
     let started = now_secs();
     let mut sentinel = Sentinel::new(settings, host.clone());
     let mut last_mount_refresh = now_secs();
+    for h in hidden_by_sandbox() {
+        tracing::warn!(
+            "{h} is a mount only inside this service (sandbox); walks and snapshots cannot see what is there"
+        );
+    }
     crate::util::systemd_notify("READY=1\nSTATUS=watching free space and inodes");
     // Live reload (spec CFG-2, CFG-3): an edited config applies within one
     // tick; a broken one is logged with its line and the last good one stays.

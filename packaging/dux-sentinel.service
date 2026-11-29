@@ -21,12 +21,13 @@ StateDirectory=dux/sentinel
 # The audit log of every action dux takes (automatic cleanup included).
 LogsDirectory=dux
 TasksMax=32
+# No PrivateTmp and no ProtectKernelModules: both mount empty folders over
+# /tmp, /var/tmp and /usr/lib/modules inside the service, so its walks (and
+# every report built from its snapshot) would miss what is really there.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-PrivateTmp=yes
 ProtectKernelTunables=yes
-ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes

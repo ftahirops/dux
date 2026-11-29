@@ -99,6 +99,30 @@ enum Cmd {
         #[command(flatten)]
         fixes: fix::FixArgs,
     },
+    /// One JSON document for platforms: disks, folders, files, owners, fixes
+    ///
+    /// The versioned `dux.analyze/1` document (docs/INTEGRATION.md): disks,
+    /// the biggest folders at any depth, folders with most files, biggest
+    /// files, owners, deleted-but-open files, known space users and the
+    /// checked Cleanup list. From the sentinel's snapshot when it is young
+    /// (no walk), else one walk. Always JSON.
+    Analyze {
+        /// Folder to analyse
+        #[arg(default_value = "/")]
+        path: PathBuf,
+        /// Biggest folders at any depth
+        #[arg(long, default_value_t = 8000)]
+        folders: usize,
+        /// Folders with most files
+        #[arg(long, default_value_t = 200)]
+        inode_folders: usize,
+        /// Biggest files (50 MiB and up)
+        #[arg(long, default_value_t = 50)]
+        files: usize,
+        /// Worker threads when a walk is needed
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
     /// Where the space is under a folder, and what grew (from the last snapshot)
     ///
     /// Where the space is, from the latest sentinel folder snapshot, and
@@ -375,12 +399,39 @@ fn real_main() -> Result<()> {
             }
             sentinel::run(&cfg, settings, once)?;
         }
+        Some(Cmd::Analyze {
+            path,
+            folders,
+            inode_folders,
+            files,
+            threads,
+        }) => {
+            let p = path.to_string_lossy().into_owned();
+            let g = gather::gather(&p, threads, None);
+            let o = api::AnalyzeOpts {
+                folders,
+                inode_folders,
+                files,
+            };
+            println!("{}", api::analyze_json(&g, &p, &o));
+        }
         Some(Cmd::Doctor {
             path,
             threads,
             fixes,
         }) => {
             let p = path.to_string_lossy().into_owned();
+            if json {
+                // The report as data is the analyze document (spec CACHE-4).
+                let g = gather::gather(&p, threads, None);
+                let o = api::AnalyzeOpts {
+                    folders: 8000,
+                    inode_folders: 200,
+                    files: 50,
+                };
+                println!("{}", api::analyze_json(&g, &p, &o));
+                return Ok(());
+            }
             let fs = sentinel::statvfs(&p)?;
             let mut writers = attrib::Writers::default();
             writers.sample(util::now_secs());
@@ -390,27 +441,8 @@ fn real_main() -> Result<()> {
             let tree = g.tree.clone().context("the walk failed")?;
             // Bytes the checked Cleanup list frees under a folder.
             // `inner`: other listed folders inside `dir`, counted on their own line.
-            let freeable_in = |dir: &str, inner: &[String]| -> (u64, usize) {
-                let d = format!("{}/", dir.trim_end_matches('/'));
-                let mut out = (0u64, 0usize);
-                for x in g.fixes.iter().filter(|x| x.safety != fix::Safety::Risky) {
-                    let Some(item) = &x.item else { continue };
-                    let inside = cleanup::targets(item).is_some_and(|t| {
-                        t.iter().any(|p| {
-                            let p = format!("{}/", p.to_string_lossy());
-                            p.starts_with(&d)
-                                && !inner.iter().any(|i| {
-                                    p.starts_with(&format!("{}/", i.trim_end_matches('/')))
-                                })
-                        })
-                    });
-                    if inside {
-                        out.0 += x.frees;
-                        out.1 += 1;
-                    }
-                }
-                out
-            };
+            let freeable_in =
+                |dir: &str, inner: &[String]| gather::freeable_in(&g.fixes, dir, inner);
             std::thread::sleep(std::time::Duration::from_secs(1));
             writers.sample(util::now_secs());
             let deleted = deleted::deleted_open().unwrap_or_default();
@@ -580,6 +612,12 @@ fn real_main() -> Result<()> {
                 .unwrap_or("/")
                 .to_string();
             let cur_path = snapshot::file_for(&dir, &fs);
+            // The previous snapshot first, trimmed to what the diff needs
+            // (16 MiB changes), so two full trees are never in memory.
+            let prev = snapshot::load_path(&cur_path.with_extension("prev.snap"))
+                .ok()
+                .flatten()
+                .map(|t| (walker::prune(&t.root, 1 << 20), t.started_at));
             let cur = snapshot::load_path(&cur_path)?.with_context(|| {
                 format!("no snapshot for {fs} in {} yet; is `dux sentinel` running? (or use `dux biggest {abs}`)", dir.display())
             })?;
@@ -590,6 +628,45 @@ fn real_main() -> Result<()> {
                 cur.root.find(rel)
             };
             let node = node.with_context(|| format!("{abs} is not in the snapshot of {fs} (taken {} ago); it may be newer, or on another filesystem", util::ago(cur.started_at)))?;
+            let base = abs.trim_end_matches('/');
+            let inside =
+                |p: &str| base.is_empty() || p == base || p.starts_with(&format!("{base}/"));
+            let changes: Vec<walker::Change> = prev
+                .as_ref()
+                .map(|(root, _)| {
+                    walker::diff(root, &cur.root, 16 << 20)
+                        .into_iter()
+                        .filter(|c| inside(&c.path))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if json {
+                let now = util::now_secs();
+                let mut rows: Vec<(String, u64)> = Vec::new();
+                for c in &node.children {
+                    rows.push((format!("{base}/{}", c.name), c.total_bytes));
+                    for g in &c.children {
+                        rows.push((format!("{base}/{}/{}", c.name, g.name), g.total_bytes));
+                    }
+                }
+                rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+                rows.truncate(top);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "path": if base.is_empty() { "/" } else { base },
+                        "filesystem": fs,
+                        "bytes": node.total_bytes,
+                        "entries": node.total_entries,
+                        "snapshot_at": cur.started_at,
+                        "snapshot_age_seconds": (now - cur.started_at).max(0),
+                        "folders": rows.iter().map(|(p, b)| serde_json::json!({"path": p, "bytes": b})).collect::<Vec<_>>(),
+                        "previous_at": prev.as_ref().map(|(_, t)| *t),
+                        "changes": changes.iter().take(top).map(|c| serde_json::json!({"path": c.path, "before": c.before, "after": c.after, "delta": c.delta()})).collect::<Vec<_>>(),
+                    })
+                );
+                return Ok(());
+            }
             println!(
                 "{abs}: {} in folders, as of {}",
                 human(node.total_bytes as i64),
@@ -598,7 +675,6 @@ fn real_main() -> Result<()> {
                     a => format!("{a} ago"),
                 }
             );
-            let base = abs.trim_end_matches('/');
             let mut rows: Vec<(String, u64)> = Vec::new();
             for c in &node.children {
                 rows.push((format!("{base}/{}", c.name), c.total_bytes));
@@ -615,16 +691,10 @@ fn real_main() -> Result<()> {
                     util::shorten_middle(&f, width.saturating_sub(14))
                 );
             }
-            if let Some(prev) = snapshot::load_path(&cur_path.with_extension("prev.snap"))? {
-                let inside =
-                    |p: &str| base.is_empty() || p == base || p.starts_with(&format!("{base}/"));
-                let changes: Vec<_> = walker::diff(&prev.root, &cur.root, 16 << 20)
-                    .into_iter()
-                    .filter(|c| inside(&c.path))
-                    .collect();
+            if let Some((_, prev_at)) = &prev {
                 println!(
                     "\nChanged since {} ago (previous snapshot)",
-                    util::ago(prev.started_at)
+                    util::ago(*prev_at)
                 );
                 if changes.is_empty() {
                     println!("  nothing over 16 MiB");
@@ -1406,6 +1476,31 @@ fn real_main() -> Result<()> {
                 }
                 ("keep" | "unkeep", None) => anyhow::bail!("dux auto {op} PATH"),
                 ("allow", _) => println!("{}", auto::apply_dropin(&s.auto)?),
+                _ if json => {
+                    let a = &s.auto;
+                    let now = util::now_secs();
+                    let kinds = [
+                        auto::Kind::Journal,
+                        auto::Kind::RotatedLogs,
+                        auto::Kind::TruncateLogs,
+                        auto::Kind::BuildCaches,
+                        auto::Kind::DockerImages,
+                        auto::Kind::DockerVolumes,
+                    ];
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "enabled": a.enabled,
+                            "start_pct": a.start_pct,
+                            "stop_pct": a.stop_pct,
+                            "approved": kinds.iter().filter(|k| a.allows(**k)).map(|k| k.label()).collect::<Vec<_>>(),
+                            "folders": a.folders,
+                            "announced": st.announced.iter().map(|(p, t)| serde_json::json!({"path": p, "at": t, "deletes_in_seconds": (auto::NOTICE_SECS - (now - t)).max(0)})).collect::<Vec<_>>(),
+                            "kept": st.keep,
+                            "watched": st.watched.keys().collect::<Vec<_>>(),
+                        })
+                    );
+                }
                 _ => {
                     let a = &s.auto;
                     if !a.enabled {
@@ -1484,6 +1579,10 @@ fn real_main() -> Result<()> {
                             .with_context(|| format!("removing {} (run as root)", brake.display()))
                     }
                 },
+                _ if json => println!(
+                    "{}",
+                    serde_json::json!({"actions_allowed": !brake.exists(), "kill_switch": cleanup::KILL_SWITCH})
+                ),
                 _ => println!(
                     "{}",
                     if brake.exists() {
@@ -1534,6 +1633,10 @@ fn real_main() -> Result<()> {
                 }
                 ("list", _) => {
                     let l = protect::policy_from(std::path::Path::new(protect::FILE))?;
+                    if json {
+                        println!("{}", serde_json::json!({"file": protect::FILE, "paths": l}));
+                        return Ok(());
+                    }
                     if l.is_empty() {
                         println!("never-touch list ({}) is empty", protect::FILE);
                     }

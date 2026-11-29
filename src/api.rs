@@ -380,9 +380,217 @@ pub fn io_json(l: &crate::live::Live, top: usize) -> Value {
     json!({"disks": d, "processes": p, "writing": w, "reading": rd})
 }
 
+/// One folder row of `dux analyze`.
+struct FolderRow {
+    key: u64,
+    path: String,
+    bytes: u64,
+    apparent: u64,
+    entries: u64,
+    own_files: u64,
+    newest_change: i64,
+}
+
+impl PartialEq for FolderRow {
+    fn eq(&self, o: &Self) -> bool {
+        self.key == o.key && self.path == o.path
+    }
+}
+impl Eq for FolderRow {}
+impl PartialOrd for FolderRow {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for FolderRow {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        // Reversed: the heap keeps the smallest key on top.
+        o.key.cmp(&self.key).then_with(|| o.path.cmp(&self.path))
+    }
+}
+
+/// The `n` folders with the largest `key` at any depth, largest first.
+fn top_folders(tree: &Tree, n: usize, key: fn(&crate::walker::DirNode) -> u64) -> Vec<FolderRow> {
+    fn rec(
+        node: &crate::walker::DirNode,
+        path: &str,
+        n: usize,
+        key: fn(&crate::walker::DirNode) -> u64,
+        heap: &mut std::collections::BinaryHeap<FolderRow>,
+    ) {
+        let k = key(node);
+        if heap.len() < n || heap.peek().is_some_and(|m| k > m.key) {
+            heap.push(FolderRow {
+                key: k,
+                path: path.to_string(),
+                bytes: node.total_bytes,
+                apparent: node.total_apparent,
+                entries: node.total_entries,
+                own_files: node.own_files,
+                newest_change: node.newest_change,
+            });
+            if heap.len() > n {
+                heap.pop();
+            }
+        } else if heap.len() >= n && heap.peek().is_some_and(|m| k < m.key) {
+            // A child is never bigger than its parent: nothing below can enter.
+            return;
+        }
+        for c in &node.children {
+            let p = if path == "/" {
+                format!("/{}", c.name)
+            } else {
+                format!("{path}/{}", c.name)
+            };
+            rec(c, &p, n, key, heap);
+        }
+    }
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut heap = std::collections::BinaryHeap::new();
+    let root = if tree.root_path.is_empty() {
+        "/"
+    } else {
+        tree.root_path.as_str()
+    };
+    rec(&tree.root, root, n, key, &mut heap);
+    let mut v = heap.into_vec();
+    v.sort_by(|a, b| b.key.cmp(&a.key).then_with(|| a.path.cmp(&b.path)));
+    v
+}
+
+/// Options of `dux analyze`.
+pub struct AnalyzeOpts {
+    pub folders: usize,
+    pub inode_folders: usize,
+    pub files: usize,
+}
+
+/// `dux analyze --json` (spec CACHE-2, INT-2): one versioned document from
+/// one walk or the sentinel's snapshot. Fields are only ever added.
+pub fn analyze_json(g: &crate::gather::Gathered, path: &str, o: &AnalyzeOpts) -> Value {
+    let users = crate::insight::users();
+    let now = g.at;
+    let tree = g.tree.as_ref();
+    let folder = |r: &FolderRow| {
+        json!({"path": r.path, "bytes": r.bytes, "apparent": r.apparent, "entries": r.entries,
+            "own_files": r.own_files, "newest_change": r.newest_change})
+    };
+    let folders: Vec<Value> = tree
+        .map(|t| top_folders(t, o.folders, |n| n.total_bytes))
+        .unwrap_or_default()
+        .iter()
+        .map(folder)
+        .collect();
+    let inode_folders: Vec<Value> = tree
+        .map(|t| top_folders(t, o.inode_folders, |n| n.total_entries))
+        .unwrap_or_default()
+        .iter()
+        .map(folder)
+        .collect();
+    let files: Vec<Value> = g
+        .biggest
+        .iter()
+        .take(o.files)
+        .map(|f| {
+            json!({"path": f.path, "bytes": f.bytes, "apparent": f.apparent, "mtime": f.mtime,
+            "uid": f.uid, "owner": users.get(&f.uid), "what": crate::insight::describe(&f.path)})
+        })
+        .collect();
+    let owners: Vec<Value> = tree
+        .map(|t| t.stats.owners.clone())
+        .unwrap_or_default()
+        .iter()
+        .map(|(uid, b, f)| json!({"uid": uid, "owner": users.get(uid), "bytes": b, "files": f}))
+        .collect();
+    let deleted: Vec<Value> = crate::deleted::deleted_open()
+        .unwrap_or_default()
+        .iter()
+        .map(|d| json!({"path": d.path, "pid": d.pid, "process": d.process, "uid": d.uid, "size": d.size}))
+        .collect();
+    let mut cul = tree.map(crate::attrib::catalog_sizes).unwrap_or_default();
+    cul.sort_by_key(|(_, _, b)| std::cmp::Reverse(*b));
+    let space_users: Vec<Value> = cul
+        .iter()
+        .filter(|(_, _, b)| *b >= 100 << 20)
+        .map(|(k, p, b)| {
+            let inner: Vec<String> = cul
+                .iter()
+                .map(|(_, q, _)| q.clone())
+                .filter(|q| q != p && q.starts_with(&format!("{}/", p.trim_end_matches('/'))))
+                .collect();
+            let (frees, items) = crate::gather::freeable_in(&g.fixes, p, &inner);
+            json!({"path": p, "bytes": b, "what": k.label, "hint": k.fix,
+                "cleanup_frees": frees, "cleanup_items": items})
+        })
+        .collect();
+    let st = tree.map(|t| t.stats.clone()).unwrap_or_default();
+    json!({
+        "schema": "dux.analyze/1",
+        "version": env!("CARGO_PKG_VERSION"),
+        "path": path,
+        "generated_at": now,
+        "source": if g.snapshot_at.is_some() { "snapshot" } else { "walk" },
+        "snapshot_at": g.snapshot_at,
+        "snapshot_age_seconds": g.snapshot_at.map_or(0, |t| (now - t).max(0)),
+        "disks": disks_json(&g.disks),
+        "walk": {"entries": st.entries, "files": st.files, "folders": st.dirs,
+            "unreadable": st.errors, "hardlinks_counted_once": st.hardlinks_deduped,
+            "seconds": st.seconds, "started_at": tree.map(|t| t.started_at)},
+        "total_bytes": tree.map(|t| t.root.total_bytes),
+        "folders": folders,
+        "inode_folders": inode_folders,
+        "files": files,
+        "owners": owners,
+        "deleted_open": deleted,
+        "space_users": space_users,
+        "cleanup": fixes_json(&g.fixes),
+        "errors": g.errors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_folders_finds_the_biggest_at_any_depth() {
+        use crate::walker::{DirNode, Tree, WalkStats};
+        fn n(name: &str, own: u64, kids: Vec<DirNode>) -> DirNode {
+            let total = own + kids.iter().map(|k| k.total_bytes).sum::<u64>();
+            DirNode {
+                name: name.into(),
+                own_bytes: own,
+                total_bytes: total,
+                total_entries: 1 + kids.iter().map(|k| k.total_entries).sum::<u64>(),
+                children: kids,
+                ..DirNode::default()
+            }
+        }
+        let root = n(
+            "/",
+            0,
+            vec![
+                n("a", 1, vec![n("deep", 0, vec![n("deeper", 50, vec![])])]),
+                n("b", 30, vec![]),
+                n("c", 2, vec![]),
+            ],
+        );
+        let t = Tree {
+            root_path: "/".into(),
+            root,
+            stats: WalkStats::default(),
+            started_at: 0,
+        };
+        let v = top_folders(&t, 4, |d| d.total_bytes);
+        let p: Vec<&str> = v.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(p, ["/", "/a", "/a/deep", "/a/deep/deeper"]);
+        let v = top_folders(&t, 6, |d| d.total_bytes);
+        assert_eq!(v.len(), 6);
+        assert_eq!(v[4].path, "/b");
+        assert!(top_folders(&t, 0, |d| d.total_bytes).is_empty());
+    }
 
     #[test]
     fn metrics_are_valid_prometheus_text_with_escaped_labels() {

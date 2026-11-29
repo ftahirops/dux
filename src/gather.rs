@@ -568,6 +568,30 @@ pub fn load_cache(root: &str) -> Option<Gathered> {
     Some(g)
 }
 
+/// Bytes and items the checked Cleanup list (SAFE and CAUTION) frees under
+/// `dir`, leaving out `inner` folders that are counted on their own.
+pub fn freeable_in(fixes: &[Suggestion], dir: &str, inner: &[String]) -> (u64, usize) {
+    let d = format!("{}/", dir.trim_end_matches('/'));
+    let mut out = (0u64, 0usize);
+    for x in fixes.iter().filter(|x| x.safety != fix::Safety::Risky) {
+        let Some(item) = &x.item else { continue };
+        let inside = cleanup::targets(item).is_some_and(|t| {
+            t.iter().any(|p| {
+                let p = format!("{}/", p.to_string_lossy());
+                p.starts_with(&d)
+                    && !inner
+                        .iter()
+                        .any(|i| p.starts_with(&format!("{}/", i.trim_end_matches('/'))))
+            })
+        });
+        if inside {
+            out.0 += x.frees;
+            out.1 += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
