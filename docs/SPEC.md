@@ -158,6 +158,31 @@ General rules are in section 6. Every report supports `--json`.
 | CFG-2 MUST | One TOML file `/etc/dux/dux.toml`, every setting documented; works without the wizard (Ansible etc.); old `notify.conf` still read; changes apply without restart [decided] |
 | CFG-3 MUST | Invalid config is reported with the line and the reason; the service keeps running with the last good config |
 
+### 4.8 Faster detection and the snapshot as cache (1.1) [decided: owner 2026-11-29]
+
+Why: in 1.0 a disk can fill, or spike and recover, between two 60 s checks; a
+writer that exits is never named; and every report walks the disk again.
+
+| ID | Requirement |
+| --- | --- |
+| RT-1 MUST | Free space and inodes are sampled every 2 s internally (statvfs, about 1 µs per mount). Alerting rules (MON-1, MON-2, MON-10) are unchanged; the 60 s / 5 s cadence now only sets when a level is judged. Replaces A1.1 for sampling |
+| RT-2 MUST | Fast-growth check: when a disk would be full within 10 minutes at its current rate, it is judged every sample (2 s) until it is not |
+| RT-3 MUST | The peak used % (space and inodes) of each mount between two judgements is kept; a level crossed by a spike that already went back is alerted once as a spike ("reached 98 % for 6 s"), with the writer if known |
+| RT-4 MUST | The system journal is followed for "No space left on device" (ENOSPC), "Disk quota exceeded" (EDQUOT) and filesystem errors; each is alerted with the process and unit that logged it, at most once per unit per 10 minutes. Without journald, kernel messages only |
+| RT-5 MUST | Writes per systemd unit are read from cgroup v2 `io.stat`, so a cron job or a script that already exited is still named by its unit |
+| RT-6 MUST | When a disk alert names no folder or the walk total is well below used space, deleted-but-open files (as `dux leaks`) are included in the alert |
+| RT-7 MUST | Rescan where it grows: while a disk grows fast, the folders holding the files being written are re-walked alone (seconds) and patched into the snapshot, at most once per minute per folder |
+| CACHE-1 MUST | Snapshot format v2 adds bytes and files per owner (uid), project markers per folder, and the log files found; v1 snapshots are still read |
+| CACHE-2 MUST | `dux analyze [PATH] --json` returns one versioned document (`"schema": "dux.analyze/1"`, see docs/INTEGRATION.md) from the snapshot without walking: disks, the N biggest folders at any depth, the N folders with most files, biggest files, owners, deleted-open files, known space users, the Cleanup list. Fields are only added under that schema, never renamed or removed |
+| CACHE-3 MUST | Reports and the web dashboard read the snapshot when it is younger than a max age (default 1 h) and say its age; `--fresh` walks now. Items a report offers for cleanup are re-checked at their real paths before being listed or applied (SAFE-5) |
+| CACHE-4 MUST | `--json` works on every read command, including `where`, `doctor` (the analyze document), `actions`, `auto` and `never-touch list` (OUT-5) |
+| CACHE-5 SHOULD | `dux web` no longer walks on its own timer when the sentinel's snapshot is fresh |
+
+Proposed, not decided (owner to choose later): continuous changed-folder
+tracking with fanotify (8-12 days); naming the walk-to-df gap (hidden under a
+mount, filesystem snapshots, reserved blocks, btrfs metadata); quota alerts;
+log content analysis (DEBUG share, repeated errors, config evidence).
+
 ## 5. Safety requirements (never broken)
 
 | ID | Requirement |

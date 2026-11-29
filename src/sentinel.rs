@@ -549,6 +549,135 @@ pub struct Decision {
     pub wall: bool,
 }
 
+/// Between two judgements of a mount, the 2 s samples (spec RT-1): the
+/// highest use seen, for spike alerts (RT-3), and recent samples, for the
+/// fast-growth check (RT-2).
+#[derive(Default)]
+pub struct Sampler {
+    peaks: HashMap<String, Peak>,
+    recent: HashMap<String, VecDeque<(i64, u64, u64)>>,
+    spike_sent: HashMap<String, i64>,
+}
+
+/// The highest use of one mount since its last judgement.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Peak {
+    pub pct: f64,
+    pub at: i64,
+    pub used: u64,
+    pub inode_pct: f64,
+    /// Seconds the space stayed at or above the warning level.
+    pub secs_above_warn: i64,
+}
+
+/// How often free space is sampled between judgements (spec RT-1).
+pub const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// A disk that would be full within this many seconds is judged every sample (RT-2).
+pub const FAST_FILL_SECS: f64 = 600.0;
+
+fn raw_level(pct: f64, warn: f64, crit: f64) -> Level {
+    if pct >= crit {
+        Level::Critical
+    } else if pct >= warn {
+        Level::Warning
+    } else {
+        Level::Ok
+    }
+}
+
+impl Sampler {
+    pub fn sample(&mut self, path: &str, u: &Usage, now: i64, warn_pct: f64) {
+        let pct = u.used_pct();
+        let p = self.peaks.entry(path.to_string()).or_default();
+        if pct > p.pct {
+            p.pct = pct;
+            p.at = now;
+            p.used = u.used;
+        }
+        if let Some(ip) = u.inode_pct() {
+            p.inode_pct = p.inode_pct.max(ip);
+        }
+        if pct >= warn_pct {
+            p.secs_above_warn += SAMPLE_EVERY.as_secs() as i64;
+        }
+        let r = self.recent.entry(path.to_string()).or_default();
+        r.push_back((now, u.used, u.avail));
+        while r.front().is_some_and(|&(t, _, _)| now - t > 60) {
+            r.pop_front();
+        }
+    }
+
+    /// Would this disk be full within `FAST_FILL_SECS` at its rate over the
+    /// last minute (at least 6 s of samples)?
+    pub fn fast(&self, path: &str) -> bool {
+        let Some(r) = self.recent.get(path) else {
+            return false;
+        };
+        let (Some(&(t0, u0, _)), Some(&(t1, u1, avail))) = (r.front(), r.back()) else {
+            return false;
+        };
+        if t1 - t0 < 6 || u1 <= u0 {
+            return false;
+        }
+        let rate = (u1 - u0) as f64 / (t1 - t0) as f64;
+        avail as f64 / rate < FAST_FILL_SECS
+    }
+
+    /// The peak since the last judgement; the next judgement starts afresh.
+    pub fn take(&mut self, path: &str) -> Option<Peak> {
+        self.peaks.remove(path)
+    }
+
+    /// A level reached by a spike that already went back down (spec RT-3):
+    /// alerted once per mount per 10 minutes, and only when no alert at that
+    /// level is active already.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spike_alert(
+        &mut self,
+        path: &str,
+        peak: &Peak,
+        now_usage: &Usage,
+        active: Level,
+        s: &Settings,
+        host: &str,
+        writers: &str,
+        now: i64,
+    ) -> Option<Alert> {
+        let now_pct = now_usage.used_pct();
+        let peak_lvl = raw_level(peak.pct, s.warn_pct, s.crit_pct);
+        if peak_lvl == Level::Ok
+            || peak_lvl <= raw_level(now_pct, s.warn_pct, s.crit_pct)
+            || peak_lvl <= active
+        {
+            return None;
+        }
+        let key = format!("spike:{path}");
+        if self.spike_sent.get(&key).is_some_and(|t| now - *t < 600) {
+            return None;
+        }
+        self.spike_sent.insert(key.clone(), now);
+        let freed = peak.used.saturating_sub(now_usage.used);
+        let mut body = format!(
+            "{path} reached {:.0}% full {} s ago (about {} s at or above {:.0}%), now {now_pct:.0}%. About {} was written and freed again: apps may have failed with \"No space left on device\".",
+            peak.pct,
+            (now - peak.at).max(0),
+            peak.secs_above_warn.max(SAMPLE_EVERY.as_secs() as i64),
+            s.warn_pct,
+            h(freed)
+        );
+        if !writers.is_empty() {
+            body.push_str(&format!("\nRecent writers: {writers}"));
+        }
+        Some(Alert {
+            severity: peak_lvl.severity(),
+            title: format!("{path} spiked to {:.0}% full and went back", peak.pct),
+            body,
+            key,
+            host: host.to_string(),
+        })
+    }
+}
+
 pub struct Sentinel {
     pub settings: Settings,
     host: String,
@@ -758,6 +887,11 @@ impl Sentinel {
             Worse::Points(1.0)
         };
         self.judge(f.key, f.level, f.value, worse, f.title, f.body, now)
+    }
+
+    /// The level currently held for an alert key (Ok when none).
+    pub fn level_of(&self, key: &str) -> Level {
+        self.conds.get(key).map(|c| c.level).unwrap_or(Level::Ok)
     }
 
     /// Hysteresis: once at a level, stay there until the value drops below
@@ -1108,6 +1242,9 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
         s
     });
     let mut writers = Writers::default();
+    let mut sampler = Sampler::default();
+    let mut hot_mounts: HashMap<String, bool> = HashMap::new();
+    let mut last_status = 0i64;
     let mut last_writers = 0i64;
     let mut next_check: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let mut latency = crate::probes::Latency::default();
@@ -1187,13 +1324,29 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
         let mut used: Vec<(String, u64)> = Vec::new();
         let mut pcts: Vec<(String, f64)> = Vec::new();
         let mut seen_remote: Vec<(u64, u64, u64, u64)> = Vec::new();
+        let mut any_fast = false;
         for m in &mount_list {
             // Adaptive checks (spec MON-1): every `interval` while a disk is
             // healthy, every `fast_interval` once it is past a warning level.
-            if next_check.get(&m.path).is_some_and(|t| now < *t) {
+            // Between them, local disks are sampled every 2 s (RT-1) and a
+            // disk filling fast is judged at once (RT-2).
+            let due = !next_check.get(&m.path).is_some_and(|t| now < *t);
+            if !due && is_remote(&m.fstype) {
                 continue;
             }
-            match statvfs(&m.path) {
+            let r = statvfs(&m.path);
+            if !due {
+                match &r {
+                    Ok(u) => {
+                        sampler.sample(&m.path, u, now, sentinel.settings.warn_pct);
+                        if !sampler.fast(&m.path) {
+                            continue;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            match r {
                 Ok(u)
                     if is_remote(&m.fstype) && {
                         let sig = (u.total, u.used, u.inodes_total, u.inodes_used);
@@ -1222,10 +1375,31 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                         }
                         _ => {}
                     }
+                    if !is_remote(&m.fstype) {
+                        sampler.sample(&m.path, &u, now, sentinel.settings.warn_pct);
+                        any_fast |= sampler.fast(&m.path);
+                        if let Some(p) = sampler.take(&m.path) {
+                            let active = sentinel.level_of(&format!("space:{}", m.path));
+                            let w = writers.recent_summary(3, now);
+                            if let Some(a) = sampler.spike_alert(
+                                &m.path,
+                                &p,
+                                &u,
+                                active,
+                                &sentinel.settings,
+                                &host,
+                                &w,
+                                now,
+                            ) {
+                                alerts.push(a);
+                            }
+                        }
+                    }
                     alerts.extend(sentinel.observe(m, &u, now));
                     let hot = u.used_pct() >= sentinel.settings.warn_pct
                         || u.inode_pct()
                             .is_some_and(|p| p >= sentinel.settings.inode_warn_pct);
+                    hot_mounts.insert(m.path.clone(), hot);
                     let every = if hot {
                         sentinel.settings.fast_interval
                     } else {
@@ -1244,7 +1418,10 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                 }
             }
         }
-        if now - last_writers >= 60 {
+        // Writers per unit: every minute, every 2 s while a disk is past its
+        // warning level or filling fast (spec RT-5), so short jobs are seen.
+        let hot_any = any_fast || hot_mounts.values().any(|h| *h);
+        if now - last_writers >= if hot_any { 2 } else { 60 } {
             writers.sample(now);
             last_writers = now;
         }
@@ -1341,15 +1518,16 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
             s.poll(now, &used);
             if let Some((mount, reason, tree, changes)) = s.collect(now) {
                 let used_now = used.iter().find(|(m, _)| *m == mount).map(|(_, u)| *u);
-                if let Some(a) = attrib::attribution_alert(
-                    &host,
-                    &mount,
-                    reason,
-                    &tree,
-                    &changes,
-                    used_now,
-                    &writers.summary(3),
-                ) {
+                if let Some(a) =
+                    attrib::attribution_alert(&host, &mount, reason, &tree, &changes, used_now, &{
+                        let w = writers.summary(3);
+                        if w.is_empty() {
+                            writers.recent_summary(3, now)
+                        } else {
+                            w
+                        }
+                    })
+                {
                     alerts.push(a);
                 }
             }
@@ -1369,7 +1547,8 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                 notify::send_async(cfg, d.alert, d.wall, now);
             }
         }
-        if !cfg.dry_run && !once {
+        if !cfg.dry_run && !once && now - last_status >= 5 {
+            last_status = now;
             let alerts: Vec<serde_json::Value> = sentinel
                 .active()
                 .into_iter()
@@ -1390,12 +1569,13 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
         if once {
             return Ok(());
         }
-        // Tick at the fast interval; each disk is checked only when due.
+        // Tick every 2 s (RT-1); each disk is judged only when due.
         std::thread::sleep(
             sentinel
                 .settings
                 .fast_interval
-                .min(sentinel.settings.interval),
+                .min(sentinel.settings.interval)
+                .min(SAMPLE_EVERY),
         );
     }
 }
@@ -1407,6 +1587,92 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    fn at_pct(pct: u64) -> Usage {
+        Usage {
+            total: 100 * GIB,
+            used: pct * GIB,
+            avail: (100 - pct) * GIB,
+            inodes_total: 1000,
+            inodes_used: 10,
+            readonly: false,
+        }
+    }
+
+    #[test]
+    fn a_spike_that_went_back_is_alerted_once() {
+        let st = Settings::default();
+        let mut s = Sampler::default();
+        s.sample("/", &at_pct(70), 100, st.warn_pct);
+        s.sample("/", &at_pct(98), 102, st.warn_pct);
+        s.sample("/", &at_pct(71), 104, st.warn_pct);
+        let p = s.take("/").unwrap();
+        assert_eq!(p.pct, 98.0);
+        let a = s
+            .spike_alert(
+                "/",
+                &p,
+                &at_pct(71),
+                Level::Ok,
+                &st,
+                "h",
+                "backup wrote 27 GiB",
+                110,
+            )
+            .expect("spike alerted");
+        assert_eq!(a.severity, Severity::Critical);
+        assert_eq!(a.key, "spike:/");
+        assert!(
+            a.body.contains("27 GiB was written and freed") && a.body.contains("backup"),
+            "{}",
+            a.body
+        );
+        // once per 10 minutes
+        s.sample("/", &at_pct(99), 120, st.warn_pct);
+        let p = s.take("/").unwrap();
+        assert!(s
+            .spike_alert("/", &p, &at_pct(70), Level::Ok, &st, "h", "", 130)
+            .is_none());
+        assert!(s
+            .spike_alert("/", &p, &at_pct(70), Level::Ok, &st, "h", "", 800)
+            .is_some());
+    }
+
+    #[test]
+    fn no_spike_when_still_high_or_already_alerted() {
+        let st = Settings::default();
+        let mut s = Sampler::default();
+        s.sample("/", &at_pct(97), 100, st.warn_pct);
+        let p = s.take("/").unwrap();
+        // still critical now: the normal level alert covers it
+        assert!(s
+            .spike_alert("/", &p, &at_pct(96), Level::Ok, &st, "h", "", 104)
+            .is_none());
+        // a critical alert is already active
+        assert!(s
+            .spike_alert("/", &p, &at_pct(80), Level::Critical, &st, "h", "", 104)
+            .is_none());
+        // never reached a level
+        s.sample("/", &at_pct(60), 100, st.warn_pct);
+        let p = s.take("/").unwrap();
+        assert!(s
+            .spike_alert("/", &p, &at_pct(50), Level::Ok, &st, "h", "", 104)
+            .is_none());
+    }
+
+    #[test]
+    fn fast_fill_is_seen_from_samples() {
+        let mut s = Sampler::default();
+        // +1 GiB every 2 s with 30 GiB free: full in about a minute
+        for i in 0..5u64 {
+            s.sample("/", &at_pct(60 + i), 100 + 2 * i as i64, 85.0);
+        }
+        assert!(s.fast("/"));
+        let mut slow = Sampler::default();
+        slow.sample("/", &at_pct(60), 100, 85.0);
+        slow.sample("/", &at_pct(60), 110, 85.0);
+        assert!(!slow.fast("/"));
+    }
 
     fn mount(p: &str) -> Mount {
         Mount {

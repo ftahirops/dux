@@ -303,7 +303,13 @@ pub struct Writers {
     last_at: i64,
     /// Bytes per second written by each cgroup over the last interval.
     pub rates: Vec<(String, f64)>,
+    /// Bytes each cgroup wrote recently and when it was last seen writing,
+    /// kept for `RECENT_SECS` even after the unit exited (spec RT-5).
+    recent: HashMap<String, (u64, i64)>,
 }
+
+/// How long a unit's recent writes are remembered after it was last seen.
+pub const RECENT_SECS: i64 = 600;
 
 /// Parse one io.stat file: written bytes, taking the largest device line so a
 /// device-mapper volume and its disk are not added together.
@@ -380,11 +386,43 @@ impl Writers {
                 })
                 .collect();
             rates.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (k, r) in &rates {
+                let e = self.recent.entry(k.clone()).or_insert((0, now));
+                e.0 += (*r * dt) as u64;
+                e.1 = now;
+            }
             rates.truncate(8);
             self.rates = rates;
         }
+        self.recent
+            .retain(|_, (_, seen)| now - *seen <= RECENT_SECS);
         self.last = cur;
         self.last_at = now;
+    }
+
+    /// Units that wrote the most in the last `RECENT_SECS`, including ones
+    /// that have exited since: "backup (exited) 4.2 GiB in 10 min".
+    pub fn recent_summary(&self, n: usize, now: i64) -> String {
+        let mut v: Vec<(&String, &(u64, i64))> = self
+            .recent
+            .iter()
+            .filter(|(_, (b, _))| *b >= 1 << 20)
+            .collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+        v.iter()
+            .take(n)
+            .map(|(k, (b, seen))| {
+                let gone = !self.last.contains_key(*k) || now - seen > 120;
+                format!(
+                    "{}{} wrote {} in the last {} min",
+                    friendly_cgroup(k),
+                    if gone { " (exited or idle)" } else { "" },
+                    crate::util::human(*b as i64),
+                    RECENT_SECS / 60
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     pub fn summary(&self, n: usize) -> String {
@@ -689,11 +727,29 @@ pub fn attribution_alert(
     }
     if let Some(used) = statvfs_used {
         let gap = used.saturating_sub(tree.root.total_bytes);
-        if gap >= (2u64 << 30).max(used / 20) {
-            body.push_str(&format!(
-                "{} used but not found in any file: likely deleted files still held open (run `dux deleted-open`)\n",
-                crate::util::human(gap as i64)
-            ));
+        // No folder to name, or space the walk cannot see: name the deleted
+        // files still held open on this disk (spec RT-6).
+        if gap >= (2u64 << 30).max(used / 20) || growing.is_empty() {
+            let dev = std::fs::metadata(mount)
+                .map(|m| std::os::unix::fs::MetadataExt::dev(&m))
+                .ok();
+            let held = dev.and_then(|d| {
+                let all = crate::deleted::deleted_open().ok()?;
+                let (total, lines) = crate::deleted::summary_on(&all, d, 3);
+                (total >= 1 << 20).then_some((total, lines))
+            });
+            match held {
+                Some((total, lines)) => body.push_str(&format!(
+                    "{} is held by deleted files still open (freed when the process closes them or restarts):\n  {}\n",
+                    crate::util::human(total as i64),
+                    lines.join("\n  ")
+                )),
+                None if gap >= (2u64 << 30).max(used / 20) => body.push_str(&format!(
+                    "{} used but not found in any file (hidden under a mount point, a filesystem snapshot or reserved space)\n",
+                    crate::util::human(gap as i64)
+                )),
+                None => {}
+            }
         }
     }
     if body.is_empty()
@@ -852,7 +908,12 @@ mod tests {
         assert!(a.title.contains("/var/log/journal (+2 GiB)"), "{}", a.title);
         assert!(a.body.contains("journalctl --vacuum-size=1G"));
         assert!(a.body.contains("writing now: docker:app"));
-        assert!(a.body.contains("likely deleted files still held open"));
+        assert!(
+            a.body.contains("held by deleted files still open")
+                || a.body.contains("not found in any file"),
+            "{}",
+            a.body
+        );
         // A quiet baseline walk with nothing growing sends nothing.
         assert!(
             attribution_alert("h", "/", Reason::Baseline, &t, &[], Some(3 << 30), "").is_none()
