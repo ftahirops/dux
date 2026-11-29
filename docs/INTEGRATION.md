@@ -377,8 +377,14 @@ space went, what grew and who writes it.
 - **`key`:** stays the same for one condition, so a platform can group alerts
   by it: `space:<mount>`, `inodes:<mount>`, `fill:<mount>`, `burst:<mount>`,
   `readonly:<mount>`, `unresponsive:<mount>`, `auto:readonly`,
-  `where:<mount>` (folder attribution), and since 1.1 `spike:<mount>`,
-  `growing:<folder>`, `enospc:<unit>`, `quota:<unit>`, `fserror:<unit>`.
+  `where:<mount>` (folder attribution); health probes: `fserrors:<device>`
+  (kernel filesystem error count), `raid:<md>`, `latency:<disk>`,
+  `pressure:<io|memory>`, `smart:<disk>`; automatic cleanup: `auto:<mount>`,
+  `auto-notice:<mount>` (build output announced 24 h ahead),
+  `regrow:<path>` (a cleaned folder grew back); and since 1.1
+  `spike:<mount>`, `growing:<folder>`, `enospc:<unit>`, `quota:<unit>`,
+  `fserror:<unit>` (a filesystem error in the journal, by unit; not the same
+  as `fserrors:<device>`).
 - **Lowest severity sent:** set by `min_push` (default `warning`).
 - **Rate limit:** `max_per_hour` (30); extra alerts are summarised.
 
