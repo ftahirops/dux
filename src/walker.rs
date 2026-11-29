@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+pub use compact_str::CompactString;
+
 pub const TOP_FILES: usize = 5;
 /// Files smaller than this are never listed as a folder's largest files.
 /// Keeping names only for big files is most of the memory saving.
@@ -29,13 +31,14 @@ pub const TOP_MIN_BYTES: u64 = 1 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileEntry {
-    pub name: String,
+    pub name: CompactString,
     pub bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DirNode {
-    pub name: String,
+    /// Inline up to 24 bytes: most folder names need no heap allocation.
+    pub name: CompactString,
     /// Allocated bytes of the files directly in this directory (plus the
     /// directory's own blocks).
     pub own_bytes: u64,
@@ -270,7 +273,7 @@ fn stat_at(parent: libc::c_int, name: &CStr) -> Option<libc::stat> {
 fn push_top(top: &mut Vec<FileEntry>, name: &CStr, bytes: u64) {
     if top.len() < TOP_FILES || top.last().is_some_and(|l| bytes > l.bytes) {
         let e = FileEntry {
-            name: String::from_utf8_lossy(name.to_bytes()).into_owned(),
+            name: CompactString::from_utf8_lossy(name.to_bytes()),
             bytes,
         };
         let pos = top
@@ -285,7 +288,13 @@ fn push_top(top: &mut Vec<FileEntry>, name: &CStr, bytes: u64) {
 /// Walk one directory whose fd is already open. `path` is its full path,
 /// used only to recognise mount points below it.
 #[allow(clippy::unnecessary_cast)]
-fn walk_dir(ctx: &Ctx, fd: libc::c_int, path: &[u8], name: String, self_blocks: u64) -> DirNode {
+fn walk_dir(
+    ctx: &Ctx,
+    fd: libc::c_int,
+    path: &[u8],
+    name: CompactString,
+    self_blocks: u64,
+) -> DirNode {
     let mut node = DirNode {
         name,
         own_bytes: self_blocks,
@@ -419,7 +428,7 @@ fn walk_dir(ctx: &Ctx, fd: libc::c_int, path: &[u8], name: String, self_blocks: 
     node.children = subdirs
         .into_par_iter()
         .map(|(cname, blocks)| {
-            let child_name = String::from_utf8_lossy(cname.to_bytes()).into_owned();
+            let child_name = CompactString::from_utf8_lossy(cname.to_bytes());
             let mut child_path = path.to_vec();
             if child_path != b"/" {
                 child_path.push(b'/');
@@ -443,6 +452,10 @@ fn walk_dir(ctx: &Ctx, fd: libc::c_int, path: &[u8], name: String, self_blocks: 
         })
         .collect();
     node.children.sort_by(|a, b| a.name.cmp(&b.name));
+    // collect() reserves at least 4 slots; a folder with one subfolder would
+    // carry three empty 144-byte slots (22 MB on a 290k-folder disk).
+    node.children.shrink_to_fit();
+    node.top_files.shrink_to_fit();
     finish(node)
 }
 
@@ -582,7 +595,7 @@ pub fn walk_with(root: &str, threads: usize, opts: WalkOptions) -> Result<(Tree,
             &ctx,
             fd,
             &root_bytes,
-            root.to_string(),
+            root.into(),
             (st.st_blocks as u64) * 512,
         )
     });
@@ -651,7 +664,9 @@ pub fn prune(n: &DirNode, min: u64) -> DirNode {
             .iter()
             .filter(|c| c.total_bytes >= min)
             .map(|c| prune(c, min))
-            .collect(),
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .into_vec(),
         skipped_mounts: n.skipped_mounts,
         errors: n.errors,
         markers: n.markers,
@@ -669,7 +684,7 @@ pub fn graft(n: &mut DirNode, parts: &[&str], new: DirNode) -> Option<u64> {
         .saturating_sub(n.children.iter().map(|c| c.total_apparent).sum::<u64>());
     let old = if rest.is_empty() {
         let mut new = new;
-        new.name = first.to_string();
+        new.name = (*first).into();
         match n.children.binary_search_by(|c| c.name.as_str().cmp(first)) {
             Ok(i) => {
                 let o = n.children[i].total_bytes;

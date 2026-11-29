@@ -1,8 +1,7 @@
-# dux 1.0 / 1.1: integration specification for xgenstack
+# dux 1.1: integration specification for xgenstack
 
-This document describes what dux **1.0.0** provides, plus the 1.1 work
-(snapshot as cache, `dux analyze`, faster detection) built on branch
-`dev/spec-1.0` and not yet released, so that xgenstack (or any other
+This document describes what dux **1.1.0** provides (released 2026-11-29;
+snapshot as cache, `dux analyze`, faster detection), so that xgenstack (or any other
 platform) can use it as a disk-analysis backend. Every command, field and
 figure below was checked by running it on 2026-11-29
 (vps1, Ubuntu 24.04, 185 GiB root, 3.7 M files, 12 CPUs).
@@ -143,16 +142,16 @@ a walk grows with the number of files, not with their size.
 | --- | --- | --- | --- |
 | `dux` / `dux ui [PATH]` | terminal UI | no | n/a |
 | `dux sentinel --once` | df-style check of every disk; alerts on thresholds | **yes** | < 1 s |
-| `dux analyze [PATH] [--folders N] [--inode-folders N] [--files N]` | the `dux.analyze/1` document (section 4) | always JSON | 5.7 s / 84 MB (snapshot) |
-| `dux where [PATH] [--top N]` | folders and growth from the last snapshot (instant) | yes | 0.6 s |
-| `dux biggest [-n N] [--files\|--folders] [--min SIZE] [-l]` | biggest files and folders | yes | 0.2 s / 79 MB (snapshot); 12 s walking |
+| `dux analyze [PATH] [--folders N] [--inode-folders N] [--files N]` | the `dux.analyze/1` document (section 4) | always JSON | 6.6 s / 66 MB (snapshot) |
+| `dux where [PATH] [--top N]` | folders and growth from the last snapshot (instant) | yes | 0.2 s / 60 MB |
+| `dux biggest [-n N] [--files\|--folders] [--min SIZE] [-l]` | biggest files and folders | yes | 0.1 s / 57 MB (snapshot); 12 s walking |
 | `dux logs [-n N] [--min SIZE] [--sample S] [-l]` | every log: size, growth/min, writer, service, container | yes | 3.2 s (3 s is the growth sample) / 79 MB |
 | `dux docker [--top N] [--big-log SIZE]` | Docker/Podman: stacks, images, containers, volumes, build cache | yes | 2 s / 44 MB |
 | `dux projects [-n N] [--stale-days D]` | projects and apps: source, build output, git | yes | 2.9 s (snapshot) |
 | `dux leaks` | deleted files still held open | yes | 0.02 s |
 | `dux io [--interval S] [--count N] [--top N]` | live I/O per disk, process and file | yes | interval × count |
-| `dux fix [--level 1-3] [--stale-days D] [--quick]` | the checked Cleanup list | yes | 6.9 s / 81 MB (snapshot); 58 s walking |
-| `dux doctor [PATH]` | health report: usage, top folders, space users, fixes | yes (= `analyze`) | 7.8 s (snapshot) |
+| `dux fix [--level 1-3] [--stale-days D] [--quick]` | the checked Cleanup list | yes | 5.0 s / 62 MB (snapshot); 58 s walking |
+| `dux doctor [PATH]` | health report: usage, top folders, space users, fixes | yes (= `analyze`) | 5.4 s / 65 MB JSON, 6.5 s / 106 MB text (snapshot) |
 | `dux never-touch add\|remove\|list` | manage the never-touch list | `list`: `{file, paths}` | instant |
 | `dux actions on\|off` | emergency brake for every change | status: `{actions_allowed, kill_switch}` | instant |
 | `dux auto` | automatic-cleanup state | `{enabled, start_pct, stop_pct, approved, folders, announced, kept, watched}` | instant |
@@ -490,7 +489,7 @@ One versioned document. From the sentinel's snapshot when it is younger than
 - **Contract:** fields are only ever added under `dux.analyze/1`, never
   renamed or removed. `entries` counts files and folders under a folder,
   itself included; `own_files` counts files directly inside it.
-- **Measured on vps1** (3.3 M files, from the snapshot): 5.7 s, 84 MB peak.
+- **Measured on vps1** (3.6 M files, from the snapshot, static build): 6.6 s, 66 MB peak.
   Sizes match `du` (checked on `/etc` and `/usr`).
 
 ### 10.2 Snapshot as cache (BUILT)
@@ -505,17 +504,23 @@ One versioned document. From the sentinel's snapshot when it is younger than
 - **`where --json`:** `{path, filesystem, bytes, entries, snapshot_at,
   snapshot_age_seconds, folders: [{path, bytes}], previous_at,
   changes: [{path, before, after, delta}]}`.
-- **Memory (peak, vps1, 3.3–3.7 M files):**
+- **Memory (peak, vps1, 3.6 M files, the released static build):**
 
 | Process | 1.0 | 1.1 |
 | --- | --- | --- |
-| sentinel during a walk | 150 MB | 80 MB |
-| sentinel idle | 75 MB | 8 MB |
-| `dux analyze` | n/a | 84 MB |
-| `dux fix --json` | 116 MB | 81 MB |
-| `dux web` | 176 MB | 82 MB |
-| `dux doctor` (text) | ~130 MB | 119 MB |
-| `dux where` | 147 MB | below the sentinel's peak (previous snapshot trimmed first) |
+| sentinel during a walk | 150 MB | 59 MB |
+| sentinel idle | 75 MB | 7 MB |
+| `dux analyze` | n/a | 66 MB |
+| `dux fix --json` | 116 MB | 62 MB |
+| `dux web` | 176 MB | 82 MB (not re-measured for 1.1.0) |
+| `dux doctor` (text) | ~130 MB | 106 MB |
+| `dux where --json` | 147 MB | 60 MB |
+
+- **Sentinel CPU (vps1, 300 s, `/` growing 5.8 MB/s, one walk in the window):**
+  0.11 % of one core. While a disk grows, open files are read only for
+  processes writing 1 MiB/s or more.
+- Memory grows with the number of folders (about 150 bytes each in the
+  tree), not with file sizes.
 
 ### 10.3 Log content analysis (PROPOSED, not decided)
 

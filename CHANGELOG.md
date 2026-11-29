@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (unreleased, on branch dev/spec-1.0)
+## 1.1.0 (2026-11-29)
 
 Spec section 4.8 (owner decision 2026-11-29).
 
@@ -21,7 +21,10 @@ Spec section 4.8 (owner decision 2026-11-29).
 - `dux analyze --json`: one versioned document (`dux.analyze/1`) for
   platforms; `--json` now works for `where`, `doctor`, `actions`, `auto`,
   `never-touch list`.
-- Memory: sentinel peak 150 MB -> 80 MB, idle 75 MB -> 8 MB.
+- Memory (3.6 M files, static build): sentinel peak 150 MB -> 59 MB, idle
+  75 MB -> 7 MB; folder lists trimmed to size, short names stored inline,
+  freed heap returned after walks. Sentinel CPU 0.11 % of a core while a
+  disk grows: only processes writing 1 MiB/s or more are looked at.
 - Fixed: the sentinel's sandbox hid /tmp, /var/tmp and /usr/lib/modules from
   its walks (PrivateTmp, ProtectKernelModules removed; a warning if a folder
   is hidden); the walk filter no longer allocates for every file.

@@ -167,7 +167,7 @@ mod tests {
         };
         data.total_bytes = 8192;
         let mut root = DirNode {
-            name: root_path.clone(),
+            name: root_path.clone().into(),
             children: vec![data],
             ..DirNode::default()
         };

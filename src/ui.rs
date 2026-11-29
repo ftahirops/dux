@@ -2160,8 +2160,9 @@ mod tests {
         .unwrap();
         std::fs::write(d.join("shop/web/node_modules/x/a.js"), vec![1u8; 2 << 20]).unwrap();
         std::fs::create_dir_all(d.join("logs")).unwrap();
-        std::fs::write(d.join("logs/a.log.1"), vec![1u8; 2 << 20]).unwrap();
-        std::fs::write(d.join("big.bin"), vec![1u8; 8 << 20]).unwrap();
+        // Logs under 10 MiB are not collected by the report walk.
+        std::fs::write(d.join("logs/a.log.1"), vec![1u8; 11 << 20]).unwrap();
+        std::fs::write(d.join("big.bin"), vec![1u8; 16 << 20]).unwrap();
         let root = d.to_string_lossy().into_owned();
         let mut app = App::new(&root);
         app.data = gather::gather_fresh(&root, 2, None);

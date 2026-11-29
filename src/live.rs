@@ -166,6 +166,10 @@ pub struct Sampler {
     sizes: HashMap<(u64, u64), u64>,
     /// (time, path, growth) events for the one-minute window.
     window: VecDeque<(Instant, String, i64, u64)>,
+    /// When set, open files are read only for processes that wrote at least
+    /// this many bytes per second since the last sample (the sentinel's
+    /// rescan: reading every process's fds costs ~10k syscalls a round).
+    min_write_bps: Option<f64>,
 }
 
 /// Whole-disk read and write sectors from /proc/diskstats.
@@ -250,6 +254,16 @@ fn interesting(path: &str) -> bool {
 }
 
 impl Sampler {
+    /// A sampler that looks only at the open files of processes writing at
+    /// least `bps`. A new writer's files get a baseline on the first round it
+    /// is seen writing, and their growth on the next.
+    pub fn writers_only(bps: f64) -> Sampler {
+        Sampler {
+            min_write_bps: Some(bps),
+            ..Sampler::default()
+        }
+    }
+
     pub fn sample(&mut self) -> Live {
         let now = Instant::now();
         let dt = self
@@ -313,8 +327,17 @@ impl Sampler {
             };
             // Scan open files of processes doing I/O, and of every process on
             // the first round so later rounds have baselines.
-            if rb + wb + rc + wc == 0 && !(first_round || prev.is_none()) {
-                continue;
+            match self.min_write_bps {
+                Some(min) => {
+                    if prev.is_none() || (wc.max(wb) as f64) < min * dt {
+                        continue;
+                    }
+                }
+                None => {
+                    if rb + wb + rc + wc == 0 && !(first_round || prev.is_none()) {
+                        continue;
+                    }
+                }
             }
             let name = std::fs::read_to_string(e.path().join("comm"))
                 .unwrap_or_default()
@@ -532,6 +555,33 @@ mod tests {
             .grown_minute
             .iter()
             .any(|(p, g, _)| *p == wpath && *g == 1 << 20));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn writers_only_sampler_finds_a_fast_writer() {
+        let d = std::env::temp_dir().join(format!("dux-live-w-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let w = d.join("fast.log");
+        let mut f = std::fs::File::create(&w).unwrap();
+        let mut s = Sampler::writers_only((1 << 20) as f64);
+        let _ = s.sample();
+        let write = |f: &mut std::fs::File| {
+            f.write_all(&vec![1u8; 8 << 20]).unwrap();
+            f.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        write(&mut f);
+        let _ = s.sample(); // a baseline for the new writer's files
+        write(&mut f);
+        let live = s.sample();
+        let wpath = w.to_string_lossy().into_owned();
+        let wf = live
+            .writing
+            .iter()
+            .find(|x| x.path == wpath)
+            .expect("fast writer's file listed");
+        assert!(wf.growth_bps >= (1 << 20) as f64, "{wf:?}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

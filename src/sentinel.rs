@@ -1597,6 +1597,8 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                 {
                     alerts.push(a);
                 }
+                drop(tree);
+                attrib::WalkScheduler::release_memory();
             }
         }
         for d in sentinel.admit(alerts, now) {

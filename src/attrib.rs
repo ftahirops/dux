@@ -689,6 +689,17 @@ impl WalkScheduler {
         Some((done.mount, done.reason, tree, changes))
     }
 
+    /// Give the walk's freed memory back to the system. glibc keeps freed
+    /// heap in its per-thread arenas (70 MB after a 3.7 M-entry walk);
+    /// musl returns it on its own.
+    pub fn release_memory() {
+        #[cfg(target_env = "gnu")]
+        // SAFETY: malloc_trim only releases free heap pages.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+
     #[cfg(test)]
     pub fn running(&self) -> bool {
         self.running.is_some()

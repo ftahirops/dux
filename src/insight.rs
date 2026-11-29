@@ -841,7 +841,7 @@ pub fn apps(tree: &Tree) -> Vec<(String, String, u64, i64)> {
                 let label = if top == "home" {
                     format!("home of {}", c.name)
                 } else {
-                    c.name.clone()
+                    c.name.to_string()
                 };
                 out.push((
                     label,

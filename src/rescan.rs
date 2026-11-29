@@ -91,7 +91,7 @@ impl Rescanner {
                 }
             });
         Rescanner {
-            live: crate::live::Sampler::default(),
+            live: crate::live::Sampler::writers_only(MIN_FILE_RATE),
             last_look: 0,
             walked: HashMap::new(),
             alerted: HashMap::new(),
@@ -181,7 +181,10 @@ impl Rescanner {
             }
         };
         let after = node.total_bytes;
-        let (old, at) = match patch(&self.dir, &done.mount, &done.folder, node, found, PATCH_MIN) {
+        let patched = patch(&self.dir, &done.mount, &done.folder, node, found, PATCH_MIN);
+        // patch() loaded the whole snapshot; give that memory back.
+        crate::attrib::WalkScheduler::release_memory();
+        let (old, at) = match patched {
             Ok(Some(x)) => x,
             Ok(None) => return None,
             Err(e) => {

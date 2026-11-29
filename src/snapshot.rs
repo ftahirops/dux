@@ -81,7 +81,7 @@ impl Reader<'_> {
 fn dec_node(r: &mut Reader, depth: usize, v2: bool) -> Result<DirNode> {
     anyhow::ensure!(depth < 4096, "snapshot nesting too deep");
     let mut n = DirNode {
-        name: r.s()?,
+        name: r.s()?.into(),
         own_bytes: r.u()?,
         total_apparent: r.u()?,
         own_files: r.u()?,
@@ -98,13 +98,15 @@ fn dec_node(r: &mut Reader, depth: usize, v2: bool) -> Result<DirNode> {
     anyhow::ensure!(tops <= 64, "snapshot corrupt: too many top files");
     for _ in 0..tops {
         n.top_files.push(FileEntry {
-            name: r.s()?,
+            name: r.s()?.into(),
             bytes: r.u()?,
         });
     }
     let kids = r.u()? as usize;
     anyhow::ensure!(kids <= 50_000_000, "snapshot corrupt: child count");
-    n.children.reserve(kids.min(1 << 16));
+    n.top_files.shrink_to_fit();
+    // Exact: reserve() would round small lists up to 4 slots.
+    n.children.reserve_exact(kids.min(1 << 16));
     for _ in 0..kids {
         n.children.push(dec_node(r, depth + 1, v2)?);
     }

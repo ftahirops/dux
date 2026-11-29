@@ -358,7 +358,7 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream) {
                 .map(|n| {
                     let mut v: Vec<&crate::walker::DirNode> = n.children.iter().collect();
                     v.sort_by_key(|c| std::cmp::Reverse(c.total_bytes));
-                    v.iter().map(|c| json!({"name": c.name, "bytes": c.total_bytes, "entries": c.total_entries, "dirs": !c.children.is_empty()})).collect()
+                    v.iter().map(|c| json!({"name": c.name.as_str(), "bytes": c.total_bytes, "entries": c.total_entries, "dirs": !c.children.is_empty()})).collect()
                 })
                 .unwrap_or_default();
             api_json(&mut s, json!({"path": p, "children": kids}));

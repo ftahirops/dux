@@ -16,6 +16,7 @@ dux projects        projects and apps: source, build output, caches, git
 dux fix             every cleanup suggestion, rated; pick and apply (--dry-run, --details)
 dux leaks           deleted files still held open: space you cannot see
 dux io              live disk I/O: who writes and reads which files
+dux analyze --json  one versioned document (dux.analyze/1) for platforms and scripts
 dux web             read-only web dashboard, JSON API and Prometheus metrics
 dux sentinel        the watcher (installed as the dux-sentinel service)
 dux auto            automatic cleanup: what is approved, announced and watched
@@ -26,10 +27,36 @@ dux never-touch     paths dux must never change: add, remove, list
 Reports are short by default; switches show more. Every walk shows live
 progress. Nothing changes on disk unless you ask (`--fix`, `dux fix`, the
 Cleanup view) or approve automatic cleanup. Every read command takes `--json`.
+Reports read the sentinel's last snapshot when it is under 75 minutes old;
+`--fresh` walks the disk now.
 
-> **Release 1.0.0**, built to the approved specification
+> **Release 1.1.0**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md). This release ships for x86_64 (`.deb`, `.rpm`,
-> static binary); arm64 packages follow in a later release.
+> static binary); arm64 packages follow in a later release. Platforms that
+> embed dux: see [docs/INTEGRATION.md](docs/INTEGRATION.md).
+
+## What is new in 1.1
+
+- **Faster alerts:** free space is sampled every 2 seconds; a disk that would
+  be full within 10 minutes is judged at once (a test fill alerted within 1
+  second), and a level reached and left between checks is alerted as a spike.
+- **The journal is watched** for "No space left on device", quota and
+  filesystem errors, each named by its service.
+- **Who wrote it, even after it exited:** writers per service are remembered
+  for 10 minutes; deleted files still held open are named in alerts.
+- **Rescan where it grows:** while a disk grows fast, the folder being written
+  is walked on its own and patched into the snapshot; 1 GiB of growth since
+  the last full walk alerts with the folder and the writer.
+- **Reports in seconds:** `doctor`, `fix`, `biggest`, `logs`, `projects`,
+  `analyze`, the UI and `dux web` read the sentinel's snapshot instead of
+  walking (`dux fix` 58 s -> 7 s on 3.6 M files). Each says how old its data
+  is; `--fresh` walks now; vanished targets are dropped before they are shown.
+- **`dux analyze --json`:** one versioned document for platforms; `--json` now
+  also works for `where`, `doctor`, `actions`, `auto` and `never-touch list`.
+- **Lighter:** less memory for the folder tree; the sentinel no longer reads
+  every process's open files while a disk grows.
+- **Fixed:** the sentinel's sandbox hid `/tmp`, `/var/tmp` and
+  `/usr/lib/modules` from its walks.
 
 ## What is new in 1.0
 
