@@ -212,12 +212,23 @@ impl App {
     }
 
     fn reload(&mut self) {
+        self.reload_opts(false)
+    }
+
+    /// Start a scan: from the sentinel's snapshot when it is young, or a
+    /// walk now when `fresh` (F5, after a cleanup).
+    fn reload_opts(&mut self, fresh: bool) {
         let (tx, rx) = channel();
         let root = self.root.clone();
         let p = self.progress.clone();
         p.store(0, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let _ = tx.send(gather::gather(&root, 4, Some(p)));
+            let g = if fresh {
+                gather::gather_fresh(&root, 4, Some(p))
+            } else {
+                gather::gather(&root, 4, Some(p))
+            };
+            let _ = tx.send(g);
         });
         self.rx = Some(rx);
         self.loading = true;
@@ -1753,7 +1764,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         if job.done() && matches!(code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
             app.v.job = None;
             app.message = "Rescanning after the cleanup...".into();
-            app.reload();
+            app.reload_opts(true);
         }
         return false;
     }
@@ -1768,7 +1779,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         KeyCode::F(10) => return true,
         KeyCode::F(5) => {
             app.message = "Rescanning...".into();
-            app.reload();
+            app.reload_opts(true);
             return false;
         }
         KeyCode::F(2) if matches!(app.tab, DOCKER | LOGS | PROJECTS | SERVICES) => {
@@ -1841,7 +1852,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         KeyCode::End => app.sel[t] = rows.saturating_sub(1),
         KeyCode::Char('r') if t != BROWSE => {
             app.message = "Rescanning...".into();
-            app.reload();
+            app.reload_opts(true);
         }
         KeyCode::F(2) if t == BROWSE => {
             app.sel[DISKS] = app
@@ -2153,7 +2164,7 @@ mod tests {
         std::fs::write(d.join("big.bin"), vec![1u8; 8 << 20]).unwrap();
         let root = d.to_string_lossy().into_owned();
         let mut app = App::new(&root);
-        app.data = gather::gather(&root, 2, None);
+        app.data = gather::gather_fresh(&root, 2, None);
         app.loading = false;
         app.picked = vec![false; app.data.fixes.len()];
         app.list_dir();
@@ -2334,7 +2345,7 @@ mod tests {
         .unwrap();
         let root = d.to_string_lossy().into_owned();
         let mut app = App::new(&root);
-        app.data = gather::gather(&root, 2, None);
+        app.data = gather::gather_fresh(&root, 2, None);
         let mut r = crate::docker::Report::default();
         for i in 0..1000 {
             r.containers.push(crate::docker::Container {

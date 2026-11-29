@@ -1,6 +1,7 @@
 mod api;
 mod attrib;
 mod auto;
+mod cache;
 mod catalog;
 mod cleanup;
 mod config;
@@ -40,6 +41,11 @@ struct Cli {
     /// Emit machine-readable JSON instead of a table (read commands).
     #[arg(long, global = true)]
     json: bool,
+
+    /// Walk the disk now instead of using the sentinel's snapshot (when it
+    /// is younger than 75 minutes).
+    #[arg(long, global = true)]
+    fresh: bool,
 
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -334,6 +340,7 @@ fn real_main() -> Result<()> {
     let matches = cli_command().get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
     let json = cli.json;
+    cache::set_fresh(cli.fresh);
     // Commands that walk the disk show live progress on a terminal.
     if matches!(
         cli.cmd,
@@ -770,11 +777,9 @@ fn real_main() -> Result<()> {
             let width = util::term_width().max(60);
             let st = &b.tree.stats;
             println!(
-                "{p}: {} in {} files and {} folders (walked in {:.0}s){}",
+                "{p}: {} ({}){}",
                 human(b.tree.root.total_bytes as i64),
-                st.files,
-                st.dirs,
-                st.seconds,
+                source_line(b.snapshot_at, st.entries, st.seconds, now),
                 if st.errors > 0 {
                     format!(", {} entries unreadable", st.errors)
                 } else {
@@ -823,7 +828,12 @@ fn real_main() -> Result<()> {
                     );
                 }
             }
-            if let Ok(Some(prev)) = snapshot::load(std::path::Path::new(snapshot::DEFAULT_DIR), &p)
+            // From the snapshot already: `dux where` shows what grew between
+            // snapshots, without holding a second tree in memory.
+            if b.snapshot_at.is_some() {
+                println!("\nWhat grew between snapshots: dux where {p}");
+            } else if let Ok(Some(prev)) =
+                snapshot::load(std::path::Path::new(snapshot::DEFAULT_DIR), &p)
             {
                 let ch: Vec<_> = walker::diff(&prev.root, &b.tree.root, 64 << 20)
                     .into_iter()
@@ -872,8 +882,11 @@ fn real_main() -> Result<()> {
             }
             let h = |b: u64| human(b as i64);
             println!(
-                "Logs on {p} (walked in {:.1}s, logs of 10 MiB and up)",
-                r.walk_seconds
+                "Logs on {p} ({}, logs of {min} and up)",
+                match r.snapshot_at {
+                    Some(t) => snapshot_words(t, now),
+                    None => format!("walked in {:.1}s", r.walk_seconds),
+                }
             );
             // Grouped by owner (spec CLI-5): OS, journal, web server, database,
             // container, pm2, .NET, app (by the systemd service writing it).
@@ -1051,7 +1064,13 @@ fn real_main() -> Result<()> {
             fixes,
         }) => {
             let p = path.to_string_lossy().into_owned();
-            let (tree, _) = walker::walk_with(&p, threads, walker::WalkOptions::default())?;
+            let (tree, snapshot_at) = match cache::load(&p, util::now_secs()) {
+                Some(c) => (c.tree, Some(c.at)),
+                None => (
+                    walker::walk_with(&p, threads, walker::WalkOptions::default())?.0,
+                    None,
+                ),
+            };
             let projects = insight::projects(&tree);
             let apps = insight::apps(&tree);
             let now = util::now_secs();
@@ -1061,10 +1080,9 @@ fn real_main() -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{p}: {} projects found, walked {} entries in {:.1}s",
+                "{p}: {} projects found, {}",
                 projects.len(),
-                tree.stats.entries,
-                tree.stats.seconds
+                source_line(snapshot_at, tree.stats.entries, tree.stats.seconds, now)
             );
             println!(
                 "\n  {:<22} {:<26} {:>10} {:>10} {:>10} {:>6}  {:<14} path",
@@ -1542,6 +1560,23 @@ fn real_main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// "from the snapshot of 12 min ago (--fresh walks now)".
+fn snapshot_words(at: i64, now: i64) -> String {
+    let _ = now;
+    match util::ago(at).as_str() {
+        "now" => "from the snapshot just taken; --fresh walks now".to_string(),
+        a => format!("from the snapshot of {a} ago; --fresh walks now"),
+    }
+}
+
+/// Where a report's folder sizes come from: the snapshot, or a walk just done.
+fn source_line(snapshot_at: Option<i64>, entries: u64, seconds: f64, now: i64) -> String {
+    match snapshot_at {
+        Some(t) => format!("{} entries, {}", entries, snapshot_words(t, now)),
+        None => format!("walked {entries} entries in {seconds:.1}s"),
+    }
 }
 
 #[cfg(test)]

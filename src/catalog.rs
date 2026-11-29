@@ -145,7 +145,28 @@ pub enum FileRule {
     Installer,
 }
 
+/// Could a file with this name match any rule? A cheap byte check run on
+/// every file of a walk before the full rules (which allocate).
+fn name_may_match(name: &[u8]) -> bool {
+    fn ends_ci(n: &[u8], suf: &[u8]) -> bool {
+        n.len() >= suf.len() && n[n.len() - suf.len()..].eq_ignore_ascii_case(suf)
+    }
+    const SUFFIXES: &[&[u8]] = &[
+        b".sql", b".gz", b".zst", b".xz", b".bz2", b".dump", b".pgdump", b".orig", b".rej",
+        b".log", b".bak", b".old", b".tmp", b".swp", b".swo", b".wpress", b".zip", b".daf",
+        b".jpa", b".jps", b".php", b"~",
+    ];
+    SUFFIXES.iter().any(|s| ends_ci(name, s))
+        || name.starts_with(b"core")
+        || name.len() >= 7 && name[..7].eq_ignore_ascii_case(b"backup_")
+        || name.windows(3).any(|w| w.eq_ignore_ascii_case(b".j0"))
+        || matches!(name, b".DS_Store" | b"Thumbs.db" | b"desktop.ini")
+}
+
 pub fn file_rule(dir: &[u8], name: &[u8]) -> Option<FileRule> {
+    if !name_may_match(name) {
+        return None;
+    }
     let n = String::from_utf8_lossy(name);
     let d = String::from_utf8_lossy(dir);
     let lower = n.to_ascii_lowercase();

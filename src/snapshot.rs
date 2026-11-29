@@ -5,12 +5,17 @@
 //! either the old snapshot or the new one. A small growth history is kept
 //! beside it as JSON lines, one summary per walk.
 
-use crate::walker::{DirNode, FileEntry, Tree, WalkStats};
+use crate::walker::{DirNode, FileEntry, FoundFile, Tree, WalkStats};
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"DUXSNAP1";
+/// v2 (spec CACHE-1): + walk counts, owners, markers and own change per
+/// folder, and the files reports need (logs, big files, leftovers).
+const MAGIC2: &[u8; 8] = b"DUXSNAP2";
+/// Paths longer than this are not stored in the file list.
+const MAX_PATH: usize = 4096;
 /// Top files smaller than this are not stored; they never matter for "what is big".
 const MIN_TOP_FILE: u64 = 64 * 1024;
 /// History lines older than this are dropped when the file is rewritten.
@@ -73,7 +78,7 @@ impl Reader<'_> {
     }
 }
 
-fn dec_node(r: &mut Reader, depth: usize) -> Result<DirNode> {
+fn dec_node(r: &mut Reader, depth: usize, v2: bool) -> Result<DirNode> {
     anyhow::ensure!(depth < 4096, "snapshot nesting too deep");
     let mut n = DirNode {
         name: r.s()?,
@@ -84,6 +89,11 @@ fn dec_node(r: &mut Reader, depth: usize) -> Result<DirNode> {
         errors: r.u()? as u32,
         ..DirNode::default()
     };
+    if v2 {
+        n.markers = r.u()? as u16;
+        n.own_change = r.i()?;
+        n.skipped_mounts = r.u()? as u32;
+    }
     let tops = r.u()? as usize;
     anyhow::ensure!(tops <= 64, "snapshot corrupt: too many top files");
     for _ in 0..tops {
@@ -96,7 +106,7 @@ fn dec_node(r: &mut Reader, depth: usize) -> Result<DirNode> {
     anyhow::ensure!(kids <= 50_000_000, "snapshot corrupt: child count");
     n.children.reserve(kids.min(1 << 16));
     for _ in 0..kids {
-        n.children.push(dec_node(r, depth + 1)?);
+        n.children.push(dec_node(r, depth + 1, v2)?);
     }
     // Totals are derived, so they are recomputed rather than stored.
     let own_apparent = n.total_apparent;
@@ -118,13 +128,29 @@ fn own_apparent(n: &DirNode) -> u64 {
         .saturating_sub(n.children.iter().map(|c| c.total_apparent).sum::<u64>())
 }
 
+#[cfg(test)]
 pub fn encode(t: &Tree) -> Vec<u8> {
+    encode_full(t, &[])
+}
+
+/// Snapshot v2: the tree plus the files reports need.
+pub fn encode_full(t: &Tree, found: &[FoundFile]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 << 20);
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(MAGIC2);
     put_s(&mut out, &t.root_path);
     put_i(&mut out, t.started_at);
     put_u(&mut out, t.stats.entries);
     put_u(&mut out, (t.stats.seconds * 1000.0) as u64);
+    put_u(&mut out, t.stats.dirs);
+    put_u(&mut out, t.stats.files);
+    put_u(&mut out, t.stats.errors);
+    put_u(&mut out, t.stats.hardlinks_deduped);
+    put_u(&mut out, t.stats.owners.len() as u64);
+    for (uid, b, f) in &t.stats.owners {
+        put_u(&mut out, u64::from(*uid));
+        put_u(&mut out, *b);
+        put_u(&mut out, *f);
+    }
     fn rec(out: &mut Vec<u8>, n: &DirNode) {
         put_s(out, &n.name);
         put_u(out, n.own_bytes);
@@ -132,6 +158,9 @@ pub fn encode(t: &Tree) -> Vec<u8> {
         put_u(out, n.own_files);
         put_i(out, n.newest_change);
         put_u(out, u64::from(n.errors));
+        put_u(out, u64::from(n.markers));
+        put_i(out, n.own_change);
+        put_u(out, u64::from(n.skipped_mounts));
         let tops: Vec<&FileEntry> = n
             .top_files
             .iter()
@@ -148,28 +177,81 @@ pub fn encode(t: &Tree) -> Vec<u8> {
         }
     }
     rec(&mut out, &t.root);
+    let kept: Vec<&FoundFile> = found.iter().filter(|f| f.path.len() <= MAX_PATH).collect();
+    put_u(&mut out, kept.len() as u64);
+    for f in kept {
+        put_s(&mut out, &f.path);
+        put_u(&mut out, f.bytes);
+        put_u(&mut out, f.apparent);
+        put_i(&mut out, f.mtime);
+        put_u(&mut out, u64::from(f.uid));
+        put_u(&mut out, f.dev);
+        put_u(&mut out, f.ino);
+    }
     out
 }
 
 pub fn decode(b: &[u8]) -> Result<Tree> {
-    anyhow::ensure!(b.len() >= 8 && &b[..8] == MAGIC, "not a dux snapshot");
+    decode_full(b).map(|(t, _)| t)
+}
+
+/// Read a v1 or v2 snapshot; v1 has no file list, owners or markers.
+pub fn decode_full(b: &[u8]) -> Result<(Tree, Vec<FoundFile>)> {
+    anyhow::ensure!(b.len() >= 8, "not a dux snapshot");
+    let v2 = match &b[..8] {
+        m if m == MAGIC2 => true,
+        m if m == MAGIC => false,
+        _ => anyhow::bail!("not a dux snapshot"),
+    };
     let mut r = Reader { b, i: 8 };
     let root_path = r.s()?;
     let started_at = r.i()?;
     let entries = r.u()?;
     let ms = r.u()?;
-    let root = dec_node(&mut r, 0)?;
+    let mut stats = WalkStats {
+        entries,
+        seconds: ms as f64 / 1000.0,
+        ..WalkStats::default()
+    };
+    if v2 {
+        stats.dirs = r.u()?;
+        stats.files = r.u()?;
+        stats.errors = r.u()?;
+        stats.hardlinks_deduped = r.u()?;
+        let n = r.u()? as usize;
+        anyhow::ensure!(n <= 1 << 22, "snapshot corrupt: owner count");
+        for _ in 0..n {
+            stats.owners.push((r.u()? as u32, r.u()?, r.u()?));
+        }
+    }
+    let root = dec_node(&mut r, 0, v2)?;
+    let mut found = Vec::new();
+    if v2 {
+        let n = r.u()? as usize;
+        anyhow::ensure!(n <= 50_000_000, "snapshot corrupt: file count");
+        found.reserve(n.min(1 << 16));
+        for _ in 0..n {
+            found.push(FoundFile {
+                path: r.s()?,
+                bytes: r.u()?,
+                apparent: r.u()?,
+                mtime: r.i()?,
+                uid: r.u()? as u32,
+                dev: r.u()?,
+                ino: r.u()?,
+            });
+        }
+    }
     anyhow::ensure!(r.i == b.len(), "snapshot has trailing bytes");
-    Ok(Tree {
-        root_path,
-        root,
-        stats: WalkStats {
-            entries,
-            seconds: ms as f64 / 1000.0,
-            ..WalkStats::default()
+    Ok((
+        Tree {
+            root_path,
+            root,
+            stats,
+            started_at,
         },
-        started_at,
-    })
+        found,
+    ))
 }
 
 /// File name for a mount's snapshot, e.g. "/" -> "root.snap", "/var/lib" -> "var_lib.snap".
@@ -195,11 +277,11 @@ pub fn file_for(dir: &Path, mount: &str) -> PathBuf {
     ))
 }
 
-pub fn save(dir: &Path, t: &Tree) -> Result<(PathBuf, usize)> {
+pub fn save_full(dir: &Path, t: &Tree, found: &[FoundFile]) -> Result<(PathBuf, usize)> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = file_for(dir, &t.root_path);
     let tmp = path.with_extension("snap.tmp");
-    let bytes = encode(t);
+    let bytes = encode_full(t, found);
     {
         let mut f =
             std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
@@ -212,6 +294,26 @@ pub fn save(dir: &Path, t: &Tree) -> Result<(PathBuf, usize)> {
 
 pub fn load(dir: &Path, mount: &str) -> Result<Option<Tree>> {
     load_path(&file_for(dir, mount))
+}
+
+/// The tree and the file list of a mount's snapshot.
+pub fn load_full(dir: &Path, mount: &str) -> Result<Option<(Tree, Vec<FoundFile>)>> {
+    let path = file_for(dir, mount);
+    let mut b = Vec::new();
+    match std::fs::File::open(&path) {
+        Ok(mut f) => {
+            f.read_to_end(&mut b)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+    }
+    // Only v2 has what reports need; a v1 snapshot is not used as a cache.
+    if b.get(..8) != Some(&MAGIC2[..]) {
+        return Ok(None);
+    }
+    decode_full(&b)
+        .with_context(|| format!("reading {}", path.display()))
+        .map(Some)
 }
 
 pub fn load_path(path: &Path) -> Result<Option<Tree>> {
@@ -367,6 +469,43 @@ mod tests {
     }
 
     #[test]
+    fn v2_keeps_owners_markers_and_the_file_list() {
+        let mut t = sample();
+        t.stats.owners = vec![(0, 9 << 30, 12), (1000, 5, 1)];
+        t.stats.dirs = 7;
+        t.root.children[0].markers = crate::walker::MARK_GIT;
+        t.root.children[0].own_change = 1234;
+        let found = vec![FoundFile {
+            path: "/var é/big.log".into(),
+            bytes: 10,
+            apparent: 11,
+            mtime: -5,
+            uid: 1000,
+            dev: 2049,
+            ino: 77,
+        }];
+        let b = encode_full(&t, &found);
+        let (d, f) = decode_full(&b).unwrap();
+        assert_eq!(d.stats.owners, t.stats.owners);
+        assert_eq!(d.stats.dirs, 7);
+        assert_eq!(d.root.children[0].markers, crate::walker::MARK_GIT);
+        assert_eq!(d.root.children[0].own_change, 1234);
+        assert_eq!(f, found);
+        assert_eq!(encode_full(&d, &f), b);
+    }
+
+    #[test]
+    fn a_v1_snapshot_is_still_read() {
+        // MAGIC, root "/", started 0, entries 1, 0 ms, one empty node.
+        let mut b = b"DUXSNAP1".to_vec();
+        b.extend_from_slice(&[1, b'/', 0, 1, 0]);
+        b.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        let (t, f) = decode_full(&b).unwrap();
+        assert_eq!(t.root_path, "/");
+        assert!(f.is_empty() && t.stats.owners.is_empty());
+    }
+
+    #[test]
     fn corrupt_snapshots_are_rejected_not_panicking() {
         let b = encode(&sample());
         assert!(decode(&b[..b.len() - 3]).is_err());
@@ -384,7 +523,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dux-snap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let t = sample();
-        let (path, size) = save(&dir, &t).unwrap();
+        let (path, size) = save_full(&dir, &t, &[]).unwrap();
         assert!(path.ends_with("root.snap"));
         assert!(size < 400);
         let back = load(&dir, "/").unwrap().unwrap();

@@ -15,7 +15,7 @@
 //! time, and the five largest files directly inside it.
 
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -146,6 +146,9 @@ pub struct WalkStats {
     pub errors: u64,
     pub hardlinks_deduped: u64,
     pub seconds: f64,
+    /// (uid, bytes, files) per owner, biggest first; each hard-linked file
+    /// counted once (spec CACHE-1).
+    pub owners: Vec<(u32, u64, u64)>,
 }
 
 impl WalkStats {
@@ -181,6 +184,7 @@ struct Ctx {
     deduped: AtomicU64,
     opts: WalkOptions,
     found: Mutex<Vec<FoundFile>>,
+    owners: Mutex<HashMap<u32, (u64, u64)>>,
 }
 
 const SHARDS: usize = 64;
@@ -297,6 +301,8 @@ fn walk_dir(ctx: &Ctx, fd: libc::c_int, path: &[u8], name: String, self_blocks: 
         }
     };
     let mut subdirs: Vec<(CString, u64)> = Vec::new();
+    // Owners of this folder's files, merged into the walk's totals once.
+    let mut owners: Vec<(u32, u64, u64)> = Vec::new();
     for (ename, d_type) in entries {
         ctx.entries.fetch_add(1, Ordering::Relaxed);
         WALKED.fetch_add(1, Ordering::Relaxed);
@@ -359,6 +365,13 @@ fn walk_dir(ctx: &Ctx, fd: libc::c_int, path: &[u8], name: String, self_blocks: 
         node.own_bytes += bytes;
         node.total_apparent += st.st_size.max(0) as u64;
         node.own_files += 1;
+        match owners.iter_mut().find(|o| o.0 == st.st_uid) {
+            Some(o) => {
+                o.1 += bytes;
+                o.2 += 1;
+            }
+            None => owners.push((st.st_uid, bytes, 1)),
+        }
         if bytes >= TOP_MIN_BYTES {
             push_top(&mut node.top_files, &ename, bytes);
         }
@@ -392,6 +405,14 @@ fn walk_dir(ctx: &Ctx, fd: libc::c_int, path: &[u8], name: String, self_blocks: 
                     });
                 }
             }
+        }
+    }
+    if !owners.is_empty() {
+        let mut all = ctx.owners.lock().unwrap();
+        for (uid, b, f) in owners {
+            let e = all.entry(uid).or_default();
+            e.0 += b;
+            e.1 += f;
         }
     }
     use rayon::prelude::*;
@@ -545,6 +566,7 @@ pub fn walk_with(root: &str, threads: usize, opts: WalkOptions) -> Result<(Tree,
         deduped: AtomicU64::new(0),
         opts,
         found: Mutex::new(Vec::new()),
+        owners: Mutex::new(HashMap::new()),
     };
     let fd = open_dir_at(libc::AT_FDCWD, &croot);
     if fd < 0 {
@@ -573,6 +595,14 @@ pub fn walk_with(root: &str, threads: usize, opts: WalkOptions) -> Result<(Tree,
         errors: ctx.errors.load(Ordering::Relaxed),
         hardlinks_deduped: ctx.deduped.load(Ordering::Relaxed),
         seconds: t.elapsed().as_secs_f64(),
+        owners: {
+            let mut v: Vec<(u32, u64, u64)> = std::mem::take(&mut *ctx.owners.lock().unwrap())
+                .into_iter()
+                .map(|(u, (b, f))| (u, b, f))
+                .collect();
+            v.sort_by_key(|o| std::cmp::Reverse(o.1));
+            v
+        },
     };
     let found = ctx.found.into_inner().unwrap_or_default();
     Ok((
@@ -603,6 +633,37 @@ impl Change {
 /// Folders that grew (or shrank) by at least `min_bytes`, reported at the
 /// most specific level: a folder is listed only if no single child explains
 /// 80% or more of its change. Largest changes first.
+/// A copy of `n` keeping only folders of at least `min` bytes, without top
+/// files: enough for `diff` at a threshold of 16 x `min` (each folder size
+/// below `min` counts as 0, an error under 1/16 of that threshold).
+pub fn prune(n: &DirNode, min: u64) -> DirNode {
+    DirNode {
+        name: n.name.clone(),
+        own_bytes: n.own_bytes,
+        total_bytes: n.total_bytes,
+        total_apparent: n.total_apparent,
+        own_files: n.own_files,
+        total_entries: n.total_entries,
+        newest_change: n.newest_change,
+        top_files: Vec::new(),
+        children: n
+            .children
+            .iter()
+            .filter(|c| c.total_bytes >= min)
+            .map(|c| prune(c, min))
+            .collect(),
+        skipped_mounts: n.skipped_mounts,
+        errors: n.errors,
+        markers: n.markers,
+        own_change: n.own_change,
+    }
+}
+
+/// The smallest change `diff` reports for a tree of this size.
+pub fn diff_threshold(total: u64) -> u64 {
+    (64 << 20).max(total / 1000)
+}
+
 pub fn diff(old: &DirNode, new: &DirNode, min_bytes: u64) -> Vec<Change> {
     let mut out = Vec::new();
     diff_rec(Some(old), new, "", min_bytes, &mut out);
@@ -802,6 +863,17 @@ mod tests {
         std::fs::remove_file(d.join("home/doc")).unwrap();
         let after = walk(d.to_str().unwrap(), 2).unwrap();
         let ch = diff(&before.root, &after.root, 256 * 1024);
+        // A pruned previous tree (what the sentinel keeps) finds the same.
+        // Same folders; a size below the cut counts as 0 (error < 1/16).
+        let small = prune(&before.root, 256 * 1024 / 16);
+        let approx = diff(&small, &after.root, 256 * 1024);
+        assert_eq!(
+            approx.iter().map(|c| &c.path).collect::<Vec<_>>(),
+            ch.iter().map(|c| &c.path).collect::<Vec<_>>()
+        );
+        for (a, b) in approx.iter().zip(&ch) {
+            assert!((a.delta() - b.delta()).unsigned_abs() < 256 * 1024 / 16);
+        }
         assert!(!ch.is_empty());
         assert!(ch[0].path.ends_with("var/log/app"), "{ch:?}");
         assert!(ch[0].delta() >= 3 << 20);

@@ -62,6 +62,8 @@ pub fn age_text(mtime: i64, now: i64) -> String {
 pub struct Biggest {
     pub tree: Tree,
     pub files: Vec<FoundFile>,
+    /// Set when this came from the sentinel's snapshot (its walk start).
+    pub snapshot_at: Option<i64>,
 }
 
 pub fn biggest(root: &str, threads: usize, n: usize, min_bytes: u64) -> Result<Biggest> {
@@ -70,10 +72,32 @@ pub fn biggest(root: &str, threads: usize, n: usize, min_bytes: u64) -> Result<B
         max_found: 500_000,
         progress: None,
     };
-    let (tree, mut files) = walker::walk_with(root, threads, opts)?;
+    // The snapshot holds every file of 50 MiB and more (spec CACHE-3).
+    let now = crate::util::now_secs();
+    let (tree, mut files, snapshot_at) = match (min_bytes >= 50 << 20)
+        .then(|| crate::cache::load(root, now))
+        .flatten()
+    {
+        Some(c) => {
+            let files = c
+                .found
+                .into_iter()
+                .filter(|f| f.bytes >= min_bytes)
+                .collect();
+            (c.tree, files, Some(c.at))
+        }
+        None => {
+            let (t, f) = walker::walk_with(root, threads, opts)?;
+            (t, f, None)
+        }
+    };
     files.sort_by_key(|f| std::cmp::Reverse(f.bytes));
     files.truncate(n);
-    Ok(Biggest { tree, files })
+    Ok(Biggest {
+        tree,
+        files,
+        snapshot_at,
+    })
 }
 
 // ---------------------------------------------------------------- logs
@@ -159,6 +183,8 @@ pub struct LogReport {
     pub journal_bytes: Option<u64>,
     pub logs: Vec<LogFile>,
     pub walk_seconds: f64,
+    /// Set when this came from the sentinel's snapshot (its walk start).
+    pub snapshot_at: Option<i64>,
 }
 
 impl LogReport {
@@ -212,7 +238,28 @@ pub fn logs(root: &str, threads: usize, min_bytes: u64, sample_secs: u64) -> Res
         max_found: 200_000,
         progress: None,
     };
-    let (tree, found) = walker::walk_with(root, threads, opts)?;
+    // The snapshot holds every log of 10 MiB and more (spec CACHE-3).
+    let now = crate::util::now_secs();
+    let (tree, found, snapshot_at) = match (min_bytes >= 10 << 20)
+        .then(|| crate::cache::load(root, now))
+        .flatten()
+    {
+        Some(c) => {
+            let found = c
+                .found
+                .into_iter()
+                .filter(|f| {
+                    let (dir, name) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
+                    f.bytes >= min_bytes && is_log(dir.as_bytes(), name.as_bytes())
+                })
+                .collect();
+            (c.tree, found, Some(c.at))
+        }
+        None => {
+            let (t, f) = walker::walk_with(root, threads, opts)?;
+            (t, f, None)
+        }
+    };
     let mut logs = logs_from_found(found);
 
     if sample_secs > 0 {
@@ -240,6 +287,7 @@ pub fn logs(root: &str, threads: usize, min_bytes: u64, sample_secs: u64) -> Res
         journal_bytes,
         logs,
         walk_seconds: tree.stats.seconds,
+        snapshot_at,
     })
 }
 

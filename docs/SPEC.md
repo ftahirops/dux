@@ -169,7 +169,7 @@ writer that exits is never named; and every report walks the disk again.
 | RT-2 MUST | Fast-growth check: when a disk would be full within 10 minutes at its current rate, it is judged every sample (2 s) until it is not |
 | RT-3 MUST | The peak used % (space and inodes) of each mount between two judgements is kept; a level crossed by a spike that already went back is alerted once as a spike ("reached 98 % for 6 s"), with the writer if known |
 | RT-4 MUST | The system journal is followed for "No space left on device" (ENOSPC), "Disk quota exceeded" (EDQUOT) and filesystem errors; each is alerted with the process and unit that logged it, at most once per unit per 10 minutes. Without journald, kernel messages only |
-| RT-5 MUST | Writes per systemd unit are read from cgroup v2 `io.stat`, so a cron job or a script that already exited is still named by its unit |
+| RT-5 MUST | Writes per systemd unit are read from cgroup v2 `io.stat`: every 60 s, and every 2 s while a disk is past its warning level or filling fast. What each unit wrote is kept for 10 minutes, so a cron job or script that already exited is still named ("(exited or idle)") if it ran during a sample |
 | RT-6 MUST | When a disk alert names no folder or the walk total is well below used space, deleted-but-open files (as `dux leaks`) are included in the alert |
 | RT-7 MUST | Rescan where it grows: while a disk grows fast, the folders holding the files being written are re-walked alone (seconds) and patched into the snapshot, at most once per minute per folder |
 | CACHE-1 MUST | Snapshot format v2 adds bytes and files per owner (uid), project markers per folder, and the log files found; v1 snapshots are still read |
@@ -178,8 +178,20 @@ writer that exits is never named; and every report walks the disk again.
 | CACHE-4 MUST | `--json` works on every read command, including `where`, `doctor` (the analyze document), `actions`, `auto` and `never-touch list` (OUT-5) |
 | CACHE-5 SHOULD | `dux web` no longer walks on its own timer when the sentinel's snapshot is fresh |
 
-Proposed, not decided (owner to choose later): continuous changed-folder
-tracking with fanotify (8-12 days); naming the walk-to-df gap (hidden under a
+Integration requirements from xgenstack (owner approved 2026-11-29, in the xgenstack session):
+
+| ID | Requirement |
+| --- | --- |
+| INT-1 MUST | Memory: `dux analyze` and the sentinel each stay under 96 MB peak on 3.7 M files, or the measured figure is published in docs/INTEGRATION.md |
+| INT-2 MUST | `dux analyze --json` carries `"schema": "dux.analyze/1"`; fields are only added, never renamed or removed; every answer carries `snapshot_age_seconds` |
+| INT-3 MUST | Per-owner totals carry the numeric uid as well as the name |
+| INT-4 MUST | When the rescan where it grows (RT-7) finds a fast-growing folder, the webhook alert names that folder and its writer, with a stable key `growing:<folder>` |
+| INT-5 MUST | `attribution.every` (the walk interval) is settable in dux.toml (it is: section 8) |
+| INT-6 MUST | `[auto]` stays off by default; a platform may write dux.toml with auto off and only a webhook channel. Nothing in dux assumes it performs cleanup on such a server |
+
+Option B (continuous fanotify tracking) is **not approved** [decided: owner 2026-11-29].
+
+Proposed, not decided (owner to choose later): naming the walk-to-df gap (hidden under a
 mount, filesystem snapshots, reserved blocks, btrfs metadata); quota alerts;
 log content analysis (DEBUG share, repeated errors, config evidence).
 

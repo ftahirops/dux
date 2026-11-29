@@ -32,6 +32,8 @@ pub struct Gathered {
     /// Files the cleanup catalog matched by name (leftovers, backups, dumps).
     pub leftovers: Vec<FoundFile>,
     pub errors: Vec<String>,
+    /// Set when the tree came from the sentinel's snapshot: when that walk started.
+    pub snapshot_at: Option<i64>,
 }
 
 /// Disk use of one running systemd service: its data folders and logs.
@@ -191,8 +193,47 @@ pub fn log_fixes(logs: &[LogFile], journal: Option<u64>) -> Vec<Suggestion> {
 }
 
 /// Gather everything. `progress` counts walked entries for display.
+/// The files every report needs from a walk: logs of 10 MiB or more, files
+/// of 50 MiB or more, and leftover files the catalog knows. The sentinel's
+/// walk collects the same set into its snapshot (spec CACHE-1).
+pub fn report_walk_options(progress: Option<Arc<AtomicU64>>) -> WalkOptions {
+    use crate::catalog::FileRule;
+    // Dumps and backups under 1 MiB are never worth cleaning (schema files in
+    // repositories are .sql too); in a web root they still matter, as a leak.
+    let web: Vec<Vec<u8>> = crate::catalog::web_roots()
+        .into_iter()
+        .map(|w| w.into_bytes())
+        .collect();
+    WalkOptions {
+        filter: Some(Box::new(move |f: &FileView| {
+            if (f.bytes >= 10 << 20 && insight::is_log(f.dir, f.name)) || f.bytes >= 50 << 20 {
+                return true;
+            }
+            match crate::catalog::file_rule(f.dir, f.name) {
+                None => false,
+                Some(FileRule::Dump | FileRule::Backup | FileRule::CmsBackup)
+                    if f.bytes < 1 << 20 =>
+                {
+                    web.iter().any(|w| {
+                        f.dir.starts_with(w)
+                            && (f.dir.len() == w.len() || f.dir.get(w.len()) == Some(&b'/'))
+                    })
+                }
+                Some(_) => true,
+            }
+        })),
+        max_found: 300_000,
+        progress,
+    }
+}
+
 pub fn gather(root: &str, threads: usize, progress: Option<Arc<AtomicU64>>) -> Gathered {
     gather_with(root, threads, progress, 10)
+}
+
+/// `gather` with a walk now, never the snapshot (a rescan, or after a cleanup).
+pub fn gather_fresh(root: &str, threads: usize, progress: Option<Arc<AtomicU64>>) -> Gathered {
+    gather_opts(root, threads, progress, 10, false)
 }
 
 /// `gather`, offering build output of projects idle `stale_days` or more.
@@ -202,21 +243,35 @@ pub fn gather_with(
     progress: Option<Arc<AtomicU64>>,
     stale_days: u64,
 ) -> Gathered {
+    gather_opts(root, threads, progress, stale_days, true)
+}
+
+fn gather_opts(
+    root: &str,
+    threads: usize,
+    progress: Option<Arc<AtomicU64>>,
+    stale_days: u64,
+    use_snapshot: bool,
+) -> Gathered {
     let mut g = Gathered {
         at: crate::util::now_secs(),
         disks: disks(),
         ..Gathered::default()
     };
-    let opts = WalkOptions {
-        filter: Some(Box::new(|f: &FileView| {
-            (f.bytes >= 10 << 20 && insight::is_log(f.dir, f.name))
-                || f.bytes >= 50 << 20
-                || crate::catalog::file_rule(f.dir, f.name).is_some()
-        })),
-        max_found: 300_000,
-        progress,
+    // The sentinel's snapshot when it is young enough (spec CACHE-3).
+    let snap = if use_snapshot {
+        crate::cache::load(root, g.at)
+    } else {
+        None
     };
-    match walker::walk_with(root, threads, opts) {
+    let walked = match snap {
+        Some(c) => {
+            g.snapshot_at = Some(c.at);
+            Ok((c.tree, c.found))
+        }
+        None => walker::walk_with(root, threads, report_walk_options(progress)),
+    };
+    match walked {
         Ok((tree, found)) => {
             let (leftovers, found): (Vec<FoundFile>, Vec<FoundFile>) =
                 found.into_iter().partition(|f| {

@@ -451,7 +451,8 @@ pub enum Reason {
 pub struct WalkDone {
     pub mount: String,
     pub reason: Reason,
-    pub tree: anyhow::Result<Tree>,
+    /// The tree and the files reports need (saved in snapshot v2).
+    pub tree: anyhow::Result<(Tree, Vec<crate::walker::FoundFile>)>,
 }
 
 pub struct WalkScheduler {
@@ -526,7 +527,7 @@ impl WalkScheduler {
         };
         for m in mounts {
             if let Ok(Some(t)) = crate::snapshot::load(&dir, m) {
-                self.prev.insert(m.clone(), Arc::new(t));
+                self.prev.insert(m.clone(), Arc::new(pruned(&t)));
             }
         }
     }
@@ -611,7 +612,7 @@ impl WalkScheduler {
                 // Always report back, even if the walk panics, so the
                 // scheduler is never left waiting for a walk that died.
                 let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    walker::walk(&mount, threads)
+                    walker::walk_with(&mount, threads, crate::gather::report_walk_options(None))
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("the walk thread panicked")));
                 let _ = tx.send(WalkDone {
@@ -630,8 +631,8 @@ impl WalkScheduler {
     pub fn collect(&mut self, now: i64) -> Option<(String, Reason, Arc<Tree>, Vec<Change>)> {
         let done = self.rx.try_recv().ok()?;
         self.running = None;
-        let tree = match done.tree {
-            Ok(t) => Arc::new(t),
+        let (tree, found) = match done.tree {
+            Ok((t, f)) => (Arc::new(t), f),
             Err(e) => {
                 tracing::warn!(mount = %done.mount, "walk failed: {e:#}");
                 return None;
@@ -644,7 +645,7 @@ impl WalkScheduler {
                 walker::diff(
                     &p.root,
                     &tree.root,
-                    (64 << 20).max(tree.root.total_bytes / 1000),
+                    walker::diff_threshold(tree.root.total_bytes),
                 )
             })
             .unwrap_or_default();
@@ -663,7 +664,7 @@ impl WalkScheduler {
                         tracing::warn!("keeping the previous snapshot failed: {e}");
                     }
                 }
-                match crate::snapshot::save(dir, &tree) {
+                match crate::snapshot::save_full(dir, &tree, &found) {
                     Ok((p, n)) => {
                         tracing::info!(path = %p.display(), bytes = n, "saved folder snapshot");
                         self.last_snapshot.insert(done.mount.clone(), now);
@@ -682,7 +683,9 @@ impl WalkScheduler {
             rate = %format!("{:.0}/s", tree.stats.entries_per_second()),
             "walk finished"
         );
-        self.prev.insert(done.mount.clone(), tree.clone());
+        // Only what the next diff needs stays in memory (spec INT-1).
+        self.prev
+            .insert(done.mount.clone(), Arc::new(pruned(&tree)));
         Some((done.mount, done.reason, tree, changes))
     }
 
@@ -693,6 +696,17 @@ impl WalkScheduler {
 }
 
 /// The follow-up alert that says where growth went and what to do about it.
+/// The previous walk as the next diff needs it: folders of at least 1/16
+/// of the diff threshold.
+fn pruned(t: &Tree) -> Tree {
+    Tree {
+        root_path: t.root_path.clone(),
+        root: walker::prune(&t.root, walker::diff_threshold(t.root.total_bytes) / 16),
+        stats: t.stats.clone(),
+        started_at: t.started_at,
+    }
+}
+
 pub fn attribution_alert(
     host: &str,
     mount: &str,
