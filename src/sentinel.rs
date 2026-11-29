@@ -1244,6 +1244,8 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
     let mut writers = Writers::default();
     let mut sampler = Sampler::default();
     let mut hot_mounts: HashMap<String, bool> = HashMap::new();
+    let journal_rx = (!once).then(crate::journal::follow);
+    let mut limiter = crate::journal::Limiter::default();
     let mut last_status = 0i64;
     let mut last_writers = 0i64;
     let mut next_check: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
@@ -1324,6 +1326,12 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
         let mut used: Vec<(String, u64)> = Vec::new();
         let mut pcts: Vec<(String, f64)> = Vec::new();
         let mut seen_remote: Vec<(u64, u64, u64, u64)> = Vec::new();
+        // Write failures and filesystem errors from the journal (spec RT-4).
+        if let Some(rx) = &journal_rx {
+            while let Ok(e) = rx.try_recv() {
+                alerts.extend(limiter.alert(&e, &host, now));
+            }
+        }
         let mut any_fast = false;
         for m in &mount_list {
             // Adaptive checks (spec MON-1): every `interval` while a disk is
@@ -1511,8 +1519,11 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
         }
         if let Some(s) = sched.as_mut() {
             for a in &alerts {
-                if let Some((_, mount)) = a.key.split_once(':') {
-                    s.note_alert(mount, a.severity);
+                // Only disk alerts name a mount to walk (not enospc:<unit>...).
+                if let Some((kind, mount)) = a.key.split_once(':') {
+                    if matches!(kind, "space" | "inodes" | "fill" | "burst" | "spike") {
+                        s.note_alert(mount, a.severity);
+                    }
                 }
             }
             s.poll(now, &used);

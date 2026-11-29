@@ -9,6 +9,7 @@ mod docker;
 mod fix;
 mod gather;
 mod insight;
+mod journal;
 mod live;
 mod notify;
 mod probes;
