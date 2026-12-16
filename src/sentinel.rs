@@ -302,6 +302,107 @@ pub struct Mount {
     pub dev_id: String,
 }
 
+/// How a mount is named in alert titles: a tmpfs says it is memory, not a
+/// disk (spec MON-11).
+pub fn mount_name(m: &Mount) -> String {
+    if m.fstype != "tmpfs" {
+        return m.path.clone();
+    }
+    let what = match m.path.as_str() {
+        "/dev/shm" => "shared memory",
+        "/run" => "runtime files",
+        _ => "temporary files",
+    };
+    format!("{} ({what}, tmpfs in RAM)", m.path)
+}
+
+/// What fills a tmpfs: its biggest entries, and the space held by files
+/// that were deleted but are still open or mapped (common in /dev/shm).
+pub fn tmpfs_contents(path: &str, used: u64, n: usize) -> String {
+    let Ok((tree, _)) = crate::walker::walk_with(path, 1, crate::walker::WalkOptions::default())
+    else {
+        return String::new();
+    };
+    let mut items: Vec<(String, u64)> = tree
+        .root
+        .children
+        .iter()
+        .map(|c| (format!("{}/", c.name), c.total_bytes))
+        .chain(
+            tree.root
+                .top_files
+                .iter()
+                .map(|f| (f.name.to_string(), f.bytes)),
+        )
+        .filter(|(_, b)| *b > 0)
+        .collect();
+    items.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+    let mut out = String::new();
+    if !items.is_empty() {
+        let list: Vec<String> = items
+            .iter()
+            .take(n)
+            .map(|(name, b)| format!("{name} {}", h(*b)))
+            .collect();
+        out.push_str(&format!(". Biggest in {path}: {}", list.join(", ")));
+    }
+    let hidden = used.saturating_sub(tree.root.total_bytes);
+    if hidden >= 64 << 20 && hidden >= used / 10 {
+        out.push_str(&format!(
+            ". {} is held by deleted files still open or mapped",
+            h(hidden)
+        ));
+        let who = deleted_holders(path, 3);
+        if !who.is_empty() {
+            out.push_str(&format!(
+                " by {}; it is freed when they exit",
+                who.join(", ")
+            ));
+        }
+    }
+    out.push_str(". It uses RAM and swap, and is emptied on reboot");
+    out
+}
+
+/// Processes holding deleted files under `path` open or mapped, as
+/// "name (pid N)", the most files first.
+fn deleted_holders(path: &str, n: usize) -> Vec<String> {
+    let prefix = format!("{}/", path.trim_end_matches('/'));
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let mut files = std::collections::HashSet::new();
+        let maps = std::fs::read_to_string(e.path().join("maps")).unwrap_or_default();
+        for l in maps.lines() {
+            if let Some(i) = l.find(&prefix) {
+                if l.ends_with(" (deleted)") {
+                    files.insert(l[i..].to_string());
+                }
+            }
+        }
+        for fd in std::fs::read_dir(e.path().join("fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(t) = std::fs::read_link(fd.path()) {
+                let t = t.to_string_lossy().into_owned();
+                if t.starts_with(&prefix) && t.ends_with(" (deleted)") {
+                    files.insert(t);
+                }
+            }
+        }
+        if !files.is_empty() {
+            let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
+            found.push((files.len(), format!("{} (pid {pid})", comm.trim())));
+        }
+    }
+    found.sort_by_key(|(c, _)| std::cmp::Reverse(*c));
+    found.into_iter().take(n).map(|(_, w)| w).collect()
+}
+
 /// Unescape the octal escapes mountinfo uses for spaces and the like.
 pub(crate) fn unescape_mount(s: &str) -> String {
     let b = s.as_bytes();
@@ -943,12 +1044,13 @@ impl Sentinel {
         }
         self.mark_wall_crossing(&key, pct, now);
         let lvl = self.pct_level(&key, pct, self.settings.warn_pct, self.settings.crit_pct);
+        let name = mount_name(m);
         let title = if lvl == Level::Ok {
-            format!("{path} is back to {pct:.0}% full")
+            format!("{name} is back to {pct:.0}% full")
         } else {
-            format!("{path} is {pct:.0}% full")
+            format!("{name} is {pct:.0}% full")
         };
-        if let Some(a) = self.judge(
+        if let Some(mut a) = self.judge(
             key,
             lvl,
             pct,
@@ -957,6 +1059,11 @@ impl Sentinel {
             size_line.clone(),
             now,
         ) {
+            // A tmpfs is in RAM: walking it costs milliseconds, so say what
+            // fills it (spec MON-11). Only when an alert is actually sent.
+            if m.fstype == "tmpfs" && lvl != Level::Ok {
+                a.body.push_str(&tmpfs_contents(&path, u.used, 5));
+            }
             out.push(a);
         }
 
@@ -974,9 +1081,9 @@ impl Sentinel {
                 self.settings.inode_crit_pct,
             );
             let title = if lvl == Level::Ok {
-                format!("{path} inodes back to {ip:.0}%")
+                format!("{name} inodes back to {ip:.0}%")
             } else {
-                format!("{path} is out of inodes soon: {ip:.0}% used")
+                format!("{name} is out of inodes soon: {ip:.0}% used")
             };
             let body = format!(
                 "{} of {} inodes used; new files will fail when inodes run out even if space is free",
@@ -2105,5 +2212,41 @@ mod tests {
     fn statvfs_on_root_works() {
         let u = statvfs("/").unwrap();
         assert!(u.total > 0 && u.used <= u.total);
+    }
+
+    #[test]
+    fn a_tmpfs_is_named_as_memory_and_its_contents_listed() {
+        let m = |path: &str, fstype: &str| Mount {
+            path: path.into(),
+            fstype: fstype.into(),
+            device: "tmpfs".into(),
+            dev_id: "0:1".into(),
+        };
+        assert_eq!(
+            mount_name(&m("/dev/shm", "tmpfs")),
+            "/dev/shm (shared memory, tmpfs in RAM)"
+        );
+        assert_eq!(mount_name(&m("/var", "ext4")), "/var");
+        let d = std::env::temp_dir().join(format!("dux-tmpfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("go-cache")).unwrap();
+        std::fs::write(d.join("go-cache/a"), vec![1u8; 3 << 20]).unwrap();
+        std::fs::write(d.join("seg"), vec![1u8; 2 << 20]).unwrap();
+        // A deleted file still open: counted as held, its holder named.
+        let held = d.join("gone");
+        std::fs::write(&held, vec![1u8; 80 << 20]).unwrap();
+        let f = std::fs::File::open(&held).unwrap();
+        std::fs::remove_file(&held).unwrap();
+        let root = d.to_string_lossy().into_owned();
+        let text = tmpfs_contents(&root, 90 << 20, 5);
+        assert!(text.contains("go-cache/ 3"), "{text}");
+        assert!(text.contains("seg 2"), "{text}");
+        assert!(text.contains("held by deleted files"), "{text}");
+        assert!(
+            text.contains(&format!("(pid {})", std::process::id())),
+            "{text}"
+        );
+        drop(f);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

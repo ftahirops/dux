@@ -77,6 +77,7 @@ Problems dux must solve:
 | MON-8 SHOULD | Health probes: filesystem errors, RAID degraded, disk latency, I/O and memory pressure, SMART |
 | MON-9 MUST | A failing or hanging channel never delays other channels; every failure is logged |
 | MON-10 MUST | No repeats: alert once on crossing a level, again only after +5 points (at most hourly), once on recovery (3 points below, held 2 min); at most 30 alerts per hour in total [decided] |
+| MON-11 MUST | A tmpfs (`/dev/shm`, `/run`, `/tmp`, `/var/tmp`) is named as memory in alerts, e.g. "/dev/shm (shared memory, tmpfs in RAM)"; its space alerts list its 5 biggest entries and, when deleted-but-open or mapped files hold 10 % or more of it, the processes holding them [decided 2026-12-16] |
 
 ### 4.2 CLI reports
 

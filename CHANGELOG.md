@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A tmpfs is named as memory in alerts ("/dev/shm (shared memory, tmpfs in
+  RAM) is 97% full"), and its alerts list the 5 biggest entries and the
+  processes holding deleted files there (spec MON-11).
+
 ## 1.1.0 (2026-11-29)
 
 Spec section 4.8 (owner decision 2026-11-29).
