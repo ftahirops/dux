@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.1 (2026-12-16)
 
 - A tmpfs is named as memory in alerts ("/dev/shm (shared memory, tmpfs in
   RAM) is 97% full"), and its alerts list the 5 biggest entries and the

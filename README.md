@@ -30,7 +30,7 @@ Cleanup view) or approve automatic cleanup. Every read command takes `--json`.
 Reports read the sentinel's last snapshot when it is under 75 minutes old;
 `--fresh` walks the disk now.
 
-> **Release 1.1.0**, built to the approved specification
+> **Release 1.1.1**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md). This release ships for x86_64 (`.deb`, `.rpm`,
 > static binary); arm64 packages follow in a later release. Platforms that
 > embed dux: see [docs/INTEGRATION.md](docs/INTEGRATION.md).
@@ -57,6 +57,9 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
   every process's open files while a disk grows.
 - **Fixed:** the sentinel's sandbox hid `/tmp`, `/var/tmp` and
   `/usr/lib/modules` from its walks.
+- **1.1.1:** `/dev/shm`, `/run` and other tmpfs are named as memory in
+  alerts ("/dev/shm (shared memory, tmpfs in RAM) is 97% full"), with the 5
+  biggest entries and the processes holding deleted files there.
 
 ## What is new in 1.0
 
