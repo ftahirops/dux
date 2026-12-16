@@ -3,7 +3,7 @@
 //! by what they belong to, Projects grouped by location, the action runner
 //! with live progress, and the History of every action dux took.
 
-use super::{hdr, hl, App, Overlay, DOCKER, HISTORY, LOGS, PROJECTS};
+use super::{hdr, hl, App, Overlay, DOCKER, HISTORY, LOGS, OVERVIEW, PROJECTS, SERVICES};
 use crate::cleanup::{Action, Item};
 use crate::docker::{Report, Stack};
 use crate::fix::Safety;
@@ -45,9 +45,12 @@ pub struct State {
     /// An open Docker detail page: (sub-view, resource name). Keyed by name,
     /// never by row, so a rescan that re-sorts the list cannot retarget it.
     pub ddetail: Option<(usize, String)>,
-    /// Expanded log groups and project groups (by key).
+    /// Expanded log groups and project groups (by key); everything starts
+    /// folded with its total.
     log_open: BTreeSet<String>,
-    proj_closed: BTreeSet<String>,
+    proj_open: BTreeSet<String>,
+    /// Opened "+N small" rows (by key).
+    small_open: BTreeSet<String>,
     pub job: Option<Job>,
     /// "What's inside" a container's writable layer or a volume, by
     /// resource name, computed when its detail page opens.
@@ -1625,10 +1628,14 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect, state: &mut TableS
                 let g = &groups[*gi];
                 let open = app.v.log_open.contains(&g.key);
                 Row::new(vec![
-                    format!("{} {}", if open { "▾" } else { "▸" }, g.category),
-                    g.owner.clone(),
+                    format!("{} {}", if open { "▾" } else { "▸" }, g.owner),
+                    g.category.to_string(),
                     human(g.total as i64),
-                    format!("{} files", g.files.len()),
+                    if g.files.len() == 1 {
+                        "1 file".to_string()
+                    } else {
+                        format!("{} files", g.files.len())
+                    },
                     if g.rotated > 0 {
                         format!("{} rotated", human(g.rotated as i64))
                     } else {
@@ -1664,11 +1671,39 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect, state: &mut TableS
         })
         .collect();
     let total: u64 = app.data.logs.iter().map(|l| l.bytes).sum();
+    let widths = [
+        fit(
+            rows.iter().map(|r| match r {
+                LogRow::Group(gi) => groups[*gi].owner.chars().count() + 2,
+                LogRow::File(_, li) => {
+                    let p = &app.data.logs[*li].path;
+                    p.rsplit('/').next().unwrap_or(p).chars().count() + 4
+                }
+            }),
+            14,
+            44,
+        ),
+        fit(
+            rows.iter().map(|r| match r {
+                LogRow::Group(gi) => groups[*gi].category.chars().count(),
+                LogRow::File(_, li) => app.data.logs[*li]
+                    .writer
+                    .as_deref()
+                    .map_or(0, |w| w.chars().count()),
+            }),
+            10,
+            28,
+        ),
+        Constraint::Length(11),
+        Constraint::Length(10),
+        Constraint::Length(19),
+        Constraint::Min(5),
+    ];
     f.render_stateful_widget(
-        Table::new(table_rows, [Constraint::Length(34), Constraint::Length(26), Constraint::Length(11), Constraint::Length(10), Constraint::Length(16), Constraint::Min(5)])
-            .header(hdr(&["belongs to", "owner / writer", "size", "files", "rotated", "changed"]))
+        Table::new(table_rows, widths)
+            .header(hdr(&["log group / file", "kind / writer", "size", "files", "rotated", "changed"]))
             .block(Block::default().borders(Borders::ALL).title(format!(
-                " Logs: {} in {} files, {} groups · journal {} · Enter open/close · t truncate · r remove rotated · v vacuum journal ",
+                " Logs: {} in {} files, {} groups · journal {} · Enter opens a group · t truncate · r remove rotated · v vacuum journal ",
                 human(total as i64),
                 app.data.logs.len(),
                 groups.len(),
@@ -1683,7 +1718,7 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect, state: &mut TableS
     match rows.get(sel) {
         Some(LogRow::Group(gi)) => {
             let g = &groups[*gi];
-            lines.push(kv("group", format!("{} · {}", g.category, g.owner)));
+            lines.push(kv("group", format!("{} ({})", g.owner, g.category)));
             lines.push(kv(
                 "size",
                 format!(
@@ -1729,7 +1764,7 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect, state: &mut TableS
             let l = &app.data.logs[*li];
             let g = &groups[*gi];
             lines.push(kv("file", l.path.clone()));
-            lines.push(kv("belongs to", format!("{} · {}", g.category, g.owner)));
+            lines.push(kv("belongs to", format!("{} ({})", g.owner, g.category)));
             lines.push(kv(
                 "size",
                 format!(
@@ -1876,26 +1911,70 @@ pub(crate) fn proj_location(path: &str) -> String {
 enum ProjRow {
     Group(String, Vec<usize>),
     Project(usize),
+    /// Items under 1 MiB, folded into one row: (key, count, bytes).
+    Small(String, usize, u64),
 }
+
+/// Projects and places smaller than this sit behind a "+N small" row.
+pub(crate) const SMALL: u64 = 1 << 20;
 
 fn proj_rows(app: &App) -> Vec<ProjRow> {
     let mut m: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, p) in app.data.projects.iter().enumerate() {
         m.entry(proj_location(&p.path)).or_default().push(i);
     }
+    let total = |v: &[usize]| v.iter().map(|&i| app.data.projects[i].total).sum::<u64>();
     let mut groups: Vec<(String, Vec<usize>)> = m.into_iter().collect();
-    groups.sort_by_key(|(_, v)| {
-        std::cmp::Reverse(v.iter().map(|&i| app.data.projects[i].total).sum::<u64>())
-    });
+    groups.sort_by_key(|(_, v)| std::cmp::Reverse(total(v)));
+    for (_, v) in groups.iter_mut() {
+        v.sort_by_key(|&i| std::cmp::Reverse(app.data.projects[i].total));
+    }
     let mut out = Vec::new();
-    for (k, v) in groups {
-        let closed = app.v.proj_closed.contains(&k);
-        out.push(ProjRow::Group(k, v.clone()));
-        if !closed {
-            out.extend(v.into_iter().map(ProjRow::Project));
+    let (big, small): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(_, v)| total(v) >= SMALL);
+    let show_small = app.v.small_open.contains("places");
+    for (k, v) in big
+        .into_iter()
+        .chain(small.iter().filter(|_| show_small).cloned())
+    {
+        let open = app.v.proj_open.contains(&k);
+        if open {
+            let (b, s): (Vec<usize>, Vec<usize>) = v
+                .iter()
+                .partition(|&&i| app.data.projects[i].total >= SMALL);
+            out.push(ProjRow::Group(k.clone(), v));
+            out.extend(b.into_iter().map(ProjRow::Project));
+            let key = format!("in:{k}");
+            if !s.is_empty() {
+                if app.v.small_open.contains(&key) {
+                    out.extend(s.into_iter().map(ProjRow::Project));
+                } else {
+                    let bytes = s.iter().map(|&i| app.data.projects[i].total).sum();
+                    out.push(ProjRow::Small(key, s.len(), bytes));
+                }
+            }
+        } else {
+            out.push(ProjRow::Group(k, v));
         }
     }
+    if !small.is_empty() && !show_small {
+        let bytes = small.iter().map(|(_, v)| total(v)).sum();
+        out.push(ProjRow::Small("places".into(), small.len(), bytes));
+    }
     out
+}
+
+/// A column as wide as its widest cell, between `min` and `max`.
+pub(crate) fn fit(cells: impl Iterator<Item = usize>, min: u16, max: u16) -> Constraint {
+    Constraint::Length((cells.max().unwrap_or(0) as u16).clamp(min, max))
+}
+
+/// The cells of a "+N small" row: "+ 3 small projects", "under 1 MiB", size.
+pub(crate) fn small_cells(n: usize, bytes: u64, what: &str) -> Vec<String> {
+    vec![
+        format!("  + {n} small {what}"),
+        "each under 1 MiB".into(),
+        human(bytes as i64),
+    ]
 }
 
 pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect, state: &mut TableState) {
@@ -1910,13 +1989,17 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect, state: &mut Ta
                 Row::new(vec![
                     format!(
                         "{} {k}",
-                        if app.v.proj_closed.contains(k) {
-                            "▸"
-                        } else {
+                        if app.v.proj_open.contains(k) {
                             "▾"
+                        } else {
+                            "▸"
                         }
                     ),
-                    format!("{} projects", v.len()),
+                    if v.len() == 1 {
+                        "1 project".to_string()
+                    } else {
+                        format!("{} projects", v.len())
+                    },
                     human(ps().map(|p| p.total).sum::<u64>() as i64),
                     human(ps().map(|p| p.artifacts).sum::<u64>() as i64),
                     human(ps().map(|p| p.git).sum::<u64>() as i64),
@@ -1935,7 +2018,11 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect, state: &mut Ta
                     human(p.artifacts as i64),
                     human(p.git as i64),
                     format!("{idle}d"),
-                    p.path.clone(),
+                    // The place is on its group row: show the rest.
+                    match p.path.strip_prefix(&proj_location(&p.path)) {
+                        Some(r) if !r.is_empty() => format!("…{r}"),
+                        _ => p.path.clone(),
+                    },
                 ])
                 .style(Style::default().fg(
                     if p.artifacts > 100 << 20 && idle > 30 {
@@ -1945,16 +2032,51 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect, state: &mut Ta
                     },
                 ))
             }
+            ProjRow::Small(k, n, b) => Row::new(small_cells(
+                *n,
+                *b,
+                if k == "places" { "places" } else { "projects" },
+            ))
+            .style(Style::default().fg(Color::DarkGray)),
         })
         .collect();
     let reclaim: u64 = app.data.projects.iter().map(|p| p.artifacts).sum();
+    let places: BTreeSet<String> = app
+        .data
+        .projects
+        .iter()
+        .map(|p| proj_location(&p.path))
+        .collect();
+    let shown = || {
+        rows.iter().filter_map(|r| match r {
+            ProjRow::Project(i) => Some(&app.data.projects[*i]),
+            _ => None,
+        })
+    };
+    let widths = [
+        fit(
+            rows.iter().map(|r| match r {
+                ProjRow::Group(k, _) => k.chars().count() + 2,
+                ProjRow::Project(i) => app.data.projects[*i].name.chars().count() + 4,
+                ProjRow::Small(..) => 0,
+            }),
+            12,
+            40,
+        ),
+        fit(shown().map(|p| p.type_label().chars().count()), 12, 40),
+        Constraint::Length(11),
+        Constraint::Length(12),
+        Constraint::Length(10),
+        Constraint::Length(6),
+        Constraint::Min(16),
+    ];
     f.render_stateful_widget(
-        Table::new(trows, [Constraint::Length(30), Constraint::Length(26), Constraint::Length(11), Constraint::Length(12), Constraint::Length(10), Constraint::Length(6), Constraint::Min(16)])
+        Table::new(trows, widths)
             .header(hdr(&["project", "type", "total", "build/cache", "git", "idle", "path"]))
             .block(Block::default().borders(Borders::ALL).title(format!(
-                " {} projects in {} places · {} rebuildable build output · Enter: open group / project page ",
+                " Projects: {} in {} places · {} rebuildable build output · Enter opens a place, then a project ",
                 app.data.projects.len(),
-                rows.iter().filter(|r| matches!(r, ProjRow::Group(..))).count(),
+                places.len(),
                 human(reclaim as i64)
             )))
             .row_highlight_style(hl()),
@@ -2024,12 +2146,202 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect, state: &mut Ta
                     .join(", "),
             ),
         ],
+        Some(ProjRow::Small(..)) => vec![Line::from(
+            "Places and projects under 1 MiB are folded into this row. Enter shows them.",
+        )],
         None => vec![Line::from("No projects found.")],
     };
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
             .block(Block::default().borders(Borders::ALL).title(" Details ")),
+        parts[1],
+    );
+}
+
+// ------------------------------------------------------------- overview ----
+
+/// One group on the Overview: (screen, name, bytes, what is biggest in it).
+pub(super) struct GroupRow {
+    pub screen: usize,
+    pub name: &'static str,
+    pub bytes: u64,
+    pub biggest: String,
+}
+
+fn docker_total(r: &Report) -> u64 {
+    r.images_total() + r.writable_total() + r.logs_total() + r.volumes_total() + r.build_cache
+}
+
+/// The groups of view 3 with their sizes, biggest first.
+pub(super) fn overview_rows(app: &App) -> Vec<GroupRow> {
+    let mut v = Vec::new();
+    match &app.data.docker {
+        Some(r) => {
+            let unused: u64 = r.unused_volumes().map(|x| x.size).sum();
+            v.push(GroupRow {
+                screen: DOCKER,
+                name: "Docker",
+                bytes: docker_total(r),
+                biggest: format!(
+                    "images {} · volumes {} ({} unused) · build cache {}",
+                    human(r.images_total() as i64),
+                    human(r.volumes_total() as i64),
+                    human(unused as i64),
+                    human(r.build_cache as i64)
+                ),
+            });
+        }
+        None => v.push(GroupRow {
+            screen: DOCKER,
+            name: "Docker",
+            bytes: 0,
+            biggest: "Docker or Podman not found".into(),
+        }),
+    }
+    let mut places: BTreeMap<String, u64> = BTreeMap::new();
+    for p in &app.data.projects {
+        *places.entry(proj_location(&p.path)).or_default() += p.total;
+    }
+    let mut places: Vec<(String, u64)> = places.into_iter().collect();
+    places.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+    let build: u64 = app.data.projects.iter().map(|p| p.artifacts).sum();
+    v.push(GroupRow {
+        screen: PROJECTS,
+        name: "Projects",
+        bytes: app.data.projects.iter().map(|p| p.total).sum(),
+        biggest: format!(
+            "{} places; biggest {} · {} rebuildable build output",
+            places.len(),
+            places
+                .iter()
+                .take(2)
+                .map(|(k, b)| format!("{k} {}", human(*b as i64)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            human(build as i64)
+        ),
+    });
+    v.push(GroupRow {
+        screen: SERVICES,
+        name: "Services",
+        bytes: app.data.services.iter().map(|s| s.total).sum(),
+        biggest: app
+            .data
+            .services
+            .iter()
+            .take(3)
+            .map(|s| format!("{} {}", s.name, human(s.total as i64)))
+            .collect::<Vec<_>>()
+            .join(", "),
+    });
+    let groups = log_groups(app);
+    v.push(GroupRow {
+        screen: LOGS,
+        name: "Logs",
+        bytes: app.data.logs.iter().map(|l| l.bytes).sum(),
+        biggest: groups
+            .iter()
+            .take(3)
+            .map(|g| format!("{} {}", g.owner, human(g.total as i64)))
+            .collect::<Vec<_>>()
+            .join(", "),
+    });
+    v.sort_by_key(|g| std::cmp::Reverse(g.bytes));
+    v
+}
+
+/// Space the Services group counts that Docker counts too: service data
+/// folders inside Docker's or containerd's data roots.
+pub(super) fn docker_in_services(app: &App) -> u64 {
+    let Some(r) = &app.data.docker else {
+        return 0;
+    };
+    let roots = [r.root_dir.trim_end_matches('/'), "/var/lib/containerd"];
+    app.data
+        .services
+        .iter()
+        .flat_map(|s| s.folders.iter())
+        .filter(|(p, _)| {
+            roots
+                .iter()
+                .any(|root| !root.is_empty() && (p == root || p.starts_with(&format!("{root}/"))))
+        })
+        .map(|(_, b)| b)
+        .sum()
+}
+
+pub(super) fn draw_overview(f: &mut Frame, app: &App, area: Rect, state: &mut TableState) {
+    let rows = overview_rows(app);
+    let used = app
+        .data
+        .disks
+        .iter()
+        .find(|d| d.path == app.root)
+        .map(|d| d.usage.used)
+        .unwrap_or(0);
+    let parts = Layout::vertical([Constraint::Min(6), Constraint::Length(6)]).split(area);
+    let trows: Vec<Row> = rows
+        .iter()
+        .map(|g| {
+            let key = match g.screen {
+                DOCKER => "d",
+                PROJECTS => "p",
+                SERVICES => "s",
+                _ => "l",
+            };
+            Row::new(vec![
+                format!("{key}  {}", g.name),
+                human(g.bytes as i64),
+                if used > 0 {
+                    format!("{:>5.1}%", g.bytes as f64 * 100.0 / used as f64)
+                } else {
+                    String::new()
+                },
+                g.biggest.clone(),
+            ])
+        })
+        .collect();
+    f.render_stateful_widget(
+        Table::new(
+            trows,
+            [
+                Constraint::Length(14),
+                Constraint::Length(11),
+                Constraint::Length(8),
+                Constraint::Min(20),
+            ],
+        )
+        .header(hdr(&["group", "size", "of used", "biggest in it"]))
+        .block(Block::default().borders(Borders::ALL).title(format!(
+            " Usage by group on {} ({} used) · Enter or the letter opens a group ",
+            app.root,
+            human(used as i64)
+        )))
+        .row_highlight_style(hl()),
+        parts[0],
+        state,
+    );
+    let mut lines = vec![Line::from(
+        "Groups overlap, so they do not add up to the disk: a project's logs are also under Logs, a service's data folders may hold Docker's data.",
+    )];
+    let both = docker_in_services(app);
+    if both > 0 {
+        lines.push(Line::from(format!(
+            "{} of the Services total is Docker's and containerd's data, which Docker counts too.",
+            human(both as i64)
+        )));
+    }
+    lines.push(
+        Line::from("Everything else on the disk: 1 Disk usage. What can be cleaned: 4 Cleanup.")
+            .style(Style::default().fg(Color::DarkGray)),
+    );
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" About these numbers "),
+        ),
         parts[1],
     );
 }
@@ -2157,6 +2469,7 @@ pub(super) fn rows(app: &App) -> usize {
             .map_or(0, |r| docker_rows(r, app.v.dsub)),
         LOGS => log_rows(app, &log_groups(app)).len(),
         PROJECTS => proj_rows(app).len(),
+        OVERVIEW => overview_rows(app).len(),
         HISTORY => app.v.history.len(),
         _ => 0,
     }
@@ -2276,9 +2589,13 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
                 match proj_rows(app).get(app.sel[PROJECTS]) {
                     Some(ProjRow::Group(k, _)) => {
                         let k = k.clone();
-                        if !app.v.proj_closed.remove(&k) {
-                            app.v.proj_closed.insert(k);
+                        if !app.v.proj_open.remove(&k) {
+                            app.v.proj_open.insert(k);
                         }
+                    }
+                    Some(ProjRow::Small(k, ..)) => {
+                        let k = k.clone();
+                        app.v.small_open.insert(k);
                     }
                     Some(ProjRow::Project(i)) if code != KeyCode::Char(' ') => {
                         let i = *i;

@@ -506,7 +506,7 @@ One versioned document. From the sentinel's snapshot when it is younger than
   1 MiB and up, any size inside a web root). 7.9 MB for 3.3 M files.
 - **Used by:** `analyze`, `doctor`, `fix`, `biggest` (with `--min` 50M or
   more), `logs` (`--min` 10M or more), `projects`, the terminal UI at start,
-  and `dux web`. F5 in the UI, the UI after a cleanup, and `--fresh` walk.
+  and `dux web`. R (rescan) in the UI, the UI after a cleanup, and `--fresh` walk.
 - **`where --json`:** `{path, filesystem, bytes, entries, snapshot_at,
   snapshot_age_seconds, folders: [{path, bytes}], previous_at,
   changes: [{path, before, after, delta}]}`.

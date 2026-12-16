@@ -186,15 +186,21 @@ emptied stay watched; if one grows back fast, dux alerts and names the writer.
 
 `dux` opens five views, instantly from the last scan while a new one runs:
 
-1. **Disk usage**: folder browser, biggest first, with a disk selector. Read-only.
-2. **Activity**: disk I/O now and who writes.
-3. **Usage by group**: Docker, Projects, Services, Logs.
+1. **Disk usage**: folder browser, biggest first, with a disk selector (`d`). Read-only.
+2. **Activity**: disk I/O now and who writes (`f` freezes it).
+3. **Usage by group**: an Overview of every group's size and what is biggest
+   in it, then each group in detail: `o` Overview, `d` Docker, `p` Projects,
+   `s` Services, `l` Logs. Places, projects and log groups start folded with
+   their totals; items under 1 MiB sit behind one "+N small" row.
 4. **Cleanup**: everything cleanable, folded by category (Enter opens one,
-   Space picks, F9 applies after a confirmation that shows every warning).
+   Space picks, `A` applies after a confirmation that shows every warning).
 5. **History**: every action dux took.
 
-The key bar is htop-style (F1 help, F5 rescan, F10 quit) and clickable. Mouse
-works, lists turn pages, and never-touch can be set and unset anywhere (F4).
+Keys are letters and numbers only, never F-keys (terminals and tmux take
+many of those): `1`-`5` views, `?` help, `R` rescan, `q` quit, `n`
+never-touch on and off wherever a path is shown. The key bar at the bottom
+lists the keys of each screen and is clickable. Mouse works, and lists turn
+pages.
 
 ## Web dashboard, API and metrics
 

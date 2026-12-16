@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Terminal UI, Usage by group: opens on an Overview of every group's size,
+  share of the disk and what is biggest in it, with the Docker/Services
+  overlap named; `o d p s l` open a group; places, projects and log groups
+  start folded; items under 1 MiB behind one "+N small" row; columns fit
+  their content; log groups named by owner (spec UI-7).
+- No F-keys anywhere: `?` help, `R` rescan, `q` quit, `d` disk, `n`
+  never-touch, `A` apply, `f` freeze (spec UI-2).
+
 ## 1.1.1 (2026-12-16)
 
 - A tmpfs is named as memory in alerts ("/dev/shm (shared memory, tmpfs in

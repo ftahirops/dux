@@ -2,17 +2,18 @@
 //!
 //! Five views, chosen with 1-5, Tab or a click on the top bar:
 //! 1 Disk usage: folder browser, biggest first, a disk selector on top
-//!   (F2); read-only: nothing here changes a file.
+//!   (d); read-only: nothing here changes a file.
 //! 2 Activity: disk I/O now and who is writing.
-//! 3 Usage by group: Docker, Projects, Services, Logs (F2 cycles), each in
-//!   detail.
+//! 3 Usage by group: an Overview of every group's size, then Docker,
+//!   Projects, Services and Logs in detail (o d p s l).
 //! 4 Cleanup: everything that can be cleaned, summed per group; pick and
 //!   apply with a confirmation (RISKY ones typed).
 //! 5 History: every action dux took.
 //!
-//! An htop-style key bar (F-keys with names, clickable) sits at the bottom;
-//! lists fit one screen and page with PgUp/PgDn (or the mouse wheel);
-//! never-touch can be added and removed (F4) wherever a path is shown.
+//! A key bar (letters with names, clickable) sits at the bottom. No F-keys:
+//! terminals and multiplexers take many of them (spec UI-2). Lists fit one
+//! screen and page with PgUp/PgDn (or the mouse wheel); never-touch can be
+//! added and removed (n) wherever a path is shown.
 
 use crate::cleanup::{Action, Item};
 use crate::fix::Safety;
@@ -46,12 +47,13 @@ const VIEWS: [&str; 5] = [
     "4 Cleanup",
     "5 History",
 ];
-/// The groups of view 3, in order.
-const GROUPS: [(usize, &str); 4] = [
-    (DOCKER, "Docker"),
-    (PROJECTS, "Projects"),
-    (SERVICES, "Services"),
-    (LOGS, "Logs"),
+/// The screens of view 3, in order, with the letter that opens each.
+const GROUPS: [(usize, &str, char); 5] = [
+    (OVERVIEW, "Overview", 'o'),
+    (DOCKER, "Docker", 'd'),
+    (PROJECTS, "Projects", 'p'),
+    (SERVICES, "Services", 's'),
+    (LOGS, "Logs", 'l'),
 ];
 const BROWSE: usize = 0;
 const DISKS: usize = 1;
@@ -62,7 +64,8 @@ const PROJECTS: usize = 5;
 const FIXES: usize = 6;
 const HISTORY: usize = 7;
 const SERVICES: usize = 8;
-const SCREENS: usize = 9;
+const OVERVIEW: usize = 9;
+const SCREENS: usize = 10;
 
 /// Which of the five views a screen belongs to.
 /// The Activity refresh interval: [ui] refresh in dux.toml (default 5 s).
@@ -79,7 +82,7 @@ fn view_of(screen: usize) -> usize {
     match screen {
         BROWSE | DISKS => 0,
         ACTIVITY => 1,
-        DOCKER | LOGS | PROJECTS | SERVICES => 2,
+        DOCKER | LOGS | PROJECTS | SERVICES | OVERVIEW => 2,
         FIXES => 3,
         _ => 4,
     }
@@ -183,7 +186,7 @@ impl App {
             progress: Arc::new(AtomicU64::new(0)),
             rx: None,
             sel: [0; SCREENS],
-            group: DOCKER,
+            group: OVERVIEW,
             cwd: root.to_string(),
             entries: Vec::new(),
             picked: Vec::new(),
@@ -371,7 +374,7 @@ impl App {
             DISKS => self.data.disks.len(),
             ACTIVITY => self.live.writing.len(),
             SERVICES => self.data.services.len(),
-            DOCKER | LOGS | PROJECTS | HISTORY => views::rows(self),
+            DOCKER | LOGS | PROJECTS | HISTORY | OVERVIEW => views::rows(self),
             _ => cleanup_rows(self).len(),
         }
     }
@@ -566,7 +569,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     *state.offset_mut() = sel - sel % page;
     // With cached results every view shows at once; only a first-ever
     // start waits for the scan.
-    let needs_walk = (matches!(app.tab, LOGS | PROJECTS | FIXES | SERVICES)
+    let needs_walk = (matches!(app.tab, LOGS | PROJECTS | FIXES | SERVICES | OVERVIEW)
         && app.cached_at.is_none()
         && app.data.fixes.is_empty()
         && app.data.logs.is_empty())
@@ -593,6 +596,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 None => views::draw_projects(f, app, body, &mut state),
             },
             SERVICES => draw_services(f, app, body, &mut state),
+            OVERVIEW => views::draw_overview(f, app, body, &mut state),
             HISTORY => views::draw_history(f, app, body, &mut state),
             _ => draw_fixes(f, app, body, &mut state),
         }
@@ -631,27 +635,46 @@ fn disk_line(app: &App) -> Line<'static> {
         });
     }
     spans.push(Span::styled(
-        "  F2 choose",
+        "  d choose",
         Style::default().fg(Color::DarkGray),
     ));
     Line::from(spans)
 }
 
-/// "Groups: [Docker]  Projects  Services  Logs   F2 next"
+/// The parts of the group line: (screen, text). "o Overview  d Docker 13.2 GiB ..."
+fn group_parts(app: &App) -> Vec<(usize, String)> {
+    let sizes = views::overview_rows(app);
+    GROUPS
+        .iter()
+        .map(|&(scr, name, k)| {
+            let size = sizes
+                .iter()
+                .find(|g| g.screen == scr)
+                .map(|g| format!(" {}", human(g.bytes as i64)))
+                .unwrap_or_default();
+            (scr, format!(" {k} {name}{size} "))
+        })
+        .collect()
+}
+
 fn group_line(app: &App) -> Line<'static> {
-    let mut spans = vec![Span::raw(" Groups: ")];
-    for (scr, name) in GROUPS {
-        let txt = format!(" {name} ");
-        spans.push(if scr == app.tab {
-            Span::styled(txt, Style::default().fg(Color::Black).bg(Color::Cyan))
+    let mut spans = vec![Span::raw(" ")];
+    for (scr, txt) in group_parts(app) {
+        let (k, rest) = txt.split_at(2);
+        let on = scr == app.tab;
+        let base = if on {
+            Style::default().fg(Color::Black).bg(Color::Cyan)
         } else {
-            Span::raw(txt)
-        });
+            Style::default()
+        };
+        spans.push(Span::styled(
+            k.to_string(),
+            base.add_modifier(Modifier::BOLD)
+                .fg(if on { Color::Black } else { Color::Yellow }),
+        ));
+        spans.push(Span::styled(rest.to_string(), base));
+        spans.push(Span::raw(" "));
     }
-    spans.push(Span::styled(
-        "  F2 next",
-        Style::default().fg(Color::DarkGray),
-    ));
     Line::from(spans)
 }
 
@@ -697,41 +720,62 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The key bar of the current screen: (label, name).
+/// The key bar of the current screen: (key, name). Letters only, no F-keys.
 fn keybar(app: &App) -> Vec<(&'static str, &'static str)> {
-    let mut v = vec![("F1", "Help")];
+    let mut v = vec![("?", "Help")];
     match app.tab {
-        BROWSE => v.extend([("F2", "Disk"), ("F3", "Info"), ("F4", "Never-touch")]),
-        DISKS => v.extend([("F2", "Back"), ("Enter", "Browse")]),
+        BROWSE => v.extend([("d", "Disk"), ("i", "Info"), ("n", "Never-touch")]),
+        DISKS => v.extend([("Enter", "Browse"), ("Esc", "Back")]),
         PROJECTS if app.project_open.is_some() => v.extend([
-            ("F2", "Group"),
-            ("F4", "Never-touch"),
-            ("F9", "Apply"),
+            ("r", "Remove"),
+            ("k", "Keep"),
+            ("n", "Never-touch"),
+            ("Enter", "Apply"),
             ("Esc", "Back"),
         ]),
-        DOCKER | LOGS | PROJECTS | SERVICES => v.extend([("F2", "Group"), ("F3", "Open")]),
+        OVERVIEW | PROJECTS => v.extend([("Enter", "Open")]),
+        DOCKER => v.extend([
+            ("←→", "Pages"),
+            ("Enter", "Details"),
+            ("t", "Truncate log"),
+            ("x", "Remove"),
+            ("b", "Build cache"),
+        ]),
+        LOGS => v.extend([
+            ("Enter", "Open"),
+            ("t", "Truncate"),
+            ("r", "Remove rotated"),
+            ("v", "Vacuum journal"),
+        ]),
         ACTIVITY => v.extend([
-            ("F6", if app.frozen { "Unfreeze" } else { "Freeze" }),
+            ("f", if app.frozen { "Unfreeze" } else { "Freeze" }),
             ("+/-", "Speed"),
         ]),
         FIXES => v.extend([
             ("Enter", "Open"),
-            ("F2", "Safe"),
-            ("F3", "Pick"),
-            ("F4", "Never-touch"),
-            ("F9", "Apply"),
+            ("Space", "Pick"),
+            ("s", "All SAFE"),
+            ("a", "All but RISKY"),
+            ("c", "Clear"),
+            ("n", "Never-touch"),
+            ("A", "Apply"),
         ]),
         _ => {}
     }
-    v.extend([("F5", "Rescan"), ("F10", "Quit")]);
+    v.extend([("R", "Rescan"), ("q", "Quit")]);
     v
+}
+
+/// The width of one key bar item: " k " then "name  ".
+fn keybar_width(k: &str, name: &str) -> u16 {
+    (k.chars().count() + name.chars().count() + 4) as u16
 }
 
 /// x ranges of the key bar items, for clicks.
 fn keybar_hit(app: &App, x0: u16, col: u16) -> Option<&'static str> {
     let mut x = x0;
     for (k, name) in keybar(app) {
-        let w = (k.len() + name.len() + 2) as u16;
+        let w = keybar_width(k, name);
         if col >= x && col < x + w {
             return Some(k);
         }
@@ -740,11 +784,30 @@ fn keybar_hit(app: &App, x0: u16, col: u16) -> Option<&'static str> {
     None
 }
 
+/// The key a key bar label stands for.
+fn keybar_code(k: &str) -> Option<KeyCode> {
+    Some(match k {
+        "Enter" => KeyCode::Enter,
+        "Esc" => KeyCode::Esc,
+        "Space" => KeyCode::Char(' '),
+        "←→" => KeyCode::Right,
+        "+/-" => KeyCode::Char('+'),
+        _ => {
+            let mut c = k.chars();
+            let first = c.next()?;
+            if c.next().is_some() {
+                return None;
+            }
+            KeyCode::Char(first)
+        }
+    })
+}
+
 fn draw_keybar(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     for (k, name) in keybar(app) {
         spans.push(Span::styled(
-            k.to_string(),
+            format!(" {k} "),
             Style::default()
                 .fg(Color::White)
                 .bg(Color::Black)
@@ -792,9 +855,16 @@ fn draw_services(f: &mut Frame, app: &App, body: Rect, state: &mut TableState) {
         )
         .header(hdr(&["service", "total", "data", "logs", "folders"]))
         .block(Block::default().borders(Borders::ALL).title(format!(
-            " Services: {} running services use {} (data folders and logs) ",
+            " Services: {} running services use {} (data folders and logs){} ",
             app.data.services.len(),
-            human(total as i64)
+            human(total as i64),
+            match views::docker_in_services(app) {
+                0 => String::new(),
+                b => format!(
+                    " · {} of it is Docker's data, also under Docker",
+                    human(b as i64)
+                ),
+            }
         )))
         .row_highlight_style(hl()),
         body,
@@ -1271,7 +1341,7 @@ fn draw_activity(f: &mut Frame, app: &App, body: Rect, state: &mut TableState) {
             rate(tr),
             rate(tw),
             if app.frozen {
-                "FROZEN (F6)".to_string()
+                "FROZEN (f)".to_string()
             } else {
                 format!("every {} s", app.every.as_secs())
             }
@@ -1589,9 +1659,9 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                 .map(|c| format!("{}: {}", c.label, c.fix))
                 .unwrap_or_else(|| "-".into());
             let safety = if crate::protect::is_protected(&e.path) {
-                "on (or inside) the never-touch list; F4 takes it off"
+                "on (or inside) the never-touch list; n takes it off"
             } else {
-                "not protected; F4 puts it on the never-touch list"
+                "not protected; n puts it on the never-touch list"
             };
             popup(
                 f,
@@ -1725,7 +1795,7 @@ fn project_key(app: &mut App, code: KeyCode) -> bool {
 }
 
 fn switch_view(app: &mut App, v: usize) {
-    if matches!(app.tab, DOCKER | LOGS | PROJECTS | SERVICES) {
+    if view_of(app.tab) == 2 {
         app.group = app.tab;
     }
     app.tab = match v {
@@ -1738,18 +1808,19 @@ fn switch_view(app: &mut App, v: usize) {
 }
 
 fn help_text(app: &App) -> String {
-    let common = "1-5 or Tab: views · ↑↓ move · PgUp/PgDn pages · F5 rescan · F10 or q quit\nMouse: click a view, a row or a key; the wheel moves.";
+    let common = "1-5 or Tab: views · ↑↓ or j k move · PgUp/PgDn pages · R rescan · ? help · q quit\nMouse: click a view, a group, a row or a key; the wheel moves.";
     let this = match app.tab {
-        BROWSE => "Disk usage (read-only): Enter/→ open a folder · ←/Backspace up · F2 choose a disk · F3 info · F4 never-touch on/off",
-        DISKS => "Choose a disk: Enter browses it · F2 or Esc back",
-        DOCKER => "Docker: ←→ Overview/Stacks/Containers/Images/Volumes/Logs/Storage · Enter details · t truncate log · x remove · b prune build cache · F2 next group",
-        LOGS => "Logs: Enter open/close a group · t truncate · r remove rotated · v vacuum journal · F2 next group",
-        PROJECTS if app.project_open.is_some() => "Project page: r remove · k keep · F4/n never-touch on/off · a all · F9/Enter apply · Esc back",
-        PROJECTS => "Projects: Enter opens a group or a project page · F2 next group",
-        SERVICES => "Services: disk use of each running service (data folders and logs) · F2 next group",
-        FIXES => "Cleanup: categories folded with totals · Enter opens one · F3/Space picks an item, a category or its smaller items · F2/s all SAFE · a all but RISKY · c clear · F4/n never-touch on/off · F9 apply (asks first; RISKY needs D)",
+        BROWSE => "Disk usage (read-only): Enter/→ open a folder · ←/Backspace up · d choose a disk · i info · n never-touch on/off",
+        DISKS => "Choose a disk: Enter browses it · Esc or d back",
+        OVERVIEW => "Usage by group: every group's size side by side · Enter or a letter opens one: d Docker · p Projects · s Services · l Logs · g next",
+        DOCKER => "Docker: ←→ Overview/Stacks/Containers/Images/Volumes/Logs/Storage · Enter details · t truncate log · x remove · b prune build cache · o d p s l groups",
+        LOGS => "Logs: Enter opens a group · t truncate · r remove rotated · v vacuum journal · o d p s l groups",
+        PROJECTS if app.project_open.is_some() => "Project page: r remove · k keep · n never-touch on/off · a all · Enter apply · Esc back",
+        PROJECTS => "Projects: Enter opens a place, then a project page · items under 1 MiB are folded · o d p s l groups",
+        SERVICES => "Services: disk use of each running service (data folders and logs) · o d p s l groups",
+        FIXES => "Cleanup: categories folded with totals · Enter opens one · Space picks an item, a category or its smaller items · s all SAFE · a all but RISKY · c clear · n never-touch on/off · A apply (asks first; RISKY needs D)",
         HISTORY => "History: every action dux took, newest first",
-        _ => "Activity: disk I/O now and who is writing · F6/f freeze · +/- refresh speed (default 5 s; [ui] refresh in dux.toml)",
+        _ => "Activity: disk I/O now and who is writing · f freeze · +/- refresh speed (default 5 s; [ui] refresh in dux.toml)",
     };
     format!("{this}\n\n{common}\n\nany key to close")
 }
@@ -1771,42 +1842,41 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     if overlay_key(app, code) {
         return false;
     }
+    // Letters only: F-keys are taken by many terminals and multiplexers
+    // (spec UI-2).
     match code {
-        KeyCode::F(1) => {
+        KeyCode::Char('?') => {
             app.overlay = Overlay::Help;
             return false;
         }
-        KeyCode::F(10) => return true,
-        KeyCode::F(5) => {
+        KeyCode::Char('R') => {
             app.message = "Rescanning...".into();
             app.reload_opts(true);
             return false;
         }
-        KeyCode::F(2) if matches!(app.tab, DOCKER | LOGS | PROJECTS | SERVICES) => {
-            let i = GROUPS.iter().position(|(g, _)| *g == app.tab).unwrap_or(0);
-            app.project_open = None;
-            app.tab = GROUPS[(i + 1) % GROUPS.len()].0;
-            app.group = app.tab;
-            return false;
-        }
         _ => {}
     }
-    // F-keys name the same actions as the letters of each screen.
-    let code = match (app.tab, code) {
-        (PROJECTS, KeyCode::F(4)) if app.project_open.is_some() => KeyCode::Char('n'),
-        (PROJECTS, KeyCode::F(9)) if app.project_open.is_some() => KeyCode::Enter,
-        (DOCKER | LOGS | PROJECTS | SERVICES, KeyCode::F(3)) => KeyCode::Enter,
-        (FIXES, KeyCode::F(2)) => KeyCode::Char('s'),
-        (FIXES, KeyCode::F(3)) => KeyCode::Char(' '),
-        (FIXES, KeyCode::F(4)) => KeyCode::Char('n'),
-        (FIXES, KeyCode::F(9)) => KeyCode::Char('!'),
-        (BROWSE, KeyCode::F(3)) => KeyCode::Char('i'),
-        (BROWSE, KeyCode::F(4)) => KeyCode::Char('N'),
-        (DISKS, KeyCode::F(2)) => KeyCode::Esc,
-        (_, c) => c,
-    };
     if app.tab == PROJECTS && app.project_open.is_some() {
         return project_key(app, code);
+    }
+    // View 3: one letter opens a group; g goes to the next one.
+    if view_of(app.tab) == 2 {
+        let to = match code {
+            KeyCode::Char('g') => {
+                let i = GROUPS.iter().position(|g| g.0 == app.tab).unwrap_or(0);
+                Some(GROUPS[(i + 1) % GROUPS.len()].0)
+            }
+            KeyCode::Char(c) => GROUPS.iter().find(|g| g.2 == c).map(|g| g.0),
+            KeyCode::Enter if app.tab == OVERVIEW => views::overview_rows(app)
+                .get(app.sel[OVERVIEW])
+                .map(|g| g.screen),
+            _ => None,
+        };
+        if let Some(to) = to {
+            app.tab = to;
+            app.group = to;
+            return false;
+        }
     }
     if views::key(app, code) {
         return false;
@@ -1816,10 +1886,10 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     let page = app.page.get().max(1);
     match code {
         KeyCode::Char('q') => return true,
-        KeyCode::F(6) | KeyCode::Char('f' | 'F') if t == ACTIVITY => {
+        KeyCode::Char('f' | 'F') if t == ACTIVITY => {
             app.frozen = !app.frozen;
             app.message = if app.frozen {
-                "Frozen: the numbers stay as they are. F6 or f to continue.".into()
+                "Frozen: the numbers stay as they are. f to continue.".into()
             } else {
                 "Live again.".into()
             };
@@ -1837,9 +1907,6 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         KeyCode::Char(c @ '1'..='5') => switch_view(app, (c as usize) - ('1' as usize)),
         KeyCode::Tab => switch_view(app, (view_of(app.tab) + 1) % VIEWS.len()),
         KeyCode::BackTab => switch_view(app, (view_of(app.tab) + VIEWS.len() - 1) % VIEWS.len()),
-        KeyCode::Char('g') if matches!(t, DOCKER | LOGS | PROJECTS | SERVICES) => {
-            return key(app, KeyCode::F(2), KeyModifiers::NONE)
-        }
         KeyCode::Down | KeyCode::Char('j') => {
             app.sel[t] = (app.sel[t] + 1).min(rows.saturating_sub(1))
         }
@@ -1854,7 +1921,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
             app.message = "Rescanning...".into();
             app.reload_opts(true);
         }
-        KeyCode::F(2) if t == BROWSE => {
+        KeyCode::Char('d') if t == BROWSE => {
             app.sel[DISKS] = app
                 .data
                 .disks
@@ -1863,7 +1930,9 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
                 .unwrap_or(0);
             app.tab = DISKS;
         }
-        KeyCode::Esc | KeyCode::Left | KeyCode::Backspace if t == DISKS => app.tab = BROWSE,
+        KeyCode::Esc | KeyCode::Left | KeyCode::Backspace | KeyCode::Char('d') if t == DISKS => {
+            app.tab = BROWSE
+        }
         KeyCode::Enter if t == DISKS => {
             if let Some(d) = app.data.disks.get(app.sel[DISKS]).cloned() {
                 app.root = d.path.clone();
@@ -1977,13 +2046,13 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
                 None => app.message = "This fix has no single path to protect.".into(),
             }
         }
-        KeyCode::Char('!') if t == FIXES && app.loading => {
+        KeyCode::Char('!' | 'A') if t == FIXES && app.loading => {
             app.message = "Scanning; apply fixes when the scan finishes.".into();
         }
-        KeyCode::Char('!') if t == FIXES => {
+        KeyCode::Char('!' | 'A') if t == FIXES => {
             let (n, bytes, risky) = app.picked_total();
             if n == 0 {
-                app.message = "Pick fixes first: F3/Space, F2 (all SAFE) or a.".into();
+                app.message = "Pick fixes first: Space, s (all SAFE) or a (all but RISKY).".into();
             } else {
                 let items: Vec<Item> = app
                     .data
@@ -2038,14 +2107,29 @@ fn mouse(app: &mut App, m: crossterm::event::MouseEvent) -> bool {
         return match keybar_hit(app, keys.x, col) {
             Some("Enter") => key(app, KeyCode::Enter, KeyModifiers::NONE),
             Some("Esc") => key(app, KeyCode::Esc, KeyModifiers::NONE),
-            Some(k) => match k.trim_start_matches('F').parse::<u8>() {
-                Ok(n) => key(app, KeyCode::F(n), KeyModifiers::NONE),
-                Err(_) => false,
+            Some(k) => match keybar_code(k) {
+                Some(c) => key(app, c, KeyModifiers::NONE),
+                None => false,
             },
             None => false,
         };
     }
     if !matches!(app.overlay, Overlay::None) || app.v.job.is_some() {
+        return false;
+    }
+    // The group line of view 3 sits just above the body.
+    if view_of(app.tab) == 2 && body.y > 0 && row == body.y - 1 {
+        let mut x = body.x + 1;
+        for (scr, txt) in group_parts(app) {
+            let w = txt.chars().count() as u16;
+            if col >= x && col < x + w {
+                app.project_open = None;
+                app.tab = scr;
+                app.group = scr;
+                return false;
+            }
+            x += w + 1;
+        }
         return false;
     }
     if row == tabs.y + 1 {
@@ -2198,7 +2282,12 @@ mod tests {
         assert!(matches!(app.overlay, Overlay::None));
         app.tab = PROJECTS;
         assert_eq!(app.data.projects.len(), 1);
-        app.sel[PROJECTS] = 1; // row 0 is the location group
+        // Places start folded: row 0 is the place, Enter opens it.
+        app.sel[PROJECTS] = 0;
+        assert_eq!(app.rows(), 1, "folded at first");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.rows(), 2, "Enter opens the place");
+        app.sel[PROJECTS] = 1;
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.project_open.is_some());
         key(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
@@ -2223,7 +2312,7 @@ mod tests {
         term.draw(|f| draw(f, &mut app)).unwrap();
         key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
         assert!(app.picked_total().0 >= 1);
-        key(&mut app, KeyCode::F(9), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('A'), KeyModifiers::NONE);
         assert!(matches!(app.overlay, Overlay::ApplyFixes { .. }));
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(app.message, "Nothing applied.");
@@ -2256,7 +2345,7 @@ mod tests {
         // Digits pick the five views; 3 remembers the group.
         for (k, want) in [
             ('2', ACTIVITY),
-            ('3', DOCKER),
+            ('3', OVERVIEW),
             ('4', FIXES),
             ('5', HISTORY),
             ('1', BROWSE),
@@ -2264,12 +2353,46 @@ mod tests {
             key(&mut app, KeyCode::Char(k), KeyModifiers::NONE);
             assert_eq!(app.tab, want, "key {k}");
         }
-        app.tab = DOCKER;
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-        assert_eq!(app.tab, PROJECTS, "F2 cycles groups");
+        // View 3: a letter opens each group, g goes to the next one.
+        app.tab = OVERVIEW;
+        for (k, want) in [
+            ('d', DOCKER),
+            ('l', LOGS),
+            ('s', SERVICES),
+            ('o', OVERVIEW),
+            ('p', PROJECTS),
+        ] {
+            key(&mut app, KeyCode::Char(k), KeyModifiers::NONE);
+            assert_eq!(app.tab, want, "key {k}");
+            term.draw(|f| draw(f, &mut app)).unwrap();
+        }
+        key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        assert_eq!(app.tab, SERVICES, "g goes to the next group");
         key(&mut app, KeyCode::Char('1'), KeyModifiers::NONE);
         key(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
-        assert_eq!(app.tab, PROJECTS, "view 3 remembers the group");
+        assert_eq!(app.tab, SERVICES, "view 3 remembers the group");
+        // Enter on the Overview opens the group of that row.
+        app.tab = OVERVIEW;
+        app.sel[OVERVIEW] = 0;
+        let first = views::overview_rows(&app)[0].screen;
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.tab, first);
+        // No F-key anywhere on the key bar; every label is a key that works.
+        for t in 0..SCREENS {
+            app.tab = t;
+            for (k, _) in keybar(&app) {
+                assert!(
+                    !k.starts_with('F') || k.len() == 1,
+                    "F-key {k} on screen {t}"
+                );
+                assert!(keybar_code(k).is_some() || k == "?", "label {k}");
+            }
+        }
+        // ? opens help, R rescans, q quits.
+        app.tab = BROWSE;
+        key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, Overlay::Help));
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         // Pages: one screen of rows, PgDn turns a page.
         app.tab = BROWSE;
         term.draw(|f| draw(f, &mut app)).unwrap();
@@ -2281,7 +2404,7 @@ mod tests {
         assert!(page_text(&app).contains("page 2/"), "{}", page_text(&app));
         // Biggest first, always.
         assert!(app.entries.windows(2).all(|w| w[0].bytes >= w[1].bytes));
-        // Mouse: a click on the key bar's F1 opens help; a click on view 4.
+        // Mouse: a click on the key bar's ? opens help; a click on view 4.
         let (tabs, body, keys) = app.areas.get();
         let click = |c, r| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2289,6 +2412,13 @@ mod tests {
             row: r,
             modifiers: KeyModifiers::NONE,
         };
+        // A click on a group of the group line opens it.
+        app.tab = OVERVIEW;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let (_, gbody, _) = app.areas.get();
+        let first_w = group_parts(&app)[0].1.chars().count() as u16;
+        mouse(&mut app, click(gbody.x + 1 + first_w + 1 + 1, gbody.y - 1));
+        assert_eq!(app.tab, DOCKER, "click on the Docker group");
         mouse(&mut app, click(keys.x + 1, keys.y));
         assert!(matches!(app.overlay, Overlay::Help));
         term.draw(|f| draw(f, &mut app)).unwrap();
@@ -2315,7 +2445,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         app.protected = vec![crate::protect::normalize(&target)];
-        key(&mut app, KeyCode::F(4), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
         assert!(
             matches!(&app.overlay, Overlay::Unprotect(p) if *p == crate::protect::normalize(&target))
         );
