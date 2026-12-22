@@ -3,6 +3,7 @@ mod attrib;
 mod auto;
 mod cache;
 mod catalog;
+mod cleaners;
 mod cleanup;
 mod config;
 mod deleted;
@@ -28,7 +29,7 @@ mod web;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use util::human;
 
 /// dux — disk-full alerts that say which folder grew, who is writing and
@@ -138,6 +139,28 @@ enum Cmd {
         /// How many folders to show
         #[arg(long, default_value_t = 15)]
         top: usize,
+    },
+    /// Rescan a folder, or a whole filesystem, into the sentinel's snapshot
+    ///
+    /// Refresh the data dux reports from. With PATH only that folder is
+    /// walked and patched into its filesystem's snapshot; with --all the
+    /// whole filesystem at PATH is walked and its snapshot rewritten.
+    Rescan {
+        /// Folder to rescan (with --all, the filesystem root to walk)
+        #[arg(default_value = "/")]
+        path: PathBuf,
+        /// Walk the whole filesystem at PATH instead of only PATH
+        #[arg(long)]
+        all: bool,
+        /// Snapshot directory
+        #[arg(long, default_value = snapshot::DEFAULT_DIR)]
+        dir: PathBuf,
+        /// Worker threads for --all
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Where Docker and Podman use disk: stacks, images, containers, volumes
     ///
@@ -316,6 +339,11 @@ enum Cmd {
         #[arg(long)]
         print_example: bool,
     },
+    /// List, validate or apply new cleaner registry plans (read-only by default)
+    Cleaners {
+        #[command(subcommand)]
+        op: CleanersOp,
+    },
     /// Send a test alert to every configured channel
     ///
     /// Send a test alert to every configured channel
@@ -340,6 +368,33 @@ fn init_alert_logging() {
         .try_init();
 }
 
+/// Write the web access token to a private (0600) file so a service can
+/// start without the secret appearing in stdout/journald. Returns the path.
+fn write_secret_file(token: &str) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = if unsafe { libc::geteuid() } == 0 {
+        PathBuf::from("/run/dux")
+    } else {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/dux")))
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("web-token");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    f.write_all(token.as_bytes()).ok()?;
+    f.write_all(b"\n").ok()?;
+    Some(path)
+}
+
 fn main() {
     // Restore default SIGPIPE so `dux ... | head` exits quietly instead of
     // panicking with "Broken pipe" (Rust ignores SIGPIPE by default).
@@ -354,6 +409,356 @@ fn main() {
             .chain()
             .any(|c| c.downcast_ref::<util::Refused>().is_some());
         std::process::exit(if refused { 3 } else { 1 });
+    }
+}
+
+#[derive(Subcommand)]
+enum CleanersOp {
+    /// Show cleaner definitions and instance status with reasons
+    List,
+    /// Validate built-in and local cleaner rules; non-zero on any error
+    Validate,
+    /// Preview one cleaner instance; apply built-ins with --yes or local rules with typed confirmation
+    Apply {
+        /// Cleaner definition ID, e.g. builtin.cargo-downloads or local.app-cache
+        id: String,
+        /// Disambiguate instance by owner UID
+        #[arg(long)]
+        owner_uid: Option<u32>,
+        /// Disambiguate instance by exact target directory path
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Non-interactive confirmation for built-in plans only (never local rules)
+        #[arg(long, conflicts_with_all = ["confirm", "interactive"])]
+        yes: bool,
+        /// Typed confirmation: exact target path string (required non-interactively for local rules)
+        #[arg(long, value_name = "TARGET", conflicts_with_all = ["yes", "interactive"])]
+        confirm: Option<String>,
+        /// Prompt on an interactive terminal to type the exact target path
+        #[arg(long, conflicts_with_all = ["yes", "confirm"])]
+        interactive: bool,
+    },
+}
+
+fn clean_text(s: &str) -> String {
+    s.chars().flat_map(|c| c.escape_debug()).collect()
+}
+
+fn opt_bytes_text(v: &serde_json::Value) -> String {
+    v.as_u64()
+        .map(|b| format!("{b} ({})", util::human(b as i64)))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn run_fix_explain(fixes: &fix::FixArgs, json: bool) -> Result<()> {
+    if fixes.fix || fixes.select.is_some() || fixes.apply_safe || fixes.apply_all || fixes.dry_run {
+        anyhow::bail!(
+            "--explain is read-only and cannot be combined with apply or selection flags"
+        );
+    }
+    let id = fixes.explain.as_deref().unwrap_or("");
+    let offset = fixes
+        .offset
+        .map(|o| usize::try_from(o).unwrap_or(usize::MAX))
+        .unwrap_or(0);
+    let limit = fixes
+        .limit
+        .map(|l| usize::try_from(l).unwrap_or(usize::MAX))
+        .unwrap_or(100);
+    anyhow::ensure!(
+        (1..=1000).contains(&limit),
+        "--limit must be between 1 and 1000"
+    );
+
+    let snap = cleaners::registry::collect_snapshot();
+    let matching: Vec<&cleaners::preview::InstancePlan> =
+        snap.plans.iter().filter(|p| p.id == id).collect();
+    if matching.is_empty() {
+        anyhow::bail!(
+            "unknown cleaner id `{}` (run `dux cleaners list` to see available rules)",
+            clean_text(id)
+        );
+    }
+    if json {
+        let items: Vec<serde_json::Value> = matching
+            .iter()
+            .map(|p| p.to_explain_json(fixes.details, offset, limit))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cleaners::preview::envelope(items))?
+        );
+        return Ok(());
+    }
+    for p in &matching {
+        let j = p.to_explain_json(fixes.details, offset, limit);
+        println!(
+            "{} (revision {}, {}, auto_eligible=false)",
+            clean_text(&p.id),
+            p.revision,
+            p.safety.as_str()
+        );
+        println!(
+            "  status: {} ({})",
+            p.status.as_str(),
+            p.reason.map(|r| r.as_str()).unwrap_or("-")
+        );
+        if p.status == cleaners::preview::Status::Unavailable
+            || p.status == cleaners::preview::Status::Invalid
+        {
+            println!("  summary: {}", clean_text(&p.summary));
+            continue;
+        }
+        println!("  owner_uid: {}", p.owner_uid);
+        println!("  location: {:?}", p.target);
+        println!("  retention: >= {} days (mtime)", p.min_age_days);
+        println!("  recovery: {}", clean_text(&p.recovery));
+        println!(
+            "  eligible: {} files, {} bytes; blocked: {} files, {} bytes",
+            j["eligible_files"],
+            opt_bytes_text(&j["eligible_bytes"]),
+            j["blocked_files"],
+            j["blocked_bytes"]
+        );
+        if let Some(pk) = j.get("packages") {
+            for row in pk.as_array().into_iter().flatten() {
+                println!(
+                    "  package: {:?} ({:?})",
+                    row["name"].as_str().unwrap_or(""),
+                    row["version"].as_str().unwrap_or("-")
+                );
+            }
+        }
+        if !p.manual_hint.is_empty() {
+            println!("  note: {}", clean_text(&p.manual_hint));
+        }
+        if fixes.details {
+            let ft = j["files_total"].as_u64().unwrap_or(0);
+            let fo = j["files_omitted"].as_u64().unwrap_or(0);
+            println!("  files: total={ft} omitted={fo} offset={offset} limit={limit}");
+            for row in j["files"].as_array().into_iter().flatten() {
+                println!(
+                    "    {} {:>12} bytes age={}d reason={} path={:?}",
+                    row["decision"].as_str().unwrap_or(""),
+                    row["allocated"].as_u64().unwrap_or(0),
+                    row["age_days"].as_u64().unwrap_or(0),
+                    row["reason"].as_str().unwrap_or("-"),
+                    row["path"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_cleaners(op: CleanersOp, json: bool) -> Result<()> {
+    use std::io::{BufRead, IsTerminal};
+    match op {
+        CleanersOp::List => {
+            let snap = cleaners::registry::collect_snapshot();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap.summary_document())?
+                );
+            } else {
+                let doc = snap.summary_document();
+                for row in doc["items"].as_array().into_iter().flatten() {
+                    println!(
+                        "{:<32} status={:<11} reason={:<18} safety={:<7} eligible_files={} eligible_bytes={}",
+                        row["id"].as_str().unwrap_or(""),
+                        row["status"].as_str().unwrap_or(""),
+                        row["reason"].as_str().unwrap_or("-"),
+                        row["safety"].as_str().unwrap_or(""),
+                        row["eligible_files"],
+                        row["eligible_bytes"]
+                    );
+                }
+                for e in &snap.local.errors {
+                    println!("local rule error: {}", clean_text(e));
+                }
+                if let Some(r) = &snap.roots_error {
+                    println!("approved roots error: {}", clean_text(r));
+                }
+            }
+            Ok(())
+        }
+        CleanersOp::Validate => {
+            let builtins = cleaners::registry::builtin_defs();
+            let roots_res = cleaners::local::load_approved_roots(Path::new(config::DEFAULT_FILE));
+            let roots_for_local = roots_res.clone().unwrap_or_default();
+            let local = cleaners::local::load_local_rules(
+                Path::new(cleaners::local::DEFAULT_LOCAL_DIR),
+                &roots_for_local,
+                &cleaners::local::LocalLoadOpts::default(),
+            );
+            let (ok, errors) = cleaners::registry::validation_report(
+                &builtins,
+                &local,
+                roots_res.as_ref().err().map(|s| s.as_str()),
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": ok,
+                        "builtins_count": builtins.as_ref().map(|b| b.len()).unwrap_or(0),
+                        "local_count": local.defs.len(),
+                        "errors": errors,
+                    }))?
+                );
+            } else {
+                for e in &errors {
+                    println!("error: {}", clean_text(e));
+                }
+                println!("cleaner validation: {}", if ok { "ok" } else { "failed" });
+            }
+            if ok {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "cleaner validation failed ({} error(s))",
+                    errors.len()
+                ))
+            }
+        }
+        CleanersOp::Apply {
+            id,
+            owner_uid,
+            path,
+            yes,
+            confirm,
+            interactive,
+        } => {
+            let snap = cleaners::registry::collect_snapshot();
+            let p = cleaners::registry::select_single_instance(
+                &snap.plans,
+                &id,
+                owner_uid,
+                path.as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?;
+
+            if !yes && confirm.is_none() && !interactive {
+                // Preview is always read-only for built-in and local rules.
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&p.to_explain_json(true, 0, 100))?
+                    );
+                } else {
+                    let eb = p
+                        .eligible_bytes()
+                        .map(|b| format!("{b} ({})", util::human(b as i64)))
+                        .unwrap_or_else(|| "unknown".into());
+                    println!(
+                        "preview only (nothing applied): {} [{}] on {:?} — status={} reason={} files={} bytes={} auto_eligible=false",
+                        clean_text(&p.id),
+                        p.origin.as_str(),
+                        p.target,
+                        p.status.as_str(),
+                        p.reason.map(|r| r.as_str()).unwrap_or("-"),
+                        p.eligible_files(),
+                        eb
+                    );
+                    if p.origin == cleaners::schema::OriginKind::Local {
+                        println!(
+                            "to apply this local rule, pass --confirm '{}' (exact target path) or --interactive on a terminal",
+                            p.target.to_string_lossy()
+                        );
+                    } else if !p.report_only {
+                        println!("to apply this built-in plan, pass --yes (or --confirm <exact target path>)");
+                    }
+                }
+                return Ok(());
+            }
+
+            let method = if yes {
+                cleaners::apply::ConfirmMethod::YesFlag
+            } else if let Some(c) = confirm {
+                cleaners::apply::ConfirmMethod::TypedPath(c)
+            } else {
+                if !std::io::stdin().is_terminal() {
+                    anyhow::bail!(
+                        "--interactive requires an interactive terminal (non-interactive local apply uses --confirm <exact target path>)"
+                    );
+                }
+                eprint!("{}", cleaners::apply::confirmation_prompt_text(p));
+                use std::io::Write;
+                let _ = std::io::stderr().flush();
+                let mut line = String::new();
+                std::io::stdin()
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|e| anyhow::anyhow!("reading confirmation failed: {e}"))?;
+                let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                cleaners::apply::ConfirmMethod::TypedPath(trimmed)
+            };
+
+            let brake = PathBuf::from(cleanup::KILL_SWITCH);
+            let mut collect_fresh = || cleaners::registry::collect_snapshot().plans;
+            let mut collect_proc =
+                || cleaners::activity::ProcessTable::collect(std::path::Path::new("/proc"));
+            let mut apply_one = |it: &cleanup::Item| cleanup::apply(it);
+            let mut native_recheck = |plan: &cleaners::preview::InstancePlan| {
+                let planned: Vec<(String, Option<String>)> = {
+                    let mut v = plan.packages.clone();
+                    v.sort();
+                    v
+                };
+                match cleaners::pkg::simulate_apt("autoclean") {
+                    Ok(fresh) => {
+                        let mut v: Vec<(String, Option<String>)> =
+                            fresh.into_iter().map(|c| (c.name, c.version)).collect();
+                        v.sort();
+                        v == planned && !v.is_empty()
+                    }
+                    Err(_) => false,
+                }
+            };
+            let mut audit = |v: serde_json::Value| cleanup::audit(v);
+            let rep = cleaners::apply::run_cleaner_apply(
+                p,
+                &method,
+                &mut collect_fresh,
+                &brake,
+                &mut collect_proc,
+                &mut apply_one,
+                &mut native_recheck,
+                util::now_secs(),
+                &mut audit,
+            )
+            .map_err(anyhow::Error::msg)?;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema": "dux.cleaners/1",
+                        "status": format!("{:?}", rep.status),
+                        "completed": rep.completed,
+                        "failed": rep.failed,
+                        "skipped": rep.skipped,
+                        "errors": rep.errors.iter().map(|e| clean_text(e)).collect::<Vec<_>>(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "apply result: {:?} completed={} failed={} skipped={}",
+                    rep.status, rep.completed, rep.failed, rep.skipped
+                );
+                for e in &rep.errors {
+                    println!("  {}", clean_text(e));
+                }
+            }
+            match rep.status {
+                cleaners::preview::ExecStatus::Completed => Ok(()),
+                _ => Err(anyhow::anyhow!(
+                    "cleaner apply did not complete cleanly ({:?})",
+                    rep.status
+                )),
+            }
+        }
     }
 }
 
@@ -710,6 +1115,52 @@ fn real_main() -> Result<()> {
                 }
             }
         }
+        Some(Cmd::Rescan {
+            path,
+            all,
+            dir,
+            threads,
+            json,
+        }) => {
+            let p = std::path::absolute(&path)
+                .map(|p| protect::normalize(&p.to_string_lossy()))
+                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            if all {
+                let (entries, bytes) = rescan::rescan_all(&p, &dir, threads, None)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": true, "path": p, "all": true, "entries": entries, "bytes": bytes})
+                    );
+                } else {
+                    println!(
+                        "rescanned {p}: {entries} entries, {}",
+                        util::human(bytes as i64)
+                    );
+                }
+            } else {
+                match rescan::rescan_folder(&p, &dir)? {
+                    Some((before, after)) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({"ok": true, "path": p, "all": false, "before": before, "bytes": after})
+                            );
+                        } else {
+                            println!(
+                                "rescanned {p}: {} -> {}",
+                                util::human(before as i64),
+                                util::human(after as i64)
+                            );
+                        }
+                    }
+                    None => anyhow::bail!(
+                        "{p} is not a subfolder of an existing snapshot in {}; run `dux rescan --all {p}` to walk its filesystem",
+                        dir.display()
+                    ),
+                }
+            }
+        }
         Some(Cmd::Docker {
             fixes,
             big_log,
@@ -1049,6 +1500,7 @@ fn real_main() -> Result<()> {
                         args: vec!["--vacuum-size=1G".into()],
                     },
                     frees: j - (1 << 30),
+                    provenance: crate::cleanup::Provenance::JournalVacuum,
                 }));
             }
             for l in r
@@ -1064,6 +1516,7 @@ fn real_main() -> Result<()> {
                             path: l.path.clone().into(),
                         },
                         frees: l.bytes,
+                        provenance: crate::cleanup::Provenance::RotatedLog,
                     };
                     s.push(fix::suggestion(
                         fix::Safety::Safe,
@@ -1083,6 +1536,7 @@ fn real_main() -> Result<()> {
                             keep: 10 << 20,
                         },
                         frees: l.bytes.saturating_sub(10 << 20),
+                        provenance: crate::cleanup::Provenance::LogTail,
                     }));
                 }
             }
@@ -1114,6 +1568,7 @@ fn real_main() -> Result<()> {
                         keep: 10 << 20,
                     },
                     frees: l.bytes.saturating_sub(10 << 20),
+                    provenance: crate::cleanup::Provenance::Unprovenanced,
                 };
                 s.push(fix::suggestion(
                     fix::Safety::Risky,
@@ -1210,12 +1665,18 @@ fn real_main() -> Result<()> {
             }
             fix::offer("projects", s, &fixes)?;
         }
+        Some(Cmd::Cleaners { op }) => {
+            run_cleaners(op, json)?;
+        }
         Some(Cmd::Fix {
             mut fixes,
             level,
             stale_days,
             quick,
         }) => {
+            if fixes.explain.is_some() {
+                return run_fix_explain(&fixes, json);
+            }
             // The same list as the dashboard and /api/v1/fixes (as data).
             if json {
                 let g = gather::gather("/", 4, None);
@@ -1262,7 +1723,7 @@ fn real_main() -> Result<()> {
             token,
             refresh,
         }) => {
-            let token = match token {
+            let token = match token.or_else(|| std::env::var("DUX_WEB_TOKEN").ok()) {
                 Some(t) => {
                     anyhow::ensure!(
                         t.len() >= 16 && !t.chars().any(char::is_whitespace),
@@ -1278,7 +1739,20 @@ fn real_main() -> Result<()> {
             if !loopback {
                 eprintln!("dux web: WARNING listening on {listen}, reachable from other machines; keep the token secret");
             }
-            println!("dux web: open http://{listen}/?token={token}");
+            // A random token printed to a service's stdout ends up in the
+            // journal. When not on a terminal, write it to a 0600 file and
+            // print only the path; the secret is never echoed.
+            use std::io::IsTerminal;
+            if std::io::stdout().is_terminal() {
+                println!("dux web: open http://{listen}/?token={token}");
+            } else if let Some(p) = write_secret_file(&token) {
+                println!(
+                    "dux web: open http://{listen}/ (access token in {})",
+                    p.display()
+                );
+            } else {
+                println!("dux web: open http://{listen}/?token={token}");
+            }
             println!("dux web: read-only dashboard; API at /api/v1/..., Prometheus at /metrics (Authorization: Bearer <token>)");
             let srv = web::Server::new(path.to_string_lossy().into_owned(), token, refresh);
             web::serve(srv, &listen)?;
@@ -1781,6 +2255,99 @@ mod tests {
         assert_eq!(util::parse_duration("1h").unwrap(), 3600);
         assert_eq!(util::parse_duration("7d").unwrap(), 604800);
         assert!(util::parse_duration("12x").is_err());
+    }
+
+    #[test]
+    fn cleaners_and_explain_cli_parsing_and_conflicts() {
+        assert!(Cli::try_parse_from(["dux", "cleaners", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["dux", "--json", "cleaners", "validate"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "dux",
+            "cleaners",
+            "apply",
+            "builtin.cargo-downloads",
+            "--yes"
+        ])
+        .is_ok());
+        let ok = Cli::try_parse_from([
+            "dux",
+            "fix",
+            "--explain",
+            "builtin.cargo-downloads",
+            "--details",
+            "--offset",
+            "10",
+            "--limit",
+            "50",
+        ]);
+        assert!(ok.is_ok(), "{:?}", ok.err());
+
+        for bad in [
+            vec!["dux", "fix", "--explain", "x", "--apply-safe"],
+            vec!["dux", "fix", "--explain", "x", "--apply-all"],
+            vec!["dux", "fix", "--explain", "x", "--fix"],
+            vec!["dux", "fix", "--explain", "x", "--select", "1"],
+            vec!["dux", "fix", "--explain", "x", "--dry-run"],
+            vec!["dux", "fix", "--offset", "10"],
+            vec!["dux", "fix", "--limit", "10"],
+            vec!["dux", "fix", "--explain", "x", "--limit", "0"],
+            vec!["dux", "fix", "--explain", "x", "--limit", "1001"],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad.clone()).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cleaners_apply_confirmation_flags_conflict_cleanly() {
+        assert!(Cli::try_parse_from(["dux", "cleaners", "apply", "local.a", "--yes"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "dux",
+            "cleaners",
+            "apply",
+            "local.a",
+            "--confirm",
+            "/var/cache/x"
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["dux", "cleaners", "apply", "local.a", "--interactive"]).is_ok()
+        );
+        for args in [
+            vec![
+                "dux",
+                "cleaners",
+                "apply",
+                "local.a",
+                "--yes",
+                "--confirm",
+                "/x",
+            ],
+            vec![
+                "dux",
+                "cleaners",
+                "apply",
+                "local.a",
+                "--yes",
+                "--interactive",
+            ],
+            vec![
+                "dux",
+                "cleaners",
+                "apply",
+                "local.a",
+                "--confirm",
+                "/x",
+                "--interactive",
+            ],
+        ] {
+            let err = Cli::try_parse_from(args)
+                .err()
+                .expect("expected clap conflict error");
+            assert_eq!(err.exit_code(), 2, "clap conflict exits 2");
+        }
     }
 
     // Scan a temp tree and assert: sparse files count 0 blocks, disk usage uses

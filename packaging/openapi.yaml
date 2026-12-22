@@ -53,7 +53,9 @@ paths:
       responses: {"200": {description: OK}}
   /api/v1/health:
     get: {summary: "The sentinel's status: running, age of its last report, active alerts, growth per mount", responses: {"200": {description: OK}}}
+  /api/v1/cleaners:
+    get: {summary: "Cleaner summary rows (dux.cleaners/1 schema, items, observed_at): no paths, usernames or process arguments; cached up to 30s", responses: {"200": {description: OK}}}
   /metrics:
     get:
-      summary: Prometheus text (per mount used/free/inodes and growth, active alerts, sentinel health, folder sizes and growth)
+      summary: Prometheus text (per mount used/free/inodes and growth, active alerts, sentinel health, folder sizes and growth, cleaner gauges labeled only by category and reason)
       responses: {"200": {description: OK, content: {text/plain: {}}}}

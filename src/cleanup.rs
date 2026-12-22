@@ -16,11 +16,11 @@
 //! - commands run without a shell, with fixed arguments
 //! - every applied action is appended to an audit log
 
+use crate::util::CommandExt;
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const KILL_SWITCH: &str = "/etc/dux/disable-actions";
 pub const AUDIT_LOG: &str = "/var/log/dux/actions.log";
@@ -71,6 +71,22 @@ pub enum Action {
     TailAndTruncate { path: PathBuf, keep: u64 },
     /// Remove a build-output folder (`node_modules`, `target`...) and everything in it.
     RemoveTree { path: PathBuf },
+    /// Remove an explicit selective list of single-link regular files (never
+    /// a whole directory walk; never auto-eligible).
+    RemoveFiles { paths: Vec<PathBuf> },
+}
+
+/// Explicit rule origin of an `Item`. Automatic cleanup never infers approval
+/// from action shape alone: provenance and action shape must both match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    JournalVacuum,
+    RotatedLog,
+    LogTail,
+    ProjectBuildOutput,
+    DockerImages,
+    DockerVolumes,
+    Unprovenanced,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +96,7 @@ pub struct Item {
     pub action: Action,
     /// Estimated bytes freed.
     pub frees: u64,
+    pub provenance: Provenance,
 }
 
 /// Logs that may be legally or forensically required, or are sparse files
@@ -125,6 +142,46 @@ pub fn is_protected(rel_to_log: &Path) -> bool {
     })
 }
 
+/// File kinds that are data, not logs: a database, dump, archive or binary
+/// must never be truncated even if it sits in a folder named `logs`.
+pub fn is_data_file(name: &str) -> bool {
+    const DATA: &[&str] = &[
+        ".sqlite",
+        ".sqlite3",
+        ".sqlite-wal",
+        ".sqlite-shm",
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".mdb",
+        ".sql",
+        ".dump",
+        ".bak",
+        ".backup",
+        ".old",
+        ".tar",
+        ".tgz",
+        ".zip",
+        ".7z",
+        ".rar",
+        ".iso",
+        ".img",
+        ".qcow2",
+        ".bin",
+        ".dat",
+        ".csv",
+        ".tsv",
+        ".parquet",
+        ".pid",
+        ".sock",
+        ".lock",
+    ];
+    let n = name.to_ascii_lowercase();
+    // A compound archive (`backup.tar.xz`) is data even though `.xz` alone is
+    // a normal logrotate compression suffix.
+    n.contains(".tar.") || DATA.iter().any(|e| n.ends_with(e))
+}
+
 /// "syslog.2.gz" -> Some("syslog"); "app.log.1" -> Some("app.log");
 /// "dpkg.log-20261120.gz" -> Some("dpkg.log"); "syslog" -> None.
 pub fn rotated_base(name: &str) -> Option<String> {
@@ -157,12 +214,11 @@ pub fn rotated_base(name: &str) -> Option<String> {
     compressed.then_some(n)
 }
 
-/// Every path any process currently has open (inode identity).
-fn open_files() -> HashSet<(u64, u64)> {
+/// Every path any process currently has open (inode identity). `None` when
+/// `/proc` cannot be scanned at all, so callers that delete can fail closed.
+fn open_files() -> Option<HashSet<(u64, u64)>> {
     let mut out = HashSet::new();
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return out;
-    };
+    let procs = std::fs::read_dir("/proc").ok()?;
     for p in procs.flatten() {
         if !p
             .file_name()
@@ -183,7 +239,7 @@ fn open_files() -> HashSet<(u64, u64)> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// `files_under` for other modules.
@@ -225,9 +281,7 @@ fn files_under(dir: &Path, max_depth: usize) -> Vec<(PathBuf, std::fs::Metadata)
 }
 
 fn has_program(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
-        .unwrap_or(false)
+    crate::util::which(name).is_some()
 }
 
 fn dir_bytes(dir: &Path) -> u64 {
@@ -247,16 +301,37 @@ fn dir_bytes(dir: &Path) -> u64 {
 /// that also lists a protected log (auth.log, secure, audit...) is never
 /// returned: the caller then falls back to keeping the tail of this one log.
 fn logrotate_config_for(root: &Path, log: &Path) -> Option<PathBuf> {
+    // Regular files only: a symlink in logrotate.d must not redirect a
+    // root-run `logrotate -f` to an attacker-controlled file.
+    let regular = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+    };
     let mut files = vec![root.join("etc/logrotate.conf")];
     if let Ok(rd) = std::fs::read_dir(root.join("etc/logrotate.d")) {
-        files.extend(rd.flatten().map(|e| e.path()));
+        files.extend(rd.flatten().map(|e| e.path()).filter(|p| regular(p)));
     }
     let target = Path::new("/").join(log.strip_prefix(root).unwrap_or(log));
     let target = target.to_string_lossy();
     for f in files {
+        if !regular(&f) {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&f) else {
             continue;
         };
+        // `-f` runs prerotate/postrotate/… scripts as root, and `include`
+        // pulls in files whose contents we cannot vet. Only pure rotation
+        // configs are used; anything else falls back to truncation.
+        if has_script(&text) {
+            continue;
+        }
+        if f.ends_with("etc/logrotate.conf")
+            && text.lines().any(|l| l.trim().starts_with("include"))
+        {
+            continue;
+        }
         let patterns: Vec<&str> = text
             .lines()
             .map(str::trim)
@@ -271,6 +346,12 @@ fn logrotate_config_for(root: &Path, log: &Path) -> Option<PathBuf> {
             // Patterns name real paths (/var/log/...), whatever `root` is.
             let safe = patterns.iter().all(|p| {
                 let p = Path::new(p);
+                // ".." could name a path outside /var/log once resolved.
+                if p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return false;
+                }
                 let Ok(rel) = p.strip_prefix("/var/log") else {
                     return false;
                 };
@@ -284,6 +365,16 @@ fn logrotate_config_for(root: &Path, log: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Does a logrotate config contain a directive that runs a shell command?
+fn has_script(text: &str) -> bool {
+    text.lines().map(str::trim).any(|l| {
+        matches!(
+            l.split_whitespace().next().unwrap_or(""),
+            "prerotate" | "postrotate" | "firstaction" | "lastaction" | "preremove"
+        )
+    })
 }
 
 /// `*` matches any run of characters except '/'; everything else is literal.
@@ -301,9 +392,9 @@ pub fn glob_match(pat: &str, s: &str) -> bool {
 }
 
 pub fn journal_usage() -> Option<u64> {
-    let out = Command::new("journalctl")
+    let out = crate::util::command("journalctl")
         .arg("--disk-usage")
-        .output()
+        .capped_output(std::time::Duration::from_secs(30), 1 << 20)
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     // "Archived and active journals take up 800.4M in the file system."
@@ -320,7 +411,7 @@ pub fn plan(o: &Options) -> Vec<Item> {
     if o.level == 0 {
         return items;
     }
-    let open = open_files();
+    let open = open_files().unwrap_or_default();
 
     // Level 1: journal.
     if o.root == Path::new("/") && has_program("journalctl") {
@@ -340,6 +431,7 @@ pub fn plan(o: &Options) -> Vec<Item> {
                             format!("--vacuum-time={}", o.journal_max_age),
                         ],
                     },
+                    provenance: Provenance::JournalVacuum,
                     frees: used - o.journal_max,
                 });
             }
@@ -371,6 +463,7 @@ pub fn plan(o: &Options) -> Vec<Item> {
                 program: "apt-get".into(),
                 args: vec!["clean".into()],
             },
+            provenance: Provenance::Unprovenanced,
             frees: apt_bytes,
         });
     }
@@ -384,6 +477,7 @@ pub fn plan(o: &Options) -> Vec<Item> {
                 program: "dnf".into(),
                 args: vec!["clean".into(), "packages".into()],
             },
+            provenance: Provenance::Unprovenanced,
             frees: dnf_bytes,
         });
     }
@@ -393,8 +487,13 @@ pub fn plan(o: &Options) -> Vec<Item> {
             what: "old temporary files (systemd-tmpfiles age rules)".into(),
             action: Action::Run {
                 program: "systemd-tmpfiles".into(),
-                args: vec!["--clean".into()],
+                args: vec![
+                    "--clean".into(),
+                    "--prefix=/tmp".into(),
+                    "--prefix=/var/tmp".into(),
+                ],
             },
+            provenance: Provenance::Unprovenanced,
             frees: 0,
         });
     }
@@ -413,6 +512,7 @@ pub fn plan(o: &Options) -> Vec<Item> {
                     level: 3,
                     what: "old crash or core dump".into(),
                     action: Action::Remove { path: p },
+                    provenance: Provenance::Unprovenanced,
                     frees: m.blocks() * 512,
                 });
             }
@@ -432,6 +532,7 @@ pub fn plan(o: &Options) -> Vec<Item> {
                     "until=168h".into(),
                 ],
             },
+            provenance: Provenance::Unprovenanced,
             frees: 0,
         });
     }
@@ -448,7 +549,11 @@ pub fn audit(entry: serde_json::Value) {
         .open(AUDIT_LOG)
     {
         use std::io::Write;
-        let _ = writeln!(f, "{entry}");
+        // One write_all of a single buffer: `write_fmt` issues multiple small
+        // write() calls that can interleave between concurrent processes on an
+        // O_APPEND file. With O_APPEND a single write(2) is atomic.
+        let line = format!("{entry}\n").into_bytes();
+        let _ = f.write_all(&line);
     }
 }
 
@@ -471,17 +576,21 @@ pub fn log_items(
     let mut groups: HashMap<(PathBuf, String), Vec<(PathBuf, std::fs::Metadata)>> = HashMap::new();
     for (p, m) in files_under(log_dir, 6) {
         let rel = p.strip_prefix(log_dir).unwrap_or(&p).to_path_buf();
-        if is_protected(&rel) || is_binary_log(&p) || open.contains(&(m.dev(), m.ino())) {
-            continue;
-        }
-        if !all_logs && !looks_like_log(&p) {
-            continue;
-        }
         let name = p
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        if is_protected(&rel)
+            || is_binary_log(&p)
+            || is_data_file(&name)
+            || open.contains(&(m.dev(), m.ino()))
+        {
+            continue;
+        }
+        if !all_logs && !looks_like_log(&p) {
+            continue;
+        }
         if let Some(base) = rotated_base(&name) {
             groups
                 .entry((p.parent().unwrap_or(log_dir).to_path_buf(), base))
@@ -497,6 +606,7 @@ pub fn log_items(
                 level: 2,
                 what: format!("rotated log of {base}"),
                 action: Action::Remove { path: p },
+                provenance: Provenance::RotatedLog,
                 frees: m.blocks() * 512,
             });
         }
@@ -513,6 +623,7 @@ pub fn log_items(
                 rotated_base(&name).is_none()
                     && !is_protected(p.strip_prefix(log_dir).unwrap_or(p))
                     && !is_binary_log(p)
+                    && !is_data_file(&name)
                     && (all_logs || looks_like_log(p))
             })
             .map(|(p, m)| (p, m, false))
@@ -552,6 +663,7 @@ pub fn log_items(
                         program: "logrotate".into(),
                         args: vec!["-f".into(), c.to_string_lossy().into_owned()],
                     },
+                    provenance: Provenance::Unprovenanced,
                     frees: bytes.saturating_sub(o.tail_keep),
                 },
                 None => Item {
@@ -567,6 +679,7 @@ pub fn log_items(
                         path: p,
                         keep: o.tail_keep,
                     },
+                    provenance: Provenance::LogTail,
                     frees: bytes.saturating_sub(o.tail_keep),
                 },
             };
@@ -579,12 +692,16 @@ pub fn log_items(
 fn looks_like_log(p: &Path) -> bool {
     let dir = p.parent().unwrap_or(Path::new("")).to_string_lossy();
     let name = p.file_name().unwrap_or_default().to_string_lossy();
+    if is_data_file(&name) {
+        return false;
+    }
     crate::insight::is_log(dir.as_bytes(), name.as_bytes())
 }
 
-/// Files some process has open (dev, inode).
+/// Files some process has open (dev, inode). Empty if `/proc` is unreadable
+/// (read-only callers only; destructive paths check `open_files` directly).
 pub fn open_now() -> HashSet<(u64, u64)> {
-    open_files()
+    open_files().unwrap_or_default()
 }
 
 /// The paths an action changes, for never-touch and approved-folder checks.
@@ -593,6 +710,7 @@ pub fn targets(item: &Item) -> Option<Vec<PathBuf>> {
         Action::Remove { path } | Action::RemoveTree { path } => {
             vec![path.clone()]
         }
+        Action::RemoveFiles { paths } => paths.clone(),
         Action::TailAndTruncate { path, .. } => vec![path.clone(), tail_path(path)],
         Action::Run { program, args } => crate::protect::command_scope(program, args)?,
     })
@@ -603,6 +721,7 @@ pub fn allowed(item: &Item) -> Result<()> {
         Action::Remove { path } | Action::RemoveTree { path } => {
             vec![path.clone()]
         }
+        Action::RemoveFiles { paths } => paths.clone(),
         Action::TailAndTruncate { path, .. } => vec![path.clone(), tail_path(path)],
         Action::Run { program, args } => match crate::protect::command_scope(program, args) {
             Some(dirs) => dirs,
@@ -659,7 +778,9 @@ pub fn check(item: &Item) -> Result<String> {
                 let mut a = args.clone();
                 let pos = a.iter().position(|x| x == "clean").unwrap_or(0);
                 a.insert(pos + 1, "-n".into());
-                let out = Command::new(program).args(&a).output()?;
+                let out = crate::util::command(program)
+                    .args(&a)
+                    .capped_output(std::time::Duration::from_secs(60), 8 << 20)?;
                 anyhow::ensure!(
                     out.status.success(),
                     "go clean -n failed: {}",
@@ -675,24 +796,23 @@ pub fn check(item: &Item) -> Result<String> {
             Ok(format!("would run: {program} {}", args.join(" ")))
         }
         Action::Remove { path } => {
-            let (parent, name) = split_parent(path)?;
-            let dir = open_dir_nofollow(&parent)?;
-            let st =
-                fstatat_nofollow(&dir, &name).with_context(|| format!("{}", path.display()))?;
-            anyhow::ensure!(
-                st.st_mode & libc::S_IFMT == libc::S_IFREG,
-                "{} is not a regular file",
-                path.display()
-            );
-            crate::refuse_unless!(
-                !open_files().contains(&(st.st_dev, st.st_ino)),
-                "{} is open by a process",
-                path.display()
-            );
+            let blocks = check_regular_file_not_open(path)?;
             Ok(format!(
                 "would remove {} ({})",
                 path.display(),
-                crate::util::human((st.st_blocks * 512) as i64)
+                crate::util::human((blocks * 512) as i64)
+            ))
+        }
+        Action::RemoveFiles { paths } => {
+            anyhow::ensure!(!paths.is_empty(), "no files selected");
+            let mut total = 0u64;
+            for p in paths {
+                total = total.saturating_add(check_regular_file_not_open(p)?);
+            }
+            Ok(format!(
+                "would remove {} selected files ({})",
+                paths.len(),
+                crate::util::human((total.saturating_mul(512)) as i64)
             ))
         }
         Action::TailAndTruncate { path, keep } => {
@@ -729,6 +849,34 @@ pub fn check(item: &Item) -> Result<String> {
     }
 }
 
+fn check_regular_file_not_open(path: &Path) -> Result<u64> {
+    let (parent, name) = split_parent(path)?;
+    let dir = open_dir_nofollow(&parent)?;
+    let st = fstatat_nofollow(&dir, &name).with_context(|| format!("{}", path.display()))?;
+    anyhow::ensure!(
+        st.st_mode & libc::S_IFMT == libc::S_IFREG,
+        "{} is not a regular file",
+        path.display()
+    );
+    // If /proc cannot be scanned, refuse rather than risk a file
+    // that is open somewhere.
+    let open = open_files();
+    crate::refuse_unless!(
+        open.as_ref()
+            .is_some_and(|s| !s.contains(&(st.st_dev, st.st_ino))),
+        "{} may be open (cannot scan /proc); skipped",
+        path.display()
+    );
+    Ok(st.st_blocks as u64)
+}
+
+fn action_audit_label(a: &Action) -> String {
+    match a {
+        Action::RemoveFiles { paths } => format!("remove_files({} files)", paths.len()),
+        other => format!("{other:?}"),
+    }
+}
+
 /// Apply one action. Re-checks safety at run time, not only when planning.
 pub fn apply(item: &Item) -> Result<()> {
     allowed(item)?;
@@ -738,10 +886,11 @@ pub fn apply(item: &Item) -> Result<()> {
     );
     let result = match &item.action {
         Action::Run { program, args } => {
-            let out = Command::new(program)
+            let out = crate::util::command(program)
                 .args(args)
-                .output()
+                .capped_output(std::time::Duration::from_secs(600), 8 << 20)
                 .with_context(|| format!("running {program}"))?;
+            anyhow::ensure!(!out.timed_out, "{program} timed out after 10 minutes");
             anyhow::ensure!(
                 out.status.success(),
                 "{program} failed: {}",
@@ -750,6 +899,16 @@ pub fn apply(item: &Item) -> Result<()> {
             Ok(())
         }
         Action::Remove { path } => remove_file_beneath(path),
+        Action::RemoveFiles { paths } => {
+            for p in paths {
+                crate::refuse_unless!(
+                    !Path::new(KILL_SWITCH).exists(),
+                    "actions disabled by {KILL_SWITCH} during selective batch"
+                );
+                remove_file_beneath(p)?;
+            }
+            Ok(())
+        }
         Action::TailAndTruncate { path, keep } => {
             crate::refuse_unless!(
                 !is_binary_log(path),
@@ -764,7 +923,7 @@ pub fn apply(item: &Item) -> Result<()> {
         "t": crate::util::now_secs(),
         "level": item.level,
         "what": item.what,
-        "action": format!("{:?}", item.action),
+        "action": action_audit_label(&item.action),
         "frees": item.frees,
         "ok": result.is_ok(),
         "error": result.as_ref().err().map(|e| format!("{e:#}")),
@@ -1163,9 +1322,19 @@ pub fn remove_file_beneath(path: &Path) -> Result<()> {
         "{} is no longer a regular file",
         path.display()
     );
+    let open = open_files();
     crate::refuse_unless!(
-        !open_files().contains(&(st.st_dev, st.st_ino)),
-        "{} is open; skipped",
+        open.as_ref()
+            .is_some_and(|s| !s.contains(&(st.st_dev, st.st_ino))),
+        "{} may be open (cannot scan /proc); skipped",
+        path.display()
+    );
+    // Re-check identity immediately before unlinking: a file swapped in at
+    // this name between planning and now must not be removed.
+    let now = fstatat_nofollow(&dir, &name).with_context(|| format!("{}", path.display()))?;
+    crate::refuse_unless!(
+        now.st_dev == st.st_dev && now.st_ino == st.st_ino,
+        "{} changed while planning; skipped",
         path.display()
     );
     // SAFETY: dir is open; name is NUL-terminated.
@@ -1215,10 +1384,28 @@ pub fn tail_and_truncate(path: &Path, keep: u64) -> Result<()> {
         m.nlink()
     );
     let len = m.len();
+    // A database, archive or other binary that slipped into the plan must not
+    // be truncated: text logs never contain a NUL byte near their start.
+    if len > 0 {
+        f.seek(SeekFrom::Start(0))?;
+        let mut probe = Vec::new();
+        Read::take(&mut f, 8192).read_to_end(&mut probe)?;
+        anyhow::ensure!(
+            !probe.contains(&0),
+            "{} contains binary data; not truncating",
+            path.display()
+        );
+    }
     let start = len.saturating_sub(keep);
     f.seek(SeekFrom::Start(start))?;
-    let mut tail = Vec::with_capacity((len - start) as usize);
-    f.read_to_end(&mut tail)?;
+    let want = len - start;
+    let mut tail = Vec::with_capacity(want as usize);
+    let got = Read::take(&mut f, want).read_to_end(&mut tail)?;
+    anyhow::ensure!(
+        got as u64 == want,
+        "{} changed size while reading; not truncating",
+        path.display()
+    );
     // The copy gets the log's own owner and mode (logs are often 0640
     // root:adm). A file already at the tail name is replaced, never reused.
     let tail_path = tail_path(path);
@@ -1264,6 +1451,10 @@ pub fn tail_and_truncate(path: &Path, keep: u64) -> Result<()> {
         t.write_all(&tail)?;
         t.sync_all()?;
     }
+    // Make the new tail's directory entry durable before truncating: a power
+    // loss must not leave an empty log and no saved tail.
+    // SAFETY: dir is an open directory fd.
+    let _ = unsafe { libc::fsync(dir.as_raw_fd()) };
     f.set_len(0)?;
     Ok(())
 }
@@ -1540,6 +1731,7 @@ mod tests {
                 path: r.join("var/log/journal/abc/system.journal"),
                 keep: 1,
             },
+            provenance: Provenance::Unprovenanced,
             frees: 1,
         };
         assert!(apply(&item).is_err(), "apply refuses too");
@@ -1617,6 +1809,31 @@ mod tests {
     }
 
     #[test]
+    fn logrotate_configs_with_scripts_or_escapes_are_refused() {
+        let r = tmp("lrguard");
+        put(&r.join("var/log/app.log"), 1000, 0);
+        let d = r.join("etc/logrotate.d");
+        std::fs::create_dir_all(&d).unwrap();
+        let log = r.join("var/log/app.log");
+        let w = |s: &str| std::fs::write(d.join("app"), s).unwrap();
+        // Script directives would run as root under `logrotate -f`.
+        w("/var/log/app.log {\n daily\n postrotate\n  /bin/true\n endscript\n}\n");
+        assert!(logrotate_config_for(&r, &log).is_none());
+        // ".." can escape /var/log once resolved.
+        w("/var/log/../log/app.log {\n}\n");
+        assert!(logrotate_config_for(&r, &log).is_none());
+        // A pure rotation config is still used.
+        w("/var/log/app.log {\n daily\n}\n");
+        assert!(logrotate_config_for(&r, &log).is_some());
+        // A symlinked config is never followed.
+        std::fs::remove_file(d.join("app")).unwrap();
+        std::fs::write(r.join("outside"), "/var/log/app.log {\n}\n").unwrap();
+        std::os::unix::fs::symlink(r.join("outside"), d.join("app")).unwrap();
+        assert!(logrotate_config_for(&r, &log).is_none());
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
     fn big_active_logs_only_when_disk_is_full_and_logrotate_wins() {
         let r = tmp("big");
         put(&r.join("var/log/app/app.log"), 3 << 20, 0);
@@ -1647,6 +1864,9 @@ mod tests {
                 }
                 Action::Remove { path } => format!("rm:{}", path.display()),
                 Action::RemoveTree { path } => format!("rmtree:{}", path.display()),
+                Action::RemoveFiles { paths } => {
+                    format!("remove_files:{}", paths.len())
+                }
             })
             .collect();
         kinds.sort();
@@ -1659,6 +1879,49 @@ mod tests {
             plan(&o2).is_empty(),
             "below 80% full nothing active is touched"
         );
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    fn a_data_file_in_a_logs_folder_is_never_truncated() {
+        let r = tmp("datalog");
+        let logs = r.join("app/logs");
+        put(&logs.join("queue.sqlite"), 3 << 20, 0);
+        put(&logs.join("app.log"), 3 << 20, 0);
+        let o = Options {
+            level: 2,
+            root: r.clone(),
+            big_log: 1 << 20,
+            tail_keep: 1 << 20,
+            used_pct: 92.0,
+            logs_min_used_pct: 0.0,
+            ..Options::default()
+        };
+        let items = log_items(&o, &logs, None, &HashSet::new());
+        assert!(
+            items.iter().any(|i| matches!(
+                &i.action,
+                Action::TailAndTruncate { path, .. } if path.ends_with("app.log")
+            )),
+            "a real log is still offered"
+        );
+        assert!(
+            !items.iter().any(|i| matches!(
+                &i.action,
+                Action::TailAndTruncate { path, .. } if path.ends_with("queue.sqlite")
+            )),
+            "a database in a logs folder must not be truncated"
+        );
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    fn truncate_refuses_a_binary_file() {
+        let r = tmp("binprobe");
+        let p = r.join("blob.log");
+        std::fs::write(&p, vec![0u8; 100_000]).unwrap();
+        assert!(tail_and_truncate(&p, 1000).is_err());
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 100_000);
         std::fs::remove_dir_all(&r).unwrap();
     }
 

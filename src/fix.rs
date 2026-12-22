@@ -79,6 +79,19 @@ pub struct FixArgs {
     /// Show why and how to undo each fix, and the items under 1 MiB
     #[arg(long)]
     pub details: bool,
+    /// Read-only explanation of a cleaner plan by ID (never applies anything)
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["fix", "select", "apply_safe", "apply_all", "dry_run"]
+    )]
+    pub explain: Option<String>,
+    /// Details pagination offset (requires --explain)
+    #[arg(long, requires = "explain")]
+    pub offset: Option<u64>,
+    /// Details page size 1-1000, default 100 (requires --explain)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1000), requires = "explain")]
+    pub limit: Option<u64>,
 }
 
 pub fn suggestion(
@@ -122,6 +135,7 @@ pub fn delete_file(path: &str, why: &str, frees: u64) -> Suggestion {
         what: format!("delete {path}"),
         action: Action::Remove { path: path.into() },
         frees,
+        provenance: crate::cleanup::Provenance::Unprovenanced,
     };
     suggestion(
         Safety::Risky,
@@ -144,6 +158,7 @@ pub fn delete_volume(name: &str, frees: u64) -> Suggestion {
             args: vec!["volume".into(), "rm".into(), name.into()],
         },
         frees,
+        provenance: crate::cleanup::Provenance::Unprovenanced,
     };
     suggestion(
         Safety::Risky,
@@ -188,6 +203,7 @@ pub fn assess(item: Item) -> Suggestion {
         }
         Action::TailAndTruncate { .. } => (Safety::Caution, "Empties a big active log in place; its last 10 MiB are saved as .dux-tail and the app keeps writing.", "Older lines are gone; the saved tail and rotated copies remain."),
         Action::RemoveTree { .. } => (Safety::Caution, "Deletes build output (node_modules, target, .venv...). Source code and git history are untouched.", "Rebuild with the project's tools: npm install, cargo build..."),
+        Action::RemoveFiles { .. } => (Safety::Caution, "Deletes only the selected single-link cache files; other files in the folder stay.", "Downloaded again or rebuilt by the tool when needed."),
     };
     Suggestion {
         safety,
@@ -276,7 +292,7 @@ pub fn target_path(s: &Suggestion) -> Option<String> {
         Action::Remove { path }
         | Action::TailAndTruncate { path, .. }
         | Action::RemoveTree { path } => Some(path.to_string_lossy().into_owned()),
-        Action::Run { .. } => None,
+        Action::Run { .. } | Action::RemoveFiles { .. } => None,
     }
 }
 
@@ -591,6 +607,7 @@ pub fn group(x: &Suggestion) -> &'static str {
             }
         }
         Action::RemoveTree { .. } => "Projects",
+        Action::RemoveFiles { .. } => "Tool caches",
     }
 }
 
@@ -604,6 +621,7 @@ mod tests {
             what: "x".into(),
             action,
             frees,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
         }
     }
 

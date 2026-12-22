@@ -35,7 +35,7 @@ pub struct Cached {
 }
 
 fn snapshot_dir() -> std::path::PathBuf {
-    crate::sentinel::Settings::default().snapshot_dir
+    crate::sentinel::configured_snapshot_dir()
 }
 
 /// The mount point holding `path` (longest prefix), from /proc/self/mountinfo.

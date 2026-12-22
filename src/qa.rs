@@ -22,6 +22,7 @@ fn item(action: Action) -> Item {
         level: 4,
         what: "qa".into(),
         action,
+        provenance: crate::cleanup::Provenance::Unprovenanced,
         frees: 0,
     }
 }

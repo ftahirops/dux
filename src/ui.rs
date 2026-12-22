@@ -162,6 +162,8 @@ struct App {
     samples: u32,
     /// Docker report fetched apart from the walk, so its view is ready fast.
     rx_docker: Option<Receiver<Option<crate::docker::Report>>>,
+    /// A manual rescan (this folder, or the whole filesystem) is running.
+    rescan_rx: Option<Receiver<anyhow::Result<String>>>,
     /// The data shown is the sentinel's snapshot from this time, until the
     /// fresh walk finishes.
     snapshot_at: Option<i64>,
@@ -171,6 +173,11 @@ struct App {
     page: std::cell::Cell<usize>,
     /// Where the top bar, list and key bar were drawn, for mouse clicks.
     areas: std::cell::Cell<(Rect, Rect, Rect)>,
+    /// Read-only cleaner explanation sub-view inside Cleanup (T33).
+    cleaners_open: bool,
+    cleaners_sel: usize,
+    cleaners: Vec<crate::cleaners::preview::InstancePlan>,
+    rx_cleaners: Option<Receiver<Vec<crate::cleaners::preview::InstancePlan>>>,
 }
 
 impl App {
@@ -204,11 +211,27 @@ impl App {
             frozen: false,
             samples: 0,
             rx_docker: None,
+            rescan_rx: None,
             snapshot_at: None,
             cached_at: None,
             page: std::cell::Cell::new(20),
             areas: std::cell::Cell::new(Default::default()),
+            cleaners_open: false,
+            cleaners_sel: 0,
+            cleaners: Vec::new(),
+            rx_cleaners: None,
         }
+    }
+
+    fn open_cleaners_view(&mut self) {
+        self.cleaners_open = true;
+        self.cleaners_sel = 0;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let snap = crate::cleaners::registry::collect_snapshot();
+            let _ = tx.send(snap.plans);
+        });
+        self.rx_cleaners = Some(rx);
     }
 
     fn reload(&mut self) {
@@ -265,7 +288,69 @@ impl App {
         self.list_dir();
     }
 
+    /// Rescan one folder (patch it into the snapshot) or, with `None`, the
+    /// whole filesystem at the current root (rewrite its snapshot).
+    fn start_rescan(&mut self, folder: Option<String>) {
+        if self.rescan_rx.is_some() {
+            self.message = "A rescan is already running.".into();
+            return;
+        }
+        let dir = crate::sentinel::configured_snapshot_dir();
+        let root = self.root.clone();
+        let p = self.progress.clone();
+        p.store(0, Ordering::Relaxed);
+        self.message = match &folder {
+            Some(f) => format!("Rescanning {f}..."),
+            None => format!("Rescanning {root} (whole filesystem)..."),
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let r = match folder {
+                Some(f) => crate::rescan::rescan_folder_in(&root, &f, &dir).map(|o| match o {
+                    Some((b, a)) => {
+                        format!("Rescanned {f}: {} -> {}", human(b as i64), human(a as i64))
+                    }
+                    None => format!("{f}: nothing to patch; try F5 for a full rescan"),
+                }),
+                None => crate::rescan::rescan_all(&root, &dir, 4, Some(p))
+                    .map(|(e, b)| format!("Rescanned {root}: {e} entries, {}", human(b as i64))),
+            };
+            let _ = tx.send(r);
+        });
+        self.rescan_rx = Some(rx);
+        self.loading = true;
+    }
+
+    fn rescan_all(&mut self) {
+        self.start_rescan(None);
+    }
+
+    fn rescan_here(&mut self) {
+        let cwd = self.cwd.clone();
+        self.start_rescan(Some(cwd));
+    }
+
     fn poll(&mut self) {
+        if let Some(rx) = &self.rx_cleaners {
+            if let Ok(plans) = rx.try_recv() {
+                self.cleaners = plans;
+                self.cleaners_sel = self.cleaners_sel.min(self.cleaners.len().saturating_sub(1));
+                self.rx_cleaners = None;
+            }
+        }
+        if let Some(rx) = &self.rescan_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.rescan_rx = None;
+                self.loading = false;
+                match r {
+                    Ok(m) => {
+                        self.message = m;
+                        self.reload();
+                    }
+                    Err(e) => self.message = format!("Rescan failed: {e:#}"),
+                }
+            }
+        }
         if let Some(Ok(d)) = self.rx_docker.as_ref().map(|r| r.try_recv()) {
             if self.data.docker.is_none() {
                 self.data.docker = d;
@@ -581,6 +666,8 @@ fn draw(f: &mut Frame, app: &mut App) {
             .block(Block::default().borders(Borders::ALL)),
             body,
         );
+    } else if app.cleaners_open {
+        draw_cleaners_explain(f, app, body);
     } else {
         match app.tab {
             BROWSE => draw_browse(f, app, body, &mut state),
@@ -699,9 +786,22 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 
 /// The key bar of the current screen: (label, name).
 fn keybar(app: &App) -> Vec<(&'static str, &'static str)> {
+    if app.cleaners_open {
+        return vec![
+            ("Esc", "Back"),
+            ("↑↓", "Select"),
+            ("PgUp", "Page"),
+            ("PgDn", "Page"),
+        ];
+    }
     let mut v = vec![("F1", "Help")];
     match app.tab {
-        BROWSE => v.extend([("F2", "Disk"), ("F3", "Info"), ("F4", "Never-touch")]),
+        BROWSE => v.extend([
+            ("F2", "Disk"),
+            ("F3", "Info"),
+            ("F4", "Never-touch"),
+            ("r", "Folder"),
+        ]),
         DISKS => v.extend([("F2", "Back"), ("Enter", "Browse")]),
         PROJECTS if app.project_open.is_some() => v.extend([
             ("F2", "Group"),
@@ -1096,6 +1196,94 @@ fn pickable(app: &App, i: usize) -> bool {
         .fixes
         .get(i)
         .is_some_and(|x| x.item.is_some() && !app.fix_protected(x))
+}
+
+fn draw_cleaners_explain(f: &mut Frame, app: &App, body: Rect) {
+    let parts = Layout::vertical([Constraint::Min(5), Constraint::Length(13)]).split(body);
+    let rows: Vec<Row> = app
+        .cleaners
+        .iter()
+        .map(|p| {
+            let st_color = match p.status {
+                crate::cleaners::preview::Status::Eligible => Color::Green,
+                crate::cleaners::preview::Status::Blocked => Color::Yellow,
+                crate::cleaners::preview::Status::Unavailable => Color::Gray,
+                crate::cleaners::preview::Status::Invalid => Color::Red,
+                crate::cleaners::preview::Status::Disabled => Color::Magenta,
+            };
+            let eb = p
+                .eligible_bytes()
+                .map(|b| human(b as i64))
+                .unwrap_or_else(|| "?".into());
+            Row::new(vec![
+                p.status.as_str().to_string(),
+                p.safety.as_str().to_string(),
+                eb,
+                format!(
+                    "{} (uid {}){}",
+                    clean_text_ui(&p.id),
+                    p.owner_uid,
+                    p.reason
+                        .map(|r| format!(" [{}]", r.as_str()))
+                        .unwrap_or_default()
+                ),
+            ])
+            .style(Style::default().fg(st_color))
+        })
+        .collect();
+    let mut st = TableState::default();
+    let sel = app.cleaners_sel.min(app.cleaners.len().saturating_sub(1));
+    st.select((!rows.is_empty()).then_some(sel));
+    let title = if app.rx_cleaners.is_some() {
+        " Cleaner explanations (refreshing…) "
+    } else {
+        " Cleaner explanations (read-only) "
+    };
+    f.render_stateful_widget(
+        Table::new(
+            rows,
+            [
+                Constraint::Length(12),
+                Constraint::Length(9),
+                Constraint::Length(11),
+                Constraint::Min(30),
+            ],
+        )
+        .header(hdr(&[
+            "status",
+            "safety",
+            "eligible",
+            "rule (owner) [reason]",
+        ]))
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .row_highlight_style(hl()),
+        parts[0],
+        &mut st,
+    );
+    let detail = app
+        .cleaners
+        .get(sel)
+        .map(crate::cleaners::preview::cleaner_explanation_text)
+        .unwrap_or_else(|| {
+            if app.rx_cleaners.is_some() {
+                "Collecting cleaner plans in the background...".into()
+            } else {
+                "No cleaner plans to show (check [cleaners] enabled or run `dux cleaners list`)."
+                    .into()
+            }
+        });
+    f.render_widget(
+        Paragraph::new(detail).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Explanation · recovery · exclusions (no apply from TUI) "),
+        ),
+        parts[1],
+    );
+}
+
+fn clean_text_ui(s: &str) -> String {
+    s.chars().flat_map(|c| c.escape_debug()).collect()
 }
 
 fn draw_fixes(f: &mut Frame, app: &App, body: Rect, state: &mut TableState) {
@@ -1707,6 +1895,7 @@ fn project_key(app: &mut App, code: KeyCode) -> bool {
                             what: format!("remove {d}"),
                             action: Action::RemoveTree { path: d.into() },
                             frees: *b,
+                            provenance: crate::cleanup::Provenance::Unprovenanced,
                         })
                         .collect()
                 })
@@ -1718,6 +1907,30 @@ fn project_key(app: &mut App, code: KeyCode) -> bool {
                 app.overlay = Overlay::ApplyProject { items, bytes };
             }
         }
+        KeyCode::Char('q') => return true,
+        _ => {}
+    }
+    false
+}
+
+/// Keys inside the read-only cleaner explanation sub-view (T33).
+/// Returns true only to quit the TUI (`q`). Never opens apply overlays or
+/// changes picks: new cleaner plans are never applied from the TUI (C05/C10).
+fn cleaner_view_key(app: &mut App, code: KeyCode) -> bool {
+    let n = app.cleaners.len();
+    let page = app.page.get().max(1);
+    match code {
+        KeyCode::Esc | KeyCode::Left | KeyCode::Backspace => app.cleaners_open = false,
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.cleaners_sel = (app.cleaners_sel + 1).min(n.saturating_sub(1));
+        }
+        KeyCode::Up | KeyCode::Char('k') => app.cleaners_sel = app.cleaners_sel.saturating_sub(1),
+        KeyCode::PageDown => {
+            app.cleaners_sel = (app.cleaners_sel + page).min(n.saturating_sub(1));
+        }
+        KeyCode::PageUp => app.cleaners_sel = app.cleaners_sel.saturating_sub(page),
+        KeyCode::Home => app.cleaners_sel = 0,
+        KeyCode::End => app.cleaners_sel = n.saturating_sub(1),
         KeyCode::Char('q') => return true,
         _ => {}
     }
@@ -1738,16 +1951,16 @@ fn switch_view(app: &mut App, v: usize) {
 }
 
 fn help_text(app: &App) -> String {
-    let common = "1-5 or Tab: views · ↑↓ move · PgUp/PgDn pages · F5 rescan · F10 or q quit\nMouse: click a view, a row or a key; the wheel moves.";
+    let common = "1-5 or Tab: views · ↑↓ move · PgUp/PgDn pages · F5 rescan filesystem · F10 or q quit\nMouse: click a view, a row or a key; the wheel moves.";
     let this = match app.tab {
-        BROWSE => "Disk usage (read-only): Enter/→ open a folder · ←/Backspace up · F2 choose a disk · F3 info · F4 never-touch on/off",
+        BROWSE => "Disk usage (read-only): Enter/→ open a folder · ←/Backspace up · r rescan this folder · F5 rescan the whole filesystem · F2 choose a disk · F3 info · F4 never-touch on/off",
         DISKS => "Choose a disk: Enter browses it · F2 or Esc back",
         DOCKER => "Docker: ←→ Overview/Stacks/Containers/Images/Volumes/Logs/Storage · Enter details · t truncate log · x remove · b prune build cache · F2 next group",
         LOGS => "Logs: Enter open/close a group · t truncate · r remove rotated · v vacuum journal · F2 next group",
         PROJECTS if app.project_open.is_some() => "Project page: r remove · k keep · F4/n never-touch on/off · a all · F9/Enter apply · Esc back",
         PROJECTS => "Projects: Enter opens a group or a project page · F2 next group",
         SERVICES => "Services: disk use of each running service (data folders and logs) · F2 next group",
-        FIXES => "Cleanup: categories folded with totals · Enter opens one · F3/Space picks an item, a category or its smaller items · F2/s all SAFE · a all but RISKY · c clear · F4/n never-touch on/off · F9 apply (asks first; RISKY needs D)",
+        FIXES => "Cleanup: categories folded with totals · Enter opens one · F3/Space picks an item, a category or its smaller items · F2/s all SAFE · a all but RISKY · c clear · F4/n never-touch on/off · F9 apply (asks first; RISKY needs D) · e cleaner explanations (read-only)",
         HISTORY => "History: every action dux took, newest first",
         _ => "Activity: disk I/O now and who is writing · F6/f freeze · +/- refresh speed (default 5 s; [ui] refresh in dux.toml)",
     };
@@ -1771,6 +1984,9 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     if overlay_key(app, code) {
         return false;
     }
+    if app.cleaners_open {
+        return cleaner_view_key(app, code);
+    }
     match code {
         KeyCode::F(1) => {
             app.overlay = Overlay::Help;
@@ -1778,8 +1994,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         }
         KeyCode::F(10) => return true,
         KeyCode::F(5) => {
-            app.message = "Rescanning...".into();
-            app.reload_opts(true);
+            app.rescan_all();
             return false;
         }
         KeyCode::F(2) if matches!(app.tab, DOCKER | LOGS | PROJECTS | SERVICES) => {
@@ -1796,6 +2011,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         (PROJECTS, KeyCode::F(4)) if app.project_open.is_some() => KeyCode::Char('n'),
         (PROJECTS, KeyCode::F(9)) if app.project_open.is_some() => KeyCode::Enter,
         (DOCKER | LOGS | PROJECTS | SERVICES, KeyCode::F(3)) => KeyCode::Enter,
+        (FIXES, KeyCode::F(8)) => KeyCode::Char('e'),
         (FIXES, KeyCode::F(2)) => KeyCode::Char('s'),
         (FIXES, KeyCode::F(3)) => KeyCode::Char(' '),
         (FIXES, KeyCode::F(4)) => KeyCode::Char('n'),
@@ -1850,6 +2066,9 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         KeyCode::PageUp => app.sel[t] = (app.sel[t] - app.sel[t] % page).saturating_sub(page),
         KeyCode::Home => app.sel[t] = 0,
         KeyCode::End => app.sel[t] = rows.saturating_sub(1),
+        KeyCode::Char('r') if t == BROWSE => {
+            app.rescan_here();
+        }
         KeyCode::Char('r') if t != BROWSE => {
             app.message = "Rescanning...".into();
             app.reload_opts(true);
@@ -1962,6 +2181,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
             app.picked = picks;
         }
         KeyCode::Char('c') if t == FIXES => app.picked.iter_mut().for_each(|p| *p = false),
+        KeyCode::Char('e') if t == FIXES => app.open_cleaners_view(),
         KeyCode::Char('n') if t == FIXES => {
             let i = match cleanup_rows(app).get(app.sel[FIXES]) {
                 Some(CRow::Item(i)) => *i,
@@ -2021,6 +2241,9 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
 /// Mouse (spec A11.6): click a view or a key, click a row to select it (a
 /// second click opens it), the wheel moves. Returns true to quit.
 fn mouse(app: &mut App, m: crossterm::event::MouseEvent) -> bool {
+    if app.cleaners_open {
+        return false;
+    }
     use crossterm::event::{MouseButton, MouseEventKind};
     let (tabs, body, keys) = app.areas.get();
     let (col, row) = (m.column, m.row);
@@ -2431,7 +2654,8 @@ mod tests {
                                     program: "true".into(),
                                     args: vec![]
                                 },
-                                frees: 1
+                                frees: 1,
+                                provenance: crate::cleanup::Provenance::Unprovenanced,
                             };
                             30
                         ],
@@ -2445,5 +2669,293 @@ mod tests {
             app.overlay = Overlay::None;
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn golden_fixtures(root: &std::path::Path) -> Vec<crate::fix::Suggestion> {
+        use crate::cleanup::Provenance;
+        use crate::fix::Safety;
+        let rm = |name: &str, bytes: u64| {
+            let p = root.join(name);
+            Item {
+                level: 4,
+                what: format!("remove {}", p.display()),
+                action: Action::Remove { path: p.clone() },
+                frees: bytes,
+                provenance: Provenance::Unprovenanced,
+            }
+        };
+        let s1_item = Item {
+            level: 3,
+            what: "apt package cache clean".into(),
+            action: Action::Run {
+                program: "apt-get".into(),
+                args: vec!["clean".into()],
+            },
+            frees: 100 << 20,
+            provenance: Provenance::Unprovenanced,
+        };
+        vec![
+            crate::fix::Suggestion {
+                safety: Safety::Safe,
+                title: s1_item.what.clone(),
+                why: "Deletes downloaded package files that are already installed.".into(),
+                undo: "Downloaded again automatically when needed.".into(),
+                frees: s1_item.frees,
+                item: Some(s1_item),
+                manual: None,
+                category: None,
+            },
+            {
+                let x = rm("old.log.1", 20 << 20);
+                crate::fix::Suggestion {
+                    safety: Safety::Safe,
+                    title: x.what.clone(),
+                    why: "old log".into(),
+                    undo: "keep backup".into(),
+                    frees: x.frees,
+                    item: Some(x),
+                    manual: None,
+                    category: Some("Logs"),
+                }
+            },
+            {
+                let x = rm("small1.log.1", 2 << 20);
+                crate::fix::Suggestion {
+                    safety: Safety::Safe,
+                    title: x.what.clone(),
+                    why: "small1".into(),
+                    undo: "none".into(),
+                    frees: x.frees,
+                    item: Some(x),
+                    manual: None,
+                    category: Some("Logs"),
+                }
+            },
+            {
+                let x = rm("small2.log.1", 1 << 20);
+                crate::fix::Suggestion {
+                    safety: Safety::Caution,
+                    title: x.what.clone(),
+                    why: "small2".into(),
+                    undo: "none".into(),
+                    frees: x.frees,
+                    item: Some(x),
+                    manual: None,
+                    category: Some("Logs"),
+                }
+            },
+        ]
+    }
+
+    #[test]
+    fn golden_legacy_fix_ui_totals_analyze_and_fixes_api_unchanged() {
+        let d = std::env::temp_dir().join(format!("dux-golden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let fixes = golden_fixtures(&d);
+        for f in &fixes {
+            if let Some(it) = &f.item {
+                if let Action::Remove { path } = &it.action {
+                    std::fs::write(path, vec![1u8; 64]).unwrap();
+                }
+            }
+        }
+        // /api/v1/fixes data source and `dux fix` JSON share `fixes_json`.
+        let fj = crate::api::fixes_json(&fixes);
+        let arr = fj.as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        // Sorted by frees descending: 100MiB, 20MiB, 2MiB, 1MiB.
+        assert_eq!(arr[0]["frees"], 100 << 20);
+        assert_eq!(arr[0]["safety"], "SAFE");
+        assert_eq!(arr[0]["group"], "Packages");
+        assert_eq!(arr[0]["applicable"], true);
+        assert_eq!(arr[0]["never_touch"], false);
+        assert_eq!(arr[3]["frees"], 1 << 20);
+        assert_eq!(arr[3]["safety"], "CAUTION");
+        // Exact golden keys on every row (contract must not gain/lose keys).
+        let expected_keys: std::collections::BTreeSet<&str> = [
+            "safety",
+            "group",
+            "title",
+            "why",
+            "undo",
+            "frees",
+            "applicable",
+            "never_touch",
+            "manual",
+        ]
+        .into_iter()
+        .collect();
+        for row in arr {
+            let got_keys: std::collections::BTreeSet<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(got_keys, expected_keys);
+        }
+        let serialized = serde_json::to_string(&fj).unwrap();
+        let reserialized: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(serde_json::to_string(&reserialized).unwrap(), serialized);
+
+        // UI totals and folded rows (A6.25) are unchanged by cleaner view.
+        let root_s = d.to_string_lossy().into_owned();
+        let mut app = App::new(&root_s);
+        app.loading = false;
+        app.data.fixes = fixes.clone();
+        app.picked = vec![true, true, false, true];
+        app.tab = FIXES;
+        let pt_before = app.picked_total();
+        assert_eq!(pt_before, (3, (100 << 20) + (20 << 20) + (1 << 20), false));
+        let cats_before: Vec<&'static str> = cleanup_rows(&app)
+            .iter()
+            .filter_map(|r| match r {
+                CRow::Cat(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        assert!(cats_before.contains(&"Packages") && cats_before.contains(&"Logs"));
+        // Open Logs and Packages categories -> 2 small items in Logs fold into CRow::Small.
+        app.open_cats.insert("Logs");
+        app.open_cats.insert("Packages");
+        let rows_open = cleanup_rows(&app);
+        assert!(rows_open
+            .iter()
+            .any(|r| matches!(r, CRow::Small(c) if *c == "Logs")));
+        let small_idx = rows_open
+            .iter()
+            .position(|r| matches!(r, CRow::Small(_)))
+            .unwrap();
+        assert_eq!(row_fixes(&app, &rows_open[small_idx]).len(), 2);
+
+        // Cleaner explanation view never mutates picks, totals, overlay or fixes.
+        app.cleaners_open = true;
+        app.cleaners = vec![{
+            let mut p = crate::cleaners::preview::InstancePlan::blank(
+                "builtin.cargo-downloads",
+                crate::cleaners::schema::OriginKind::Builtin,
+                d.join("cache"),
+            );
+            p.status = crate::cleaners::preview::Status::Eligible;
+            p.reason = None;
+            p.summary = "Cargo cache".into();
+            p.recovery = "Re-downloads".into();
+            p
+        }];
+        for code in [
+            KeyCode::Char(' '),
+            KeyCode::Char('s'),
+            KeyCode::Char('a'),
+            KeyCode::Char('c'),
+            KeyCode::F(9),
+            KeyCode::Enter,
+            KeyCode::Char('y'),
+            KeyCode::Char('D'),
+            KeyCode::F(2),
+        ] {
+            assert!(!key(&mut app, code, KeyModifiers::NONE));
+            assert!(app.cleaners_open);
+        }
+        assert_eq!(app.picked_total(), pt_before);
+        assert_eq!(app.picked, vec![true, true, false, true]);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.data.fixes.len(), fixes.len());
+
+        let mut term = Terminal::new(TestBackend::new(130, 45)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..45 {
+            for x in 0..130 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(
+            screen.contains("Cleaner explanations"),
+            "cleaner title drawn: {screen}"
+        );
+        assert!(screen.contains("builtin.cargo-downloads"));
+
+        // Read-only mouse handler cannot switch views or mutate while open.
+        let m = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!mouse(&mut app, m));
+        assert_eq!(app.tab, FIXES);
+
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.cleaners_open);
+        assert_eq!(app.picked_total(), pt_before);
+        assert_eq!(cleanup_rows(&app).len(), rows_open.len());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn golden_analyze_schema_and_cleanup_contract_unchanged() {
+        let g = crate::gather::Gathered {
+            at: 1_800_000_000,
+            fixes: vec![crate::fix::suggestion(
+                Safety::Safe,
+                "apt cache".into(),
+                "clean package cache",
+                "re-downloads",
+                4096,
+                Some(Item {
+                    level: 3,
+                    what: "apt cache".into(),
+                    action: Action::Run {
+                        program: "apt-get".into(),
+                        args: vec!["clean".into()],
+                    },
+                    frees: 4096,
+                    provenance: crate::cleanup::Provenance::Unprovenanced,
+                }),
+                None,
+            )],
+            ..Default::default()
+        };
+        let opts = crate::api::AnalyzeOpts {
+            folders: 10,
+            inode_folders: 10,
+            files: 5,
+        };
+        let v = crate::api::analyze_json(&g, "/", &opts);
+        assert_eq!(v["schema"], "dux.analyze/1");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["source"], "walk");
+        assert_eq!(v["cleanup"], crate::api::fixes_json(&g.fixes));
+        let expected_top: std::collections::BTreeSet<&str> = [
+            "schema",
+            "version",
+            "path",
+            "generated_at",
+            "source",
+            "snapshot_at",
+            "snapshot_age_seconds",
+            "disks",
+            "walk",
+            "total_bytes",
+            "folders",
+            "inode_folders",
+            "files",
+            "owners",
+            "deleted_open",
+            "space_users",
+            "cleanup",
+            "errors",
+        ]
+        .into_iter()
+        .collect();
+        let got_top: std::collections::BTreeSet<&str> =
+            v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            got_top, expected_top,
+            "dux.analyze/1 top-level keys unchanged"
+        );
     }
 }

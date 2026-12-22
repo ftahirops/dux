@@ -4,6 +4,7 @@
 //! smartctl runs only where it is installed and real disks exist.
 
 use crate::sentinel::Level;
+use crate::util::CommandExt;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,11 +121,14 @@ impl Latency {
                 continue;
             }
             let name = f[2];
-            // Whole disks only: skip partitions, loop, ram and dm (dm repeats the disk).
-            let is_part = name.chars().last().is_some_and(|c| c.is_ascii_digit())
+            // Whole disks only: skip partitions, loop, ram and dm (dm repeats
+            // the disk). `mmcblk0` is a whole disk but `mmcblk0p1` is a
+            // partition, just like `nvme0n1` / `nvme0n1p1`.
+            let is_part = (name.chars().last().is_some_and(|c| c.is_ascii_digit())
                 && !name.starts_with("nvme")
                 && !name.starts_with("md")
-                || (name.starts_with("nvme") && name.contains('p'));
+                && !name.starts_with("mmcblk"))
+                || ((name.starts_with("nvme") || name.starts_with("mmcblk")) && name.contains('p'));
             if is_part
                 || name.starts_with("loop")
                 || name.starts_with("ram")
@@ -206,9 +210,9 @@ pub fn psi(kind: &str, text: &str, warn: f64, crit: f64) -> Option<Finding> {
 pub fn smart(devices: &[String]) -> Vec<Finding> {
     let mut out = Vec::new();
     for d in devices {
-        let Ok(o) = std::process::Command::new("smartctl")
+        let Ok(o) = crate::util::command("smartctl")
             .args(["-H", "-A", d])
-            .output()
+            .capped_output(std::time::Duration::from_secs(20), 1 << 20)
         else {
             return out;
         };

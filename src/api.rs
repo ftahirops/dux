@@ -116,6 +116,29 @@ pub fn projects_json(projects: &[Project], apps: &[(String, String, u64, i64)]) 
 }
 
 /// Cleanup suggestions as data (never actions): rating, group, what it frees.
+/// Read-only cleaner summary (`dux.cleaners/1`), summary rows only — never
+/// target paths, usernames, file names or package lists (C10).
+pub fn cleaners_json() -> Value {
+    let doc = crate::cleaners::registry::cached_summary_document();
+    debug_assert!(cleaners_summary_is_path_free(&doc));
+    doc
+}
+
+/// Testable path-free check on a `dux.cleaners/1` summary row set.
+pub fn cleaners_summary_is_path_free(doc: &Value) -> bool {
+    doc["schema"] == "dux.cleaners/1"
+        && doc["items"].as_array().is_some_and(|rows| {
+            rows.iter().all(|r| {
+                r.get("target").is_none()
+                    && r.get("path").is_none()
+                    && r.get("paths").is_none()
+                    && r.get("packages").is_none()
+                    && r.get("username").is_none()
+                    && r.get("owner").is_none()
+            })
+        })
+}
+
 pub fn fixes_json(fixes: &[Suggestion]) -> Value {
     let protected = crate::protect::load();
     let mut v: Vec<&Suggestion> = fixes.iter().collect();
@@ -177,6 +200,10 @@ fn label(v: &str) -> String {
     v.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+        .chars()
+        // Prometheus has no \r escape; a stray CR would break the line.
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Prometheus text (API-5, API-8): per mount used/free/inodes and growth,
@@ -357,6 +384,7 @@ pub fn metrics_text(disks: &[Disk], dir: &Path, now: i64) -> String {
         "gauge",
         &growth,
     );
+    o.push_str(&crate::cleaners::registry::cached_prometheus_metrics());
     o
 }
 
@@ -590,6 +618,31 @@ mod tests {
         assert_eq!(v.len(), 6);
         assert_eq!(v[4].path, "/b");
         assert!(top_folders(&t, 0, |d| d.total_bytes).is_empty());
+    }
+
+    #[test]
+    fn cleaners_summary_contract_is_path_free() {
+        use crate::cleaners::preview::{InstancePlan, Status};
+        use crate::cleaners::schema::OriginKind;
+        let mut p = InstancePlan::blank(
+            "builtin.cargo-downloads",
+            OriginKind::Builtin,
+            Path::new("/root/secret/.cargo").to_path_buf(),
+        );
+        p.status = Status::Eligible;
+        p.reason = None;
+        p.native_program = Some("apt-get".into());
+        p.native_items = 3;
+        p.native_bytes = Some(1234);
+        p.packages = vec![("secret-pkg".into(), None)];
+        let doc = crate::cleaners::preview::envelope(vec![p.to_summary_json()]);
+        assert!(cleaners_summary_is_path_free(&doc));
+        assert!(cleaners_summary_is_path_free(
+            &crate::cleaners::preview::envelope(vec![])
+        ));
+        assert!(!cleaners_summary_is_path_free(
+            &json!({"schema": "wrong", "items": []})
+        ));
     }
 
     #[test]

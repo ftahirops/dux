@@ -11,7 +11,9 @@ use crate::notify::{Alert, Severity};
 use crate::walker::{DirNode, FoundFile};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 
 /// A folder is walked again at most this often.
 pub const MIN_GAP: i64 = 60;
@@ -286,9 +288,114 @@ pub fn patch(
     Ok(Some((old, tree.started_at)))
 }
 
+/// The mount holding `folder`, from /proc/self/mountinfo (longest prefix).
+fn containing_mount(folder: &str) -> Option<String> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    crate::sentinel::parse_mountinfo(&text)
+        .into_iter()
+        .map(|m| m.path)
+        .filter(|m| {
+            m == "/"
+                || folder == m.as_str()
+                || folder.starts_with(&format!("{}/", m.trim_end_matches('/')))
+        })
+        .max_by_key(|m| m.len())
+}
+
+/// Walk only `folder` and patch it into the snapshot rooted at `root`
+/// (a filesystem mount, or the walk root the snapshot was saved for).
+/// Returns `(bytes_before, bytes_after)`, or `None` when the folder is not a
+/// subfolder of that snapshot (use `rescan_all`).
+pub fn rescan_folder_in(
+    root: &str,
+    folder: &str,
+    dir: &std::path::Path,
+) -> anyhow::Result<Option<(u64, u64)>> {
+    let (tree, found) =
+        crate::walker::walk_with(folder, 1, crate::gather::report_walk_options(None))?;
+    let after = tree.root.total_bytes;
+    let before = patch(dir, root, folder, tree.root, found, 0)?;
+    Ok(before.map(|(b, _)| (b, after)))
+}
+
+/// A snapshot root that is an ancestor of `folder`, found by name (cheap
+/// stat, no decoding), longest first.
+fn snapshot_root_for(folder: &str, dir: &std::path::Path) -> Option<String> {
+    let f = folder.trim_end_matches('/');
+    let mut cuts: Vec<usize> = f.match_indices('/').map(|(i, _)| i).collect();
+    cuts.sort_unstable_by(|a, b| b.cmp(a));
+    for i in cuts {
+        let cand = if i == 0 {
+            "/".to_string()
+        } else {
+            f[..i].to_string()
+        };
+        if cand == f {
+            continue;
+        }
+        if crate::snapshot::file_for(dir, &cand).is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Walk only `folder` and patch it into its filesystem's snapshot.
+pub fn rescan_folder(folder: &str, dir: &std::path::Path) -> anyhow::Result<Option<(u64, u64)>> {
+    let mount = snapshot_root_for(folder, dir)
+        .or_else(|| containing_mount(folder))
+        .ok_or_else(|| anyhow::anyhow!("cannot find the filesystem holding {folder}"))?;
+    rescan_folder_in(&mount, folder, dir)
+}
+
+/// Walk the whole tree at `root` and rewrite its snapshot (what the
+/// sentinel's scheduled walk does). Returns `(entries, bytes)`.
+pub fn rescan_all(
+    root: &str,
+    dir: &std::path::Path,
+    threads: usize,
+    progress: Option<Arc<AtomicU64>>,
+) -> anyhow::Result<(u64, u64)> {
+    let (tree, found) =
+        crate::walker::walk_with(root, threads, crate::gather::report_walk_options(progress))?;
+    let (entries, bytes) = (tree.root.total_entries, tree.root.total_bytes);
+    crate::snapshot::save_full(dir, &tree, &found)?;
+    Ok((entries, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescan_all_writes_the_snapshot_and_one_folder_patches_it() {
+        let d = std::env::temp_dir().join(format!("dux-rescan-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("data/logs")).unwrap();
+        std::fs::write(d.join("data/logs/a.log"), vec![b'x'; 10_000]).unwrap();
+        let root = d.to_string_lossy().into_owned();
+        let snaps = d.join("snaps");
+        let (entries, _) = rescan_all(&root, &snaps, 1, None).unwrap();
+        assert!(entries >= 3, "root, data and logs are counted");
+        assert!(
+            crate::snapshot::load_full(&snaps, &root)
+                .unwrap()
+                .unwrap()
+                .0
+                .root
+                .find("data/logs/a.log")
+                .is_none(),
+            "files are not nodes"
+        );
+        // Grow one log, then rescan only its folder.
+        std::fs::write(d.join("data/logs/a.log"), vec![b'x'; 3 << 20]).unwrap();
+        let folder = format!("{root}/data/logs");
+        let (before, after) = rescan_folder_in(&root, &folder, &snaps).unwrap().unwrap();
+        assert!(after >= before + (2 << 20), "the folder grew");
+        let (back, _) = crate::snapshot::load_full(&snaps, &root).unwrap().unwrap();
+        assert!(back.root.find("data/logs").unwrap().total_bytes >= 3 << 20);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_rescanned_folder_is_patched_into_the_snapshot() {

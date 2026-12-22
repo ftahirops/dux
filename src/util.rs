@@ -1,6 +1,188 @@
 use anyhow::{Context, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Directories trusted when dux runs as root. A planted tool in an
+/// attacker-writable `$PATH` entry must never be executed by a root daemon.
+pub const SAFE_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin";
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Resolve a bare program name against the trusted directories when root.
+fn resolve_program(program: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = std::path::Path::new(program);
+    if program.contains('/') || !is_root() {
+        return p.to_path_buf();
+    }
+    for dir in SAFE_PATH.split(':') {
+        let cand = std::path::Path::new(dir).join(program);
+        if let Ok(m) = std::fs::metadata(&cand) {
+            if m.is_file() && m.permissions().mode() & 0o111 != 0 {
+                return cand;
+            }
+        }
+    }
+    // Not in a trusted dir: keep the name, but a scrubbed PATH will fail
+    // closed rather than run something writable by an attacker.
+    p.to_path_buf()
+}
+
+/// Build a `Command` with a hardened `$PATH` when running as root.
+pub fn command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(resolve_program(program));
+    if is_root() {
+        cmd.env("PATH", SAFE_PATH);
+    }
+    cmd
+}
+
+/// Locate an executable the same way `command` resolves it (trusted dirs
+/// only when root), for existence checks before offering an action.
+pub fn which(program: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |p: &std::path::Path| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    if program.contains('/') {
+        let p = std::path::PathBuf::from(program);
+        return executable(&p).then_some(p);
+    }
+    if is_root() {
+        for dir in SAFE_PATH.split(':') {
+            let cand = std::path::Path::new(dir).join(program);
+            if executable(&cand) {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join(program))
+            .find(|c| executable(c))
+    })
+}
+
+/// A configured helper binary that is safe to execute as root: it must be an
+/// executable owned by root and not writable by group or others.
+pub fn trusted_bin(p: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let resolved = if p.is_absolute() || p.to_string_lossy().contains('/') {
+        p.to_path_buf()
+    } else {
+        which(&p.to_string_lossy())?
+    };
+    let m = std::fs::metadata(&resolved).ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    if is_root() && (m.uid() != 0 || m.mode() & 0o022 != 0) {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// A command's result with capped output, like `std::process::Output`.
+pub struct CappedOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+fn drain_capped<R: std::io::Read>(mut r: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let room = cap - out.len();
+                    out.extend_from_slice(&buf[..n.min(room)]);
+                }
+                // Read past the cap and drop it so the child never blocks.
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Extension so external tools are always bounded in time and memory.
+pub trait CommandExt {
+    fn capped_output(
+        &mut self,
+        timeout: std::time::Duration,
+        max_each: usize,
+    ) -> std::io::Result<CappedOutput>;
+}
+
+impl CommandExt for std::process::Command {
+    fn capped_output(
+        &mut self,
+        timeout: std::time::Duration,
+        max_each: usize,
+    ) -> std::io::Result<CappedOutput> {
+        use std::process::Stdio;
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Own process group, so a timeout kills grandchildren too (a shell
+        // running `sleep` would otherwise keep the pipe open).
+        // SAFETY: setpgid is async-signal-safe and only uses the child pid.
+        let _ = unsafe {
+            std::os::unix::process::CommandExt::pre_exec(self, || {
+                libc::setpgid(0, 0);
+                Ok(())
+            })
+        };
+        let mut child = self.spawn()?;
+        let pid = child.id() as i32;
+        let out = child.stdout.take();
+        let err = child.stderr.take();
+        let t_out = out.map(|o| {
+            let cap = max_each;
+            std::thread::spawn(move || drain_capped(o, cap))
+        });
+        let t_err = err.map(|e| {
+            let cap = max_each;
+            std::thread::spawn(move || drain_capped(e, cap))
+        });
+        let start = std::time::Instant::now();
+        let (status, timed_out) = loop {
+            if let Some(st) = child.try_wait()? {
+                break (st, false);
+            }
+            if start.elapsed() >= timeout {
+                let _ = child.kill();
+                // Kill the whole process group to release the pipes.
+                // SAFETY: the negative pgid addresses the group we created.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                break (child.wait()?, true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let stdout = t_out.and_then(|t| t.join().ok()).unwrap_or_default();
+        let stderr = t_err.and_then(|t| t.join().ok()).unwrap_or_default();
+        Ok(CappedOutput {
+            status,
+            stdout,
+            stderr,
+            timed_out,
+        })
+    }
+}
+
 /// Convert the kernel's 512-byte allocated-block count to the signed byte
 /// representation used in SQLite. Refuse overflow so disk totals never become
 /// negative or silently wrap when a filesystem exposes an unusually large file.
@@ -79,7 +261,15 @@ pub fn systemd_notify(message: &str) {
         (bytes, false)
     };
     let start = usize::from(abstract_socket);
-    if copy.len() + start >= max {
+    // A pathname needs room for a trailing NUL (`len + 1 <= max`); an
+    // abstract name has no trailing NUL (`len + 1 <= max` still fits at
+    // indices 1..=len). Reject only what does not fit.
+    let too_long = if abstract_socket {
+        copy.len() + start > max
+    } else {
+        copy.len() + start >= max
+    };
+    if too_long {
         // SAFETY: `fd` is the newly created socket and has not been transferred.
         unsafe { libc::close(fd) };
         return;
@@ -301,6 +491,34 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("allocated file size exceeds supported range"));
+    }
+
+    #[test]
+    fn a_command_is_killed_after_its_timeout() {
+        let start = std::time::Instant::now();
+        let out = command("sh")
+            .args(["-c", "sleep 5"])
+            .capped_output(std::time::Duration::from_millis(200), 1024)
+            .unwrap();
+        assert!(out.timed_out);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn command_output_is_capped_but_the_child_still_finishes() {
+        let out = command("sh")
+            .args(["-c", "head -c 100000 /dev/zero; echo err >&2"])
+            .capped_output(std::time::Duration::from_secs(10), 1024)
+            .unwrap();
+        assert!(!out.timed_out);
+        assert!(out.stdout.len() <= 1024);
+        assert!(out.status.success());
+    }
+
+    #[test]
+    fn which_finds_a_standard_tool() {
+        assert!(which("sh").is_some());
+        assert!(which("definitely-not-a-real-tool-xyz").is_none());
     }
 }
 

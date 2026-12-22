@@ -10,7 +10,11 @@
 use crate::notify::{Alert, Severity};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+
+/// Queued events. A filesystem-error storm must not grow memory without
+/// bound; when the queue is full, events are dropped.
+const QUEUE: usize = 4096;
 
 /// One problem seen in the log.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,7 +116,7 @@ pub fn classify_kmsg(line: &str) -> Option<Event> {
 /// Start following the journal (or /dev/kmsg) on a background thread.
 /// journalctl is restarted if it exits, at most once every 30 s.
 pub fn follow() -> Receiver<Event> {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
     let _ = std::thread::Builder::new()
         .name("dux-journal".into())
         .spawn(move || loop {
@@ -132,25 +136,28 @@ trait Closed {
     fn send_probe_closed(&self) -> bool;
 }
 
-impl Closed for Sender<Event> {
+impl Closed for SyncSender<Event> {
     /// The receiving side is gone (the sentinel stopped).
     fn send_probe_closed(&self) -> bool {
         // A Sender cannot test this without sending; an Event with an empty
         // `who` is ignored by the receiver.
-        self.send(Event {
+        match self.try_send(Event {
             kind: Kind::FsError,
             who: String::new(),
             pid: None,
             message: String::new(),
-        })
-        .is_err()
+        }) {
+            Ok(()) => false,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => true,
+        }
     }
 }
 
 /// Returns false when journalctl could not be started at all.
-fn run_journalctl(tx: &Sender<Event>) -> bool {
+fn run_journalctl(tx: &SyncSender<Event>) -> bool {
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new("journalctl");
+    let mut cmd = crate::util::command("journalctl");
     cmd.args(["-f", "-n", "0", "-o", "json", "--no-pager"]);
     // Stop journalctl when dux exits, however it exits.
     // SAFETY: prctl is async-signal-safe and touches no memory of the parent.
@@ -171,10 +178,15 @@ fn run_journalctl(tx: &Sender<Event>) -> bool {
         for line in BufReader::new(out).lines() {
             let Ok(line) = line else { break };
             if let Some(e) = classify(&line) {
-                if tx.send(e).is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return true;
+                match tx.try_send(e) {
+                    Ok(()) => {}
+                    // Full: drop the event rather than grow memory.
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return true;
+                    }
                 }
             }
         }
@@ -185,7 +197,7 @@ fn run_journalctl(tx: &Sender<Event>) -> bool {
 }
 
 /// Follow kernel messages from the end. Returns true when the receiver is gone.
-fn read_kmsg(tx: &Sender<Event>) -> bool {
+fn read_kmsg(tx: &SyncSender<Event>) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open("/dev/kmsg") else {
         return false;
@@ -199,12 +211,15 @@ fn read_kmsg(tx: &Sender<Event>) -> bool {
             Ok(n) => {
                 let line = String::from_utf8_lossy(&buf[..n]);
                 if let Some(e) = classify_kmsg(&line) {
-                    if tx.send(e).is_err() {
-                        return true;
+                    match tx.try_send(e) {
+                        Ok(()) | Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => return true,
                     }
                 }
             }
-            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => continue,
+            // Persistent EPIPE would spin; back off by returning to the
+            // caller, which sleeps before reopening.
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => return false,
             Err(_) => return false,
         }
     }

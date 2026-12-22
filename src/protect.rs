@@ -235,30 +235,71 @@ pub fn remove(path: &str) -> Result<bool> {
     remove_from(Path::new(FILE), path)
 }
 
-/// Folders a cleanup command changes, so the list can veto it. Unknown
-/// commands return None.
-pub fn command_scope(program: &str, _args: &[String]) -> Option<Vec<PathBuf>> {
+/// Folders a cleanup command changes, so the list can veto it. `None` means
+/// dux cannot bound what the command touches, so `cleanup::allowed` runs it
+/// only when no never-touch list is in effect. The subcommand matters: a
+/// package manager's `clean` only touches its cache, but `purge`/`remove`/
+/// `autoremove` delete packages' files anywhere (`/boot`, `/lib/modules`,
+/// `/etc`, ...), so those are deliberately unbounded.
+pub fn command_scope(program: &str, args: &[String]) -> Option<Vec<PathBuf>> {
     let name = Path::new(program)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // First argument that is not an option (or an option's argument, such as
+    // `-o` in `apt-get -o Debug::NoLocking=0 ... autoclean`) is the subcommand.
+    let mut sub = "";
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == "-o" {
+            iter.next();
+            continue;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        sub = a.as_str();
+        break;
+    }
     let dirs: &[&str] = match name.as_str() {
-        "apt-get" | "apt" => &["/var/cache/apt"],
-        "dnf" => &["/var/cache/dnf"],
-        "yum" => &["/var/cache/yum"],
+        "apt-get" | "apt" => match sub {
+            "clean" | "autoclean" => &["/var/cache/apt"],
+            // purge/remove/autoremove/install/upgrade reach beyond any cache.
+            _ => return None,
+        },
+        "dnf" => match sub {
+            "clean" => &["/var/cache/dnf"],
+            _ => return None,
+        },
+        "yum" => match sub {
+            "clean" => &["/var/cache/yum"],
+            _ => return None,
+        },
         "journalctl" => &["/var/log/journal", "/run/log/journal"],
         "docker" => &["/var/lib/docker"],
         "podman" => &["/var/lib/containers"],
         "logrotate" => &["/var/log"],
-        "systemd-tmpfiles" => &["/tmp", "/var/tmp"],
+        "systemd-tmpfiles" => {
+            // `--clean` applies every tmpfiles.d rule; only a run bounded by
+            // explicit --prefix= paths can be checked against the list.
+            let prefixes: Vec<PathBuf> = args
+                .iter()
+                .filter_map(|a| a.strip_prefix("--prefix="))
+                .map(PathBuf::from)
+                .collect();
+            if prefixes.is_empty() {
+                return None;
+            }
+            return Some(prefixes);
+        }
         "snap" => &["/var/lib/snapd"],
         // runuser -u USER -- env HOME=H tool ...: reaches that user's home.
         "runuser" => {
             // The tool's own cache folder (DUX_SCOPE=), else the whole home.
-            let scope = _args
+            let scope = args
                 .iter()
                 .find_map(|a| a.strip_prefix("DUX_SCOPE="))
-                .or_else(|| _args.iter().find_map(|a| a.strip_prefix("HOME=")))
+                .or_else(|| args.iter().find_map(|a| a.strip_prefix("HOME=")))
                 .map(str::to_string);
             return scope.map(|h| vec![PathBuf::from(h)]);
         }
@@ -373,6 +414,37 @@ mod tests {
     fn commands_have_a_scope() {
         let s = command_scope("apt-get", &["clean".into()]).unwrap();
         assert_eq!(s, vec![PathBuf::from("/var/cache/apt")]);
+        let s = command_scope(
+            "apt-get",
+            &[
+                "-o".into(),
+                "Debug::NoLocking=0".into(),
+                "-y".into(),
+                "autoclean".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(s, vec![PathBuf::from("/var/cache/apt")]);
+        // purge/remove/autoremove delete package files outside the cache.
+        assert!(command_scope(
+            "apt-get",
+            &["-y".into(), "purge".into(), "linux-image-1".into()]
+        )
+        .is_none());
+        assert!(command_scope("apt", &["remove".into(), "foo".into()]).is_none());
+        assert!(command_scope("dnf", &["autoremove".into()]).is_none());
+        // A tmpfiles run is only bounded when --prefix is explicit.
+        assert!(command_scope("systemd-tmpfiles", &["--clean".into()]).is_none());
+        let s = command_scope(
+            "systemd-tmpfiles",
+            &[
+                "--clean".into(),
+                "--prefix=/tmp".into(),
+                "--prefix=/var/tmp".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(s, vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]);
         assert!(command_scope("/usr/bin/journalctl", &[]).is_some());
         assert!(command_scope("whatever", &[]).is_none());
     }

@@ -87,6 +87,10 @@ fn fs_of(item: &Item, docker_root: Option<&str>) -> String {
                 .map(|d| d.to_path_buf())
                 .unwrap_or_else(|| "/".into())
         }
+        Action::RemoveFiles { paths } => paths
+            .first()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| "/".into()),
         Action::Run { program, .. } => std::path::PathBuf::from(match program.as_str() {
             "docker" => docker_root.unwrap_or("/var/lib/docker"),
             "podman" => "/var/lib/containers",
@@ -351,6 +355,7 @@ fn truncate_log(c: &crate::docker::Container) -> Option<Item> {
             keep: 10 << 20,
         },
         frees: c.log_bytes.saturating_sub(10 << 20),
+        provenance: crate::cleanup::Provenance::Unprovenanced,
     })
 }
 
@@ -368,6 +373,7 @@ fn runtime_run(runtime: &str, what: String, args: &[&str], frees: u64) -> Item {
             args: args.iter().map(|s| s.to_string()).collect(),
         },
         frees,
+        provenance: crate::cleanup::Provenance::Unprovenanced,
     }
 }
 
@@ -1791,6 +1797,7 @@ pub(crate) fn log_truncate_item(l: &LogFile) -> Result<Item, String> {
             keep: 10 << 20,
         },
         frees: l.bytes.saturating_sub(10 << 20),
+        provenance: crate::cleanup::Provenance::Unprovenanced,
     })
 }
 
@@ -1807,6 +1814,7 @@ pub(crate) fn log_remove_items<'a>(
                 path: l.path.clone().into(),
             },
             frees: l.bytes,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
         })
         .collect();
     if items.is_empty() {
@@ -1828,6 +1836,7 @@ pub(crate) fn journal_item(journal: Option<u64>) -> Result<Item, String> {
                 args: vec!["--vacuum-size=1G".into()],
             },
             frees: j - (1 << 30),
+            provenance: crate::cleanup::Provenance::Unprovenanced,
         }),
         None => Err("the journal is under 1 GiB".into()),
     }
@@ -2422,6 +2431,7 @@ mod tests {
                 what: "remove a test file".into(),
                 action: Action::Remove { path: f.clone() },
                 frees: 4 << 20,
+                provenance: crate::cleanup::Provenance::Unprovenanced,
             },
             Item {
                 level: 2,
@@ -2430,6 +2440,7 @@ mod tests {
                     path: d.join("missing"),
                 },
                 frees: 1,
+                provenance: crate::cleanup::Provenance::Unprovenanced,
             },
         ];
         assert_eq!(

@@ -1,6 +1,7 @@
 //! `dux biggest`, `dux logs` and `dux pp`: answers built on one fast walk.
 
 use crate::cleanup::{Action, Item};
+use crate::util::CommandExt;
 use crate::walker::{self, DirNode, FileView, FoundFile, Tree, WalkOptions};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -354,11 +355,11 @@ pub fn conditional_artifact(name: &str, parent_markers: u16, parent: &str) -> bo
 /// Does git track anything under `dir/rel`? None when it cannot tell (no
 /// git binary); Some(false) when `dir` is not in a repository.
 pub fn git_tracks(dir: &str, rel: &str) -> Option<bool> {
-    let out = std::process::Command::new("git")
+    let out = crate::util::command("git")
         .args(["-C", dir, "ls-files", "--", rel])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .capped_output(std::time::Duration::from_secs(10), 8 << 20)
         .ok()?;
     if out.status.success() {
         return Some(!out.stdout.is_empty());
@@ -543,7 +544,11 @@ pub fn projects(tree: &Tree) -> Vec<Project> {
     fn under(path: &str, x: &str) -> bool {
         path == x || path.starts_with(&format!("{x}/"))
     }
-    fn rec(n: &DirNode, path: &str, root: &str, out: &mut Vec<Project>) {
+    fn rec(n: &DirNode, path: &str, root: &str, depth_n: usize, out: &mut Vec<Project>) {
+        // A pathologically deep tree must not overflow the stack.
+        if depth_n > 4096 {
+            return;
+        }
         if NOT_PROJECTS
             .iter()
             .any(|x| under(path, x) && !under(root, x))
@@ -602,7 +607,7 @@ pub fn projects(tree: &Tree) -> Vec<Project> {
             } else {
                 format!("{path}/{}", c.name)
             };
-            rec(c, &p, root, out);
+            rec(c, &p, root, depth_n + 1, out);
         }
     }
     // `dux pp .` walks "."; judge depth and exclusions on the absolute path.
@@ -611,7 +616,7 @@ pub fn projects(tree: &Tree) -> Vec<Project> {
         .unwrap_or_else(|_| tree.root_path.clone());
     let root = abs.trim_end_matches('/');
     let root = if root.is_empty() { "/" } else { root };
-    rec(&tree.root, root, root, &mut out);
+    rec(&tree.root, root, root, 0, &mut out);
     out.sort_by_key(|p| std::cmp::Reverse(p.total));
     for p in &mut out {
         fill_details(p);
@@ -919,6 +924,7 @@ pub fn pp_plan(projects: &[Project], stale_days: u64, now: i64) -> Vec<Item> {
                         p.name_or_dir()
                     ),
                     action: Action::RemoveTree { path: dir.into() },
+                    provenance: crate::cleanup::Provenance::ProjectBuildOutput,
                     frees: *bytes,
                 });
             }

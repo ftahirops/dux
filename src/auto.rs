@@ -10,6 +10,7 @@
 use crate::cleanup::{self, Action, Item};
 use crate::notify::{Alert, NotifyConfig, Severity};
 use crate::util::human;
+use crate::util::CommandExt;
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::collections::HashMap;
@@ -173,26 +174,41 @@ impl Policy {
 
 /// Which approved kind an action is, if any. Anything else never runs here.
 pub fn kind_of(item: &Item) -> Option<Kind> {
-    match &item.action {
-        Action::Run { program, args } => {
+    use crate::cleanup::Provenance as P;
+    match (&item.provenance, &item.action) {
+        (P::JournalVacuum, Action::Run { program, args }) => {
             let name = Path::new(program)
                 .file_name()?
                 .to_string_lossy()
                 .into_owned();
             let a = args.join(" ");
-            match name.as_str() {
-                "journalctl" if a.contains("--vacuum") => Some(Kind::Journal),
-                "docker" | "podman" if a.starts_with("image prune") => Some(Kind::DockerImages),
-                "docker" | "podman" if a.starts_with("volume rm ") => Some(Kind::DockerVolumes),
-                _ => None,
-            }
+            (name == "journalctl" && a.contains("--vacuum")).then_some(Kind::Journal)
         }
-        Action::TailAndTruncate { .. } => Some(Kind::TruncateLogs),
-        Action::Remove { path } => {
+        (P::LogTail, Action::TailAndTruncate { .. }) => Some(Kind::TruncateLogs),
+        (P::RotatedLog, Action::Remove { path }) => {
             let name = path.file_name()?.to_string_lossy().into_owned();
             cleanup::rotated_base(&name).map(|_| Kind::RotatedLogs)
         }
-        Action::RemoveTree { .. } => Some(Kind::BuildCaches),
+        (P::ProjectBuildOutput, Action::RemoveTree { .. }) => Some(Kind::BuildCaches),
+        (P::DockerImages, Action::Run { program, args }) => {
+            let name = Path::new(program)
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
+            let a = args.join(" ");
+            (matches!(name.as_str(), "docker" | "podman") && a.starts_with("image prune"))
+                .then_some(Kind::DockerImages)
+        }
+        (P::DockerVolumes, Action::Run { program, args }) => {
+            let name = Path::new(program)
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
+            let a = args.join(" ");
+            (matches!(name.as_str(), "docker" | "podman") && a.starts_with("volume rm "))
+                .then_some(Kind::DockerVolumes)
+        }
+        _ => None,
     }
 }
 
@@ -348,6 +364,7 @@ pub fn candidates(p: &Policy, mount: &str, used_pct: f64) -> (Vec<Item>, Vec<Ite
                     .map(String::from)
                     .to_vec(),
             },
+            provenance: crate::cleanup::Provenance::DockerImages,
             frees: 0,
         });
     }
@@ -366,6 +383,7 @@ pub fn candidates(p: &Policy, mount: &str, used_pct: f64) -> (Vec<Item>, Vec<Ite
                         program: program.into(),
                         args: vec!["volume".into(), "rm".into(), v.name.clone()],
                     },
+                    provenance: crate::cleanup::Provenance::DockerVolumes,
                     frees: v.size,
                 });
             }
@@ -687,10 +705,10 @@ pub fn apply_dropin(p: &Policy) -> Result<String> {
     }
     if Path::new("/run/systemd/system").exists() {
         let ok = |a: &[&str]| {
-            std::process::Command::new("systemctl")
+            crate::util::command("systemctl")
                 .args(a)
-                .status()
-                .is_ok_and(|s| s.success())
+                .capped_output(std::time::Duration::from_secs(60), 1 << 20)
+                .is_ok_and(|o| o.status.success())
         };
         if !ok(&["daemon-reload"]) || !ok(&["try-restart", "dux-sentinel.service"]) {
             return Ok(format!(
@@ -793,12 +811,107 @@ mod tests {
     }
 
     #[test]
+    fn unprovenanced_or_mismatched_items_never_inherit_auto_approval() {
+        use crate::cleanup::Provenance as P;
+        let mut p = pol(&["/srv/app/logs", "/srv/app/proj"]);
+        p.journal = true;
+        p.truncate_logs = true;
+        p.build_caches = true;
+        p.docker_images = true;
+        p.docker_volumes = true;
+        let cases = vec![
+            Item {
+                level: 1,
+                what: "copied journal command".into(),
+                action: Action::Run {
+                    program: "journalctl".into(),
+                    args: vec!["--vacuum-size=1G".into()],
+                },
+                frees: 1,
+                provenance: P::Unprovenanced,
+            },
+            Item {
+                level: 2,
+                what: "copied rotated name".into(),
+                action: Action::Remove {
+                    path: "/srv/app/logs/a.log.1".into(),
+                },
+                frees: 1,
+                provenance: P::Unprovenanced,
+            },
+            Item {
+                level: 4,
+                what: "copied build tree".into(),
+                action: Action::RemoveTree {
+                    path: "/srv/app/proj/node_modules".into(),
+                },
+                frees: 1,
+                provenance: P::Unprovenanced,
+            },
+            Item {
+                level: 3,
+                what: "copied docker image prune".into(),
+                action: Action::Run {
+                    program: "docker".into(),
+                    args: vec!["image".into(), "prune".into()],
+                },
+                frees: 0,
+                provenance: P::Unprovenanced,
+            },
+            Item {
+                level: 3,
+                what: "copied docker volume rm".into(),
+                action: Action::Run {
+                    program: "docker".into(),
+                    args: vec!["volume".into(), "rm".into(), "db".into()],
+                },
+                frees: 0,
+                provenance: P::Unprovenanced,
+            },
+            // Forged provenance label with mismatched action shape must fail too.
+            Item {
+                level: 4,
+                what: "forged label wrong shape".into(),
+                action: Action::Remove {
+                    path: "/srv/app/logs/a.log.1".into(),
+                },
+                frees: 1,
+                provenance: P::ProjectBuildOutput,
+            },
+            Item {
+                level: 4,
+                what: "forged build label wrong shape".into(),
+                action: Action::RemoveTree {
+                    path: "/srv/app/proj/node_modules".into(),
+                },
+                frees: 1,
+                provenance: P::RotatedLog,
+            },
+        ];
+        for i in &cases {
+            assert_eq!(kind_of(i), None, "unexpected kind for {i:?}");
+            assert!(permitted(&p, i).is_err(), "must not be permitted: {i:?}");
+        }
+        let trusted_build = Item {
+            level: 4,
+            what: "real project output".into(),
+            action: Action::RemoveTree {
+                path: "/srv/app/proj/node_modules".into(),
+            },
+            frees: 1,
+            provenance: P::ProjectBuildOutput,
+        };
+        assert_eq!(permitted(&p, &trusted_build).ok(), Some(Kind::BuildCaches));
+    }
+
+    #[test]
     fn only_approved_kinds_inside_approved_folders() {
         let p = pol(&["/srv/app/logs"]);
         let rm = |s: &str| Item {
             level: 2,
             what: "x".into(),
             action: Action::Remove { path: s.into() },
+            provenance: crate::cleanup::Provenance::RotatedLog,
             frees: 1,
         };
         assert!(permitted(&p, &rm("/srv/app/logs/a.log.1")).is_ok());
@@ -820,6 +933,7 @@ mod tests {
             action: Action::Remove {
                 path: "/srv/app/logs/huge.bin".into(),
             },
+            provenance: crate::cleanup::Provenance::Unprovenanced,
             frees: 1,
         };
         assert!(permitted(&p, &big).is_err(), "never a biggest-file delete");
@@ -830,6 +944,7 @@ mod tests {
                 program: "journalctl".into(),
                 args: vec!["--vacuum-size=1G".into()],
             },
+            provenance: crate::cleanup::Provenance::JournalVacuum,
             frees: 1,
         };
         assert!(permitted(&p, &journal).is_err(), "journal not approved");
@@ -843,6 +958,7 @@ mod tests {
                 program: "systemd-tmpfiles".into(),
                 args: vec!["--clean".into()],
             },
+            provenance: crate::cleanup::Provenance::Unprovenanced,
             frees: 0,
         };
         assert!(permitted(&pj, &tmp).is_err(), "not an automatic kind");
@@ -853,6 +969,7 @@ mod tests {
                 program: "docker".into(),
                 args: vec!["volume".into(), "rm".into(), "db".into()],
             },
+            provenance: crate::cleanup::Provenance::DockerVolumes,
             frees: 0,
         };
         assert!(

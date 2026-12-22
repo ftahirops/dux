@@ -290,8 +290,27 @@ impl Settings {
             s.interval >= Duration::from_secs(1),
             "DUX_SENTINEL_INTERVAL must be at least 1s"
         );
+        // A zero fast interval or walk period would busy-loop the daemon
+        // (sleep(0) and back-to-back walks).
+        anyhow::ensure!(
+            s.fast_interval >= Duration::from_secs(1),
+            "DUX_SENTINEL_FAST_INTERVAL must be at least 1s"
+        );
+        anyhow::ensure!(
+            s.walk_every >= Duration::from_secs(1),
+            "DUX_WALK_EVERY must be at least 1s"
+        );
         Ok(s)
     }
+}
+
+/// The snapshot directory the running sentinel uses: the `DUX_SNAPSHOT_DIR`
+/// override, else the built-in default. Readers (cache, web health) must use
+/// the same location as the writer.
+pub fn configured_snapshot_dir() -> std::path::PathBuf {
+    std::env::var_os("DUX_SNAPSHOT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(crate::snapshot::DEFAULT_DIR))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -421,32 +440,36 @@ impl Usage {
     }
 }
 
-/// Mounts whose usage check has not returned yet (a hung network share).
-static STATVFS_IN_FLIGHT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Checks that have not returned yet, with their start time (a hung network
+/// share). Held in one map so the check-and-insert is atomic: duplicate
+/// worker threads cannot be spawned for the same mount.
+static STATVFS_IN_FLIGHT: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Filesystem usage, but never blocking for more than 3 seconds: a dead NFS
 /// or CIFS server makes statvfs hang forever, and one hung mount must not stop
-/// alerts for every other disk. A mount whose earlier check is still stuck is
-/// reported "not responding" at once, so stuck threads never pile up.
+/// alerts for every other disk.
 pub fn statvfs(path: &str) -> Result<Usage> {
     statvfs_within(path, std::time::Duration::from_secs(3))
 }
 
 pub fn statvfs_within(path: &str, limit: std::time::Duration) -> Result<Usage> {
     {
-        let flight = STATVFS_IN_FLIGHT
+        let mut flight = STATVFS_IN_FLIGHT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if flight.iter().any(|p| p == path) {
-            anyhow::bail!("{path} is not responding (an earlier check is still waiting; a network filesystem may be down)");
+        if let Some((_, start)) = flight.iter().find(|(p, _)| p == path) {
+            if start.elapsed() >= limit {
+                anyhow::bail!("{path} is not responding (an earlier check is still waiting; a network filesystem may be down)");
+            }
+            // A concurrent caller is already checking this mount; skip this
+            // round rather than report a false "not responding".
+            anyhow::bail!("{path}: another usage check is already running");
         }
+        flight.push((path.to_string(), std::time::Instant::now()));
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let p = path.to_string();
-    STATVFS_IN_FLIGHT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(p.clone());
     let spawned = std::thread::Builder::new()
         .name("dux-statvfs".into())
         .spawn(move || {
@@ -454,14 +477,14 @@ pub fn statvfs_within(path: &str, limit: std::time::Duration) -> Result<Usage> {
             STATVFS_IN_FLIGHT
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|x| x != &p);
+                .retain(|(x, _)| x != &p);
             let _ = tx.send(r);
         });
     if spawned.is_err() {
         STATVFS_IN_FLIGHT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|x| x != path);
+            .retain(|(x, _)| x != path);
         return statvfs_now(path);
     }
     match rx.recv_timeout(limit) {
@@ -1342,6 +1365,11 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                                 }
                                 w
                             });
+                            // The rescanner writes into the snapshot dir too;
+                            // recreate it so it follows a changed location.
+                            rescanner = sched
+                                .is_some()
+                                .then(|| crate::rescan::Rescanner::new(st.snapshot_dir.clone()));
                         }
                         tracing::info!(
                             channels = ?cfg_now.channels(),
@@ -1360,6 +1388,9 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
         if now - last_mount_refresh >= 60 {
             if let Ok(ms) = mounts(&sentinel.settings) {
                 mount_list = ms;
+                // Forget hot state for mounts that no longer exist; otherwise
+                // one old hot mount keeps the 2 s writer scan running forever.
+                hot_mounts.retain(|p, _| mount_list.iter().any(|m| &m.path == p));
             }
             last_mount_refresh = now;
         }
@@ -1458,6 +1489,12 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                     alerts.extend(sentinel.feed(responding(&m.path, None), false, now));
                 }
                 Err(e) => {
+                    // Reschedule even on failure; otherwise a mount whose
+                    // statvfs errors is retried every loop forever.
+                    next_check.insert(
+                        m.path.clone(),
+                        now + sentinel.settings.interval.as_secs().max(1) as i64,
+                    );
                     let msg = format!("{e:#}");
                     if msg.contains("not responding") {
                         alerts.extend(sentinel.feed(responding(&m.path, Some(&msg)), false, now));
@@ -1550,8 +1587,18 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                     let dir = sentinel.settings.snapshot_dir.clone();
                     let busy = auto_busy.clone();
                     let job = move || {
-                        crate::auto::run_live(&cfg2, &pol, &host2, &mp2, &dir);
-                        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                        // Always clear `auto_busy`, even if the run panics,
+                        // so automatic cleanup is not disabled until restart.
+                        struct Reset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                        impl Drop for Reset {
+                            fn drop(&mut self) {
+                                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        let _reset = Reset(busy);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::auto::run_live(&cfg2, &pol, &host2, &mp2, &dir);
+                        }));
                     };
                     if once {
                         job();
@@ -1665,6 +1712,18 @@ mod tests {
             inodes_total: 1000,
             inodes_used: 10,
             readonly: false,
+        }
+    }
+
+    #[test]
+    fn zero_loop_periods_are_rejected() {
+        for key in ["DUX_SENTINEL_FAST_INTERVAL", "DUX_WALK_EVERY"] {
+            let mut m = std::collections::HashMap::new();
+            m.insert(key.to_string(), "0".to_string());
+            assert!(
+                Settings::from_config(&crate::notify::NotifyConfig::from_map(m)).is_err(),
+                "{key}=0 must be refused (it would busy-loop the daemon)"
+            );
         }
     }
 

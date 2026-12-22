@@ -5,6 +5,7 @@
 use crate::cleanup::{self, Action, Item};
 use crate::fix::{self, Safety, Suggestion};
 use crate::insight::{self, LogFile, Project};
+use crate::util::CommandExt;
 use crate::walker::{self, FileView, FoundFile, Tree, WalkOptions};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -46,7 +47,7 @@ pub struct ServiceUse {
 }
 
 fn running_services() -> Vec<String> {
-    let Ok(out) = std::process::Command::new("systemctl")
+    let Ok(out) = crate::util::command("systemctl")
         .args([
             "list-units",
             "--type=service",
@@ -56,7 +57,7 @@ fn running_services() -> Vec<String> {
         ])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output()
+        .capped_output(std::time::Duration::from_secs(30), 8 << 20)
     else {
         return Vec::new();
     };
@@ -152,6 +153,7 @@ pub fn log_fixes(logs: &[LogFile], journal: Option<u64>) -> Vec<Suggestion> {
                 program: "journalctl".into(),
                 args: vec!["--vacuum-size=1G".into()],
             },
+            provenance: crate::cleanup::Provenance::JournalVacuum,
             frees: j - (1 << 30),
         }));
     }
@@ -166,6 +168,7 @@ pub fn log_fixes(logs: &[LogFile], journal: Option<u64>) -> Vec<Suggestion> {
                 action: Action::Remove {
                     path: l.path.clone().into(),
                 },
+                provenance: crate::cleanup::Provenance::RotatedLog,
                 frees: l.bytes,
             };
             s.push(fix::suggestion(
@@ -185,6 +188,7 @@ pub fn log_fixes(logs: &[LogFile], journal: Option<u64>) -> Vec<Suggestion> {
                     path: l.path.clone().into(),
                     keep: 10 << 20,
                 },
+                provenance: crate::cleanup::Provenance::LogTail,
                 frees: l.bytes.saturating_sub(10 << 20),
             }));
         }
@@ -409,6 +413,16 @@ fn gather_opts(
     fixes.retain(|x| crate::fix::target_path(x).is_none_or(|p| !crate::catalog::never(&p)));
     // Never-touch fixes stay listed (marked by the views), so protecting
     // one can be undone where it was done.
+    // T17: reviewed opt-in legacy migration (never emits both old and new for
+    // one rule ID). Default `migrate = []` leaves legacy suggestions untouched.
+    let cflags = crate::cleaners::migrate::flags_from_config(std::path::Path::new(
+        crate::config::DEFAULT_FILE,
+    ));
+    let mig_ids = crate::cleaners::migrate::reviewed_migrations(&cflags.migrate, cflags.enabled);
+    if !mig_ids.is_empty() {
+        let snap = crate::cleaners::registry::collect_snapshot();
+        fixes = crate::cleaners::migrate::apply_migration_to_fixes(fixes, &mig_ids, &snap.plans);
+    }
     fixes.sort_by(|a, b| a.safety.cmp(&b.safety).then(b.frees.cmp(&a.frees)));
     g.fixes = fixes;
     g
@@ -429,8 +443,21 @@ fn cache_path() -> std::path::PathBuf {
 }
 
 fn leak(s: &str) -> &'static str {
-    // A handful of short labels (kinds, categories) per load.
-    Box::leak(s.to_string().into_boxed_str())
+    // Intern so repeated cache loads reuse one leaked string per distinct
+    // label instead of leaking a fresh copy every time.
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static INTERN: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let table = INTERN.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut table = table
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(v) = table.get(s) {
+        return v;
+    }
+    let v: &'static str = Box::leak(s.to_string().into_boxed_str());
+    table.insert(s.to_string(), v);
+    v
 }
 
 pub fn save_cache(root: &str, g: &Gathered) {

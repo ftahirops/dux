@@ -179,7 +179,7 @@ struct Ctx {
     /// be entered, even when they are on the same device (bind mounts).
     mount_points: HashSet<Vec<u8>>,
     /// (ino) of files with more than one link, so each is counted once.
-    hardlinks: Vec<Mutex<HashSet<u64>>>,
+    hardlinks: Vec<Mutex<HashSet<(u64, u64)>>>,
     entries: AtomicU64,
     dirs: AtomicU64,
     files: AtomicU64,
@@ -191,6 +191,9 @@ struct Ctx {
 }
 
 const SHARDS: usize = 64;
+/// A filesystem path can be deeper than the stack can recurse; stop well
+/// before stack overflow and count the rest as skipped.
+const MAX_DEPTH: usize = 1024;
 
 fn mount_points_under(root: &[u8]) -> HashSet<Vec<u8>> {
     let mut out = HashSet::new();
@@ -224,7 +227,23 @@ fn read_entries(fd: libc::c_int) -> std::io::Result<Vec<(CString, u8)>> {
         let mut off = 0usize;
         while off < n as usize {
             // linux_dirent64: u64 ino, i64 off, u16 reclen, u8 type, name[]
+            // Do not trust the record: a buggy filesystem or FUSE server can
+            // return a short/zero length. Reject it instead of looping or
+            // slicing out of bounds.
+            let remaining = n as usize - off;
+            if remaining < 19 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "short directory entry",
+                ));
+            }
             let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen < 19 || off + reclen > n as usize {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed directory entry length",
+                ));
+            }
             let d_type = buf[off + 18];
             let name_bytes = &buf[off + 19..off + reclen];
             let end = name_bytes
@@ -294,6 +313,7 @@ fn walk_dir(
     path: &[u8],
     name: CompactString,
     self_blocks: u64,
+    depth: usize,
 ) -> DirNode {
     let mut node = DirNode {
         name,
@@ -363,9 +383,11 @@ fn walk_dir(
         ctx.files.fetch_add(1, Ordering::Relaxed);
         node.markers |= marker_for(ename.to_bytes());
         if st.st_nlink > 1 {
-            let ino = st.st_ino as u64;
-            let shard = &ctx.hardlinks[(ino as usize) % SHARDS];
-            if !shard.lock().unwrap().insert(ino) {
+            // Hard-link identity is (device, inode): equal inode numbers on
+            // two different filesystems are different files.
+            let key = (st.st_dev as u64, st.st_ino as u64);
+            let shard = &ctx.hardlinks[(key.1 as usize) % SHARDS];
+            if !shard.lock().unwrap().insert(key) {
                 ctx.deduped.fetch_add(1, Ordering::Relaxed);
                 node.own_files += 1;
                 continue;
@@ -429,6 +451,16 @@ fn walk_dir(
         .into_par_iter()
         .map(|(cname, blocks)| {
             let child_name = CompactString::from_utf8_lossy(cname.to_bytes());
+            if depth >= MAX_DEPTH {
+                ctx.errors.fetch_add(1, Ordering::Relaxed);
+                return DirNode {
+                    name: child_name,
+                    own_bytes: blocks,
+                    errors: 1,
+                    ..DirNode::default()
+                }
+                .finished();
+            }
             let mut child_path = path.to_vec();
             if child_path != b"/" {
                 child_path.push(b'/');
@@ -445,7 +477,7 @@ fn walk_dir(
                 }
                 .finished();
             }
-            let n = walk_dir(ctx, cfd, &child_path, child_name, blocks);
+            let n = walk_dir(ctx, cfd, &child_path, child_name, blocks, depth + 1);
             // SAFETY: cfd was opened above and is closed once.
             unsafe { libc::close(cfd) };
             n
@@ -480,9 +512,20 @@ impl DirNode {
 
 fn finish(mut n: DirNode) -> DirNode {
     n.own_change = n.newest_change;
-    n.total_bytes = n.own_bytes + n.children.iter().map(|c| c.total_bytes).sum::<u64>();
-    n.total_apparent += n.children.iter().map(|c| c.total_apparent).sum::<u64>();
-    n.total_entries = 1 + n.own_files + n.children.iter().map(|c| c.total_entries).sum::<u64>();
+    n.total_bytes = n
+        .children
+        .iter()
+        .fold(n.own_bytes, |a, c| a.saturating_add(c.total_bytes));
+    n.total_apparent = n
+        .children
+        .iter()
+        .fold(n.total_apparent, |a, c| a.saturating_add(c.total_apparent));
+    n.total_entries = n
+        .children
+        .iter()
+        .fold(1u64.saturating_add(n.own_files), |a, c| {
+            a.saturating_add(c.total_entries)
+        });
     n.newest_change = n
         .children
         .iter()
@@ -596,7 +639,8 @@ pub fn walk_with(root: &str, threads: usize, opts: WalkOptions) -> Result<(Tree,
             fd,
             &root_bytes,
             root.into(),
-            (st.st_blocks as u64) * 512,
+            (st.st_blocks as u64).saturating_mul(512),
+            0,
         )
     });
     // SAFETY: fd was opened above and is closed once.
@@ -740,9 +784,8 @@ fn diff_rec(old: Option<&DirNode>, new: &DirNode, prefix: &str, min: u64, out: &
     let path = join(prefix, &new.name);
     let before = old.map_or(0, |o| o.total_bytes);
     let delta = new.total_bytes as i64 - before as i64;
-    if delta.unsigned_abs() < min {
-        return;
-    }
+    // Recurse into every child even when this folder's net change is small: a
+    // child can grow while a sibling shrinks, leaving the parent's delta ~0.
     let mut explained = false;
     for c in &new.children {
         let oc = old.and_then(|o| {
@@ -781,7 +824,7 @@ fn diff_rec(old: Option<&DirNode>, new: &DirNode, prefix: &str, min: u64, out: &
             }
         }
     }
-    if !explained {
+    if delta.unsigned_abs() >= min && !explained {
         out.push(Change {
             path,
             before,
@@ -1041,6 +1084,31 @@ mod tests {
         // Root can still read it; an unprivileged user records an error.
         assert!(t.stats.errors == 0 || t.root.find("locked").is_some());
         std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn diff_reports_children_when_the_parent_delta_is_zero() {
+        let d = tmpdir("diffoff");
+        std::fs::create_dir_all(d.join("data/a")).unwrap();
+        std::fs::create_dir_all(d.join("data/b")).unwrap();
+        write(&d.join("data/a/big"), 2 << 20);
+        write(&d.join("data/b/big"), 2 << 20);
+        let before = walk(d.to_str().unwrap(), 2).unwrap();
+        write(&d.join("data/a/big"), 4 << 20);
+        std::fs::remove_file(d.join("data/b/big")).unwrap();
+        let after = walk(d.to_str().unwrap(), 2).unwrap();
+        let ch = diff(&before.root, &after.root, 256 * 1024);
+        assert!(
+            ch.iter()
+                .any(|c| c.path.ends_with("data/a") && c.delta() > 0),
+            "the growing folder must be found even though its sibling shrank: {ch:?}"
+        );
+        assert!(
+            ch.iter()
+                .any(|c| c.path.ends_with("data/b") && c.delta() < 0),
+            "the shrinking folder must be found: {ch:?}"
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

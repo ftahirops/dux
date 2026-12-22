@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -99,12 +99,12 @@ pub fn deleted_open() -> Result<Vec<DeletedOpen>> {
             let clean = s.strip_suffix(" (deleted)").unwrap_or(&s).to_string();
             // report ALLOCATED disk (blocks*512), not apparent size — a sparse
             // deleted file doesn't pin its apparent size on disk.
-            let size = crate::util::allocated_bytes(&meta).with_context(|| {
-                format!(
-                    "reading allocated size for deleted fd {}",
-                    fd.path().display()
-                )
-            })?;
+            // One fd on a stale/unresponsive mount must not abort the whole
+            // scan; skip entries whose size cannot be read.
+            let size = match crate::util::allocated_bytes(&meta) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
             seen.entry((pid, dev, ino)).or_insert(DeletedOpen {
                 pid,
                 process: process.clone(),

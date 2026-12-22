@@ -164,6 +164,32 @@ Security, database, mail and kernel logs are protected. dux never touches a
 never-touch path, never crosses into another filesystem, and never follows a
 symlink while deleting.
 
+### Cleaner registry, explanations and local rules (preview-first)
+
+```
+dux cleaners list [--json]                        # 35 built-ins + local rules, status/reasons, auto=false
+dux cleaners validate [--json]                    # strict schema and trust checks, non-zero on error
+dux fix --explain builtin.cargo-downloads [--details] [--offset N] [--limit M] [--json]
+dux cleaners apply ID                             # preview only; never mutates
+dux cleaners apply builtin.cargo-downloads --yes  # built-ins only: fresh /proc + lock + identity checks
+dux cleaners apply local.app-cache --confirm "/var/cache/myapp/sub"   # local: typed exact target path
+```
+
+All new cleaner rules have `auto = false` and `auto_eligible = false` and are
+never picked up by automatic cleanup. Local administrator rules live in
+`/etc/dux/cleaners.d/*.toml` (root-owned, non-group/world-writable; any trust
+or schema error rejects the whole local set closed). Their cache roots come
+from `[cleaners] roots = ["id=/abs/path"]` in `dux.toml` and must be root-owned
+non-writable directories. Local rules never run with `--yes` or bulk flags:
+they require the exact target path typed via `--confirm` or `--interactive`
+on a terminal, a fresh definition fingerprint match and fresh `/proc` and
+lock probes. Set `[cleaners] enabled = false` to roll back to legacy rules
+immediately, or `[cleaners] migrate = ["builtin.cargo-downloads"]` to opt that
+single reviewed rule into legacy `dux fix` (it replaces, never duplicates, the
+legacy cargo download rule). Report-only package/container previews (APT
+autoremove, Pacman, DNF obsolete/archives, Zypper archives, APT lists,
+container runtime summaries) never execute commands and print operator hints.
+
 ### Automatic cleanup
 
 Automatic cleanup is off by default and never turned on by an install or
@@ -188,6 +214,7 @@ emptied stay watched; if one grows back fast, dux alerts and names the writer.
 3. **Usage by group**: Docker, Projects, Services, Logs.
 4. **Cleanup**: everything cleanable, folded by category (Enter opens one,
    Space picks, F9 applies after a confirmation that shows every warning).
+   Press `e` or `F8` for read-only cleaner explanations (Esc back; never applies).
 5. **History**: every action dux took.
 
 The key bar is htop-style (F1 help, F5 rescan, F10 quit) and clickable. Mouse
@@ -201,7 +228,7 @@ dux web --listen 127.0.0.1:8099        # prints the URL with its access token
 
 - **Dashboard:** the same five views, read-only, refreshed every 5 minutes.
 - **API:** `/api/v1/disks`, `folders`, `biggest`, `logs`, `docker`,
-  `projects`, `fixes`, `activity`, `history`, `history/folders` and `health`.
+  `projects`, `fixes`, `cleaners` (summary only), `activity`, `history`, `history/folders` and `health`.
   Each returns the same JSON as the matching CLI `--json`; see
   `/usr/share/doc/dux/openapi.yaml`.
 - **Metrics:** `/metrics` in Prometheus format: per-mount size, used, free,

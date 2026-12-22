@@ -6,7 +6,8 @@
 //!   token: `?token=` for page loads, `X-Dux-Token` or `Authorization:
 //!   Bearer` for API calls and /metrics.
 //! - `/api/v1/...` (API-3/4): disks, folders, biggest, logs, docker,
-//!   projects, fixes, history, history/folders, health; each is built by the
+//!   projects, fixes, cleaners (summary only), history, history/folders,
+//!   health; each is built by the
 //!   same code as the matching CLI `--json` output.
 //! - `/metrics` (API-5/8): Prometheus text.
 //! - Data is gathered on start, every `refresh` seconds (default 5 min) and
@@ -28,6 +29,8 @@ pub struct Server {
     state: Mutex<Option<Arc<Gathered>>>,
     walking: AtomicBool,
     progress: Arc<AtomicU64>,
+    /// Last time a full regather was started, to rate-limit /api/refresh.
+    last_refresh: Mutex<Option<std::time::Instant>>,
     /// Live I/O for the Activity view, sampled at most once a second.
     live: Mutex<(crate::live::Sampler, Option<std::time::Instant>, Value)>,
 }
@@ -72,6 +75,25 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// Accept only an IP literal or localhost as the Host header. This blocks
+/// DNS-rebinding, where an attacker's domain resolves to 127.0.0.1 and the
+/// browser then treats dux as same-origin.
+fn host_ok(headers: &[(String, String)]) -> bool {
+    let Some((_, h)) = headers.iter().find(|(k, _)| k == "host") else {
+        return true;
+    };
+    let h = h.trim();
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.rsplit_once(':').map_or(h, |(n, _)| n)
+    };
+    name == "localhost"
+        || name.starts_with("127.")
+        || name == "::1"
+        || name.parse::<std::net::IpAddr>().is_ok()
+}
+
 impl Server {
     pub fn new(root: String, token: String, refresh_secs: u64) -> Arc<Server> {
         Arc::new(Server {
@@ -81,6 +103,7 @@ impl Server {
             state: Mutex::new(None),
             walking: AtomicBool::new(false),
             progress: Arc::new(AtomicU64::new(0)),
+            last_refresh: Mutex::new(None),
             live: Mutex::new((crate::live::Sampler::default(), None, Value::Null)),
         })
     }
@@ -115,7 +138,7 @@ impl Server {
             let _done = Done(&me.walking);
             me.progress.store(0, Ordering::Relaxed);
             let g = gather::gather(&me.root, 2, Some(me.progress.clone()));
-            gather::save_cache(&me.root, &g);
+            // Read-only: do not overwrite the terminal UI's cache.
             *me.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(g));
@@ -291,6 +314,15 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream) {
         respond(&mut s, "204 No Content", "text/plain", b"");
         return;
     }
+    if !host_ok(&req.headers) {
+        respond(
+            &mut s,
+            "400 Bad Request",
+            "text/plain",
+            b"dux web: unexpected Host header\n",
+        );
+        return;
+    }
     let header_token = req
         .headers
         .iter()
@@ -364,8 +396,25 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream) {
             api_json(&mut s, json!({"path": p, "children": kids}));
         }
         ("POST", "/api/refresh") if header_token.is_some() => {
+            let mut last = srv
+                .last_refresh
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = std::time::Instant::now();
+            if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(10)) {
+                drop(last);
+                respond(
+                    &mut s,
+                    "429 Too Many Requests",
+                    "text/plain",
+                    b"dux web: refresh is rate-limited\n",
+                );
+                return;
+            }
+            *last = Some(now);
+            drop(last);
             srv.regather();
-            api_json(&mut s, json!({"ok": true}));
+            api_json(&mut s, json!({"ok": true}))
         }
         ("GET", "/api/history") => {
             let rows: Vec<Value> = crate::ui::views::load_history()
@@ -436,12 +485,12 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream) {
             api_json(&mut s, v);
         }
         ("GET", "/metrics") => {
-            let dir = crate::sentinel::Settings::default().snapshot_dir;
+            let dir = crate::sentinel::configured_snapshot_dir();
             let t = crate::api::metrics_text(&gather::disks(), &dir, crate::util::now_secs());
             respond(&mut s, "200 OK", "text/plain; version=0.0.4", t.as_bytes());
         }
         ("GET", p) if p.starts_with("/api/v1/") => {
-            let dir = crate::sentinel::Settings::default().snapshot_dir;
+            let dir = crate::sentinel::configured_snapshot_dir();
             let now = crate::util::now_secs();
             let name = &p["/api/v1/".len()..];
             let g = srv.snapshot();
@@ -478,6 +527,7 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream) {
                 ("docker", Some(g)) => g.docker.as_ref().map(crate::api::docker_json),
                 ("projects", Some(g)) => Some(crate::api::projects_json(&g.projects, &g.apps)),
                 ("fixes", Some(g)) => Some(crate::api::fixes_json(&g.fixes)),
+                ("cleaners", _) => Some(crate::api::cleaners_json()),
                 (_, None)
                     if ["folders", "biggest", "logs", "docker", "projects", "fixes"]
                         .contains(&name) =>
@@ -729,19 +779,32 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let s2 = srv.clone();
         std::thread::spawn(move || {
-            for c in l.incoming().flatten().take(10) {
+            for c in l.incoming().flatten().take(13) {
                 handle(&s2, c);
             }
         });
         let get = |path: &str, hdr: &str| {
             let mut c = TcpStream::connect(addr).unwrap();
-            write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\n{hdr}\r\n").unwrap();
+            write!(c, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n").unwrap();
             let mut out = String::new();
             c.read_to_string(&mut out).unwrap();
             out
         };
         assert!(get("/api/state", "").starts_with("HTTP/1.1 401"));
         assert!(get("/api/state?token=wrong", "").starts_with("HTTP/1.1 401"));
+        // DNS rebinding: a non-IP, non-localhost Host is refused even with
+        // a valid token.
+        {
+            let mut c = TcpStream::connect(addr).unwrap();
+            write!(
+                c,
+                "GET /api/state?token=t0ken HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+            )
+            .unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+        }
         let ok = get("/api/state", "X-Dux-Token: t0ken\r\n");
         assert!(
             ok.starts_with("HTTP/1.1 200")
@@ -756,6 +819,14 @@ mod tests {
             disks.starts_with("HTTP/1.1 200") && disks.contains("\"inode_pct\""),
             "{disks}"
         );
+        assert!(get("/api/v1/cleaners", "").starts_with("HTTP/1.1 401"));
+        let cl = get("/api/v1/cleaners", "X-Dux-Token: t0ken\r\n");
+        assert!(
+            cl.starts_with("HTTP/1.1 200")
+                && cl.contains("dux.cleaners/1")
+                && !cl.contains("\"target\""),
+            "{cl}"
+        );
         let m = get("/metrics", "Authorization: Bearer t0ken\r\n");
         assert!(
             m.starts_with("HTTP/1.1 200") && m.contains("# TYPE dux_disk_used_bytes gauge"),
@@ -767,7 +838,7 @@ mod tests {
         // Read-only: what used to apply fixes is gone.
         let post = |path: &str| {
             let mut c = TcpStream::connect(addr).unwrap();
-            write!(c, "POST {path} HTTP/1.1\r\nHost: x\r\nX-Dux-Token: t0ken\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Dux-Token: t0ken\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
             let mut out = String::new();
             c.read_to_string(&mut out).unwrap();
             out

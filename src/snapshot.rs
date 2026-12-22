@@ -110,11 +110,24 @@ fn dec_node(r: &mut Reader, depth: usize, v2: bool) -> Result<DirNode> {
     for _ in 0..kids {
         n.children.push(dec_node(r, depth + 1, v2)?);
     }
-    // Totals are derived, so they are recomputed rather than stored.
+    // Totals are derived, so they are recomputed rather than stored. Use
+    // saturating math: a corrupt snapshot must be rejected, never wrap or
+    // panic the decoder.
     let own_apparent = n.total_apparent;
-    n.total_bytes = n.own_bytes + n.children.iter().map(|c| c.total_bytes).sum::<u64>();
-    n.total_apparent = own_apparent + n.children.iter().map(|c| c.total_apparent).sum::<u64>();
-    n.total_entries = 1 + n.own_files + n.children.iter().map(|c| c.total_entries).sum::<u64>();
+    n.total_bytes = n
+        .children
+        .iter()
+        .fold(n.own_bytes, |a, c| a.saturating_add(c.total_bytes));
+    n.total_apparent = n
+        .children
+        .iter()
+        .fold(own_apparent, |a, c| a.saturating_add(c.total_apparent));
+    n.total_entries = n
+        .children
+        .iter()
+        .fold(1u64.saturating_add(n.own_files), |a, c| {
+            a.saturating_add(c.total_entries)
+        });
     n.newest_change = n
         .children
         .iter()
@@ -430,7 +443,7 @@ mod tests {
                 seconds: 1.25,
                 ..WalkStats::default()
             },
-            started_at: 1_795_000_100,
+            started_at: crate::util::now_secs(),
         }
     }
 

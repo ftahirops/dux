@@ -70,6 +70,8 @@ or `rpm -e` removes `/etc/dux` and `/var/lib/dux` entirely.
 | `/etc/dux/dux.toml` | settings (mode 600), applied live, no restart |
 | `/etc/dux/notify.conf` | old 0.x alert settings, still read; `dux.toml` wins |
 | `/etc/dux/never-touch` | paths dux never changes, one per line |
+| `/etc/dux/cleaners.d/*.toml` | local cleaner rules, read-only by `dux cleaners` (root-owned, non-writable, `O_NOFOLLOW` trust checks; entire local set ignored if any file fails trust/validation) |
+| `/etc/dux/cleaner-protect-packages` | optional extra package names excluded from APT autoremove preview |
 | `/etc/dux/disable-actions` | present = every change refused (`dux actions off`) |
 | `/var/lib/dux/sentinel/<mount>.snap`, `.prev.snap` | the last two folder-size snapshots of each disk |
 | `/var/lib/dux/sentinel/history.jsonl` | one line per snapshot: total, entries, top folders |
@@ -176,6 +178,16 @@ The numbers are positions in the list as printed in that run. A platform
 should not store them across runs.
 
 ---
+
+### Cleaner registry commands (BUILT, read-only by default)
+
+- `dux cleaners list [--json]`: definition/instance status and reasons (`dux.cleaners/1` in JSON). 35 built-in definitions cover Cargo/npm/pip/Yarn/pnpm(report-only)/Bun/Next-SWC/Poetry/uv/Conda/Gradle/Maven caches, Cargo sources (report-only), Go build cache native preview, APT autoclean/autoremove/lists, Pacman (`paccache -d -k 2` verified grammar, report-only), DNF cache/obsolete (report-only), Zypper archive-only (report-only), Composer, GitHub Actions/GitLab Runner/Jenkins workspaces (credential, lease and 7-day idle checks), Nginx/Apache configured proxy caches, Docker/Podman/BuildKit/containerd runtime API summaries (report-only), Terraform plugin cache (report-only), Ansible tmp, Pulumi plugins and Hugging Face unreferenced blobs/stale incomplete downloads. New cleaners are never emitted by `auto` (`auto_eligible` is always `false`) and only enter legacy `dux fix` if explicitly opted in via `[cleaners] migrate` (reviewed allowlist: `builtin.cargo-downloads`, replacing legacy suggestion via `Action::RemoveFiles`, never both).
+- TUI: in view 4 (Cleanup) press `e` or `F8` for the read-only cleaner explanation view (background load, Esc back; never picks or applies).
+- Prometheus `/metrics`: adds `dux_cleaner_plans`, `dux_cleaner_eligible_bytes`, `dux_cleaner_blocked_files` with only `category` and `reason` labels (closed domains).
+- `dux fix --explain ID --json` adds `fingerprint`, `observed_at`, `coverage` (and `uid` per detail row) to explain rows; summary rows keep the exact 13 C10 fields.
+- `dux cleaners validate [--json]`: validates built-ins, `[cleaners] roots` and local rule trust/schema; exits `1` on any error (text prints file/field errors; `--json` returns `{ok, builtins_count, local_count, errors}`).
+- `dux fix --explain ID [--details] [--offset N] [--limit M] [--json]`: read-only per-instance plan; rejects `--fix`, `--select`, `--apply-*`, `--dry-run` (exit `2`) and unknown IDs (exit `1`); `--limit` range `1..=1000` (default 100). With `--details`, `files` rows are sorted by allocated bytes descending then native path bytes, with `files_total` and `files_omitted`. Report-only APT autoremove includes `packages` (`[{name, version}]`) only in local explain output, and screens out essential/required, protected and all kernel packages.
+- `dux cleaners apply ID [--owner-uid U] [--path P] [--yes | --confirm TARGET | --interactive] [--json]`: without those flags always previews only (built-in and local rules; exit 0). `--yes` applies one explicit eligible built-in non-report-only plan only (local rules refused). Local rules require exact target-path typed confirmation (`--confirm TARGET` or `--interactive` on a TTY), never run in bulk, and always require a fresh snapshot fingerprint/revision match (`scope_changed` refusal if edited/removed since preview). Execution re-checks `/proc` and locks every ≤64 files and `(dev, ino, mtime, size)`/`nlink == 1` per file; native APT autoclean runs `apt-get -o Debug::NoLocking=0 -y autoclean` only after fresh simulation package-set parity. Report-only previews are always refused for execution (`policy_denied`). Cross-process `flock` on `/run/lock/dux-cleaner.lock` (never unlinked) plus an in-process mutex serialize cleaner runs. Action brake (`/etc/dux/disable-actions`) marks previews `disabled`/`policy_denied` and stops batches. Every attempt/refusal/revocation writes a summary `cleaner_apply` audit record to `/var/log/dux/actions.log` (no file contents/paths).
 
 ## 4. JSON documents (BUILT)
 
@@ -286,6 +298,7 @@ refused).
 | `/api/v1/history` | `{file, rows: [{t, what, bytes, ok, note}]}` (actions dux took) |
 | `/api/v1/history/folders?days=D` | `[{mount, t, bytes, entries, walk_s, top: [[path, bytes]]}]` (snapshot history, 1–365 days) |
 | `/api/v1/activity` | the same as `dux io --json` |
+| `/api/v1/cleaners` | `dux.cleaners/1` cleaner summary (`schema`, `observed_at`, `items` with id/revision/origin/owner_uid/status/reason/safety/bytes/files/estimate/`auto_eligible: false`); token required; summary only — never target paths, usernames or package lists; cached up to 30 s |
 
 ---
 
@@ -448,6 +461,7 @@ default.
 | `[attribution]` | `enabled` true, `every` 1h, `min_gap` 10m, `trigger` 1G, `threads` 2, `snapshot_dir` /var/lib/dux/sentinel |
 | `[auto]` | `enabled` false, `start_pct` 90, `stop_pct` 0, `folders` [], `journal`, `rotated_logs`, `truncate_logs`, `build_caches`, `docker_images`, `docker_volumes` (all false) |
 | `[ui]` | `refresh` 5s |
+| `[cleaners]` | `roots` (`[]`, list of `"id=/abs/path"` approved cache roots for `local.` rules; parsed as TOML array strings, never split on commas), `enabled` (`true`, master switch; `false` disables new cleaner planning, migrations and local execution and restores legacy `dux fix` rules), `migrate` (`[]`, reviewed legacy IDs to migrate; only `builtin.cargo-downloads` on reviewed allowlist) |
 | `[programs]` | `curl`, `wall` |
 
 A mistake in the file is reported in the system log with its line, and the

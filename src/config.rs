@@ -526,6 +526,31 @@ pub const SETTINGS: &[Setting] = &[
         "wall",
         "wall used for broadcasts",
     ),
+    // [cleaners]
+    s(
+        "cleaners",
+        "roots",
+        "DUX_CLEANER_ROOTS",
+        List,
+        "",
+        "Approved exact cache roots for local cleaner rules as \"id=/abs/path\"",
+    ),
+    s(
+        "cleaners",
+        "enabled",
+        "DUX_CLEANERS_ENABLED",
+        Bool,
+        "true",
+        "Enable new cleaner planning, local rules and opt-in migrations (false rolls back to legacy fix rules only)",
+    ),
+    s(
+        "cleaners",
+        "migrate",
+        "DUX_CLEANER_MIGRATE",
+        List,
+        "",
+        "Reviewed legacy rule IDs migrated to cleaner providers (only builtin.cargo-downloads reviewed; never emitted twice)",
+    ),
 ];
 
 /// Where a value came from, for error messages.
@@ -600,10 +625,11 @@ pub fn load(path: &Path) -> Result<Loaded> {
     }
     // Both files are watched, present or not, so creating one is noticed.
     l.files.push(legacy.clone());
+    check_secret_perms(&legacy, &l)?;
     if is_toml {
         if let Some(text) = read_optional(path)? {
             parse_toml(&text, path, &mut l)?;
-            warn_if_readable(path, &l);
+            check_secret_perms(path, &l)?;
         }
         l.files.push(path.to_path_buf());
     }
@@ -630,21 +656,41 @@ fn read_optional(p: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Secrets in a file others can read: say so in the system log.
-fn warn_if_readable(p: &Path, l: &Loaded) {
+/// Refuse to load a file that holds secrets but is readable/writable by
+/// group or others. `DUX_ALLOW_LAX_SECRETS=1` downgrades this to a warning
+/// for admins who accept the risk.
+fn check_secret_perms(p: &Path, l: &Loaded) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let has_secret = SETTINGS
-        .iter()
-        .any(|s| s.kind == Secret && l.raw.get(s.env).is_some_and(|v| !v.is_empty()));
-    if let Ok(m) = std::fs::metadata(p) {
-        if has_secret && m.permissions().mode() & 0o044 != 0 {
+    let has_secret = SETTINGS.iter().any(|s| {
+        s.kind == Secret
+            && l.raw.get(s.env).is_some_and(|v| !v.is_empty())
+            && l.origin.get(s.env).is_some_and(|o| o.file.as_path() == p)
+    });
+    if !has_secret {
+        return Ok(());
+    }
+    let Ok(m) = std::fs::metadata(p) else {
+        return Ok(());
+    };
+    let mode = m.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        if std::env::var_os("DUX_ALLOW_LAX_SECRETS").is_some() {
             tracing::warn!(
-                "{} holds secrets but others can read it; run: chmod 600 {}",
+                "{} holds secrets but its mode is {:o}; run: chmod 600 {}",
                 p.display(),
+                mode,
                 p.display()
             );
+            return Ok(());
         }
+        anyhow::bail!(
+            "{} holds secrets but group/others can access it (mode {:o}); run: chmod 600 {} (or set DUX_ALLOW_LAX_SECRETS=1)",
+            p.display(),
+            mode,
+            p.display()
+        );
     }
+    Ok(())
 }
 
 /// The line of `key` inside `[section]` (1-based), or of the section header.
@@ -894,12 +940,12 @@ mod tests {
 
     #[test]
     fn toml_overrides_legacy_and_maps_to_dux_keys() {
+        use std::os::unix::fs::PermissionsExt;
         let d = tmp("merge");
-        std::fs::write(
-            d.join("notify.conf"),
-            "DUX_WARN_PCT=70\nDUX_NTFY_URL=https://old\n",
-        )
-        .unwrap();
+        let legacy = d.join("notify.conf");
+        std::fs::write(&legacy, "DUX_WARN_PCT=70\nDUX_NTFY_URL=https://old\n").unwrap();
+        // It holds a secret, so it must be private.
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(
             d.join("dux.toml"),
             "[disk]\nwarn_pct = 80\ncheck_every = 30\nmounts = [\"/\", \"/data\"]\n\n[alerts]\nmail_to = [\"a@x\", \"b@x\"]\n",
@@ -1016,6 +1062,20 @@ mod tests {
         let l = load(&p).unwrap();
         assert_eq!(l.raw["DUX_NTFY_URL"], "https://ntfy.sh/x");
         assert_eq!(l.raw["DUX_WARN_PCT"], "80");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_secret_file_readable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("lax");
+        let p = d.join("dux.toml");
+        std::fs::write(&p, "[alerts]\nntfy_token = \"secret-token\"\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load(&p).unwrap_err().to_string();
+        assert!(err.contains("chmod 600"), "{err}");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load(&p).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

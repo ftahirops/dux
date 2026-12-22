@@ -1,5 +1,81 @@
 # Changelog
 
+## Unreleased (cleaner registry slice, not shipped)
+
+- Provenance-bound auto cleanup (spec CLEANER_SPEC C04): `cleanup::Item` now
+  carries explicit `Provenance` and `auto::kind_of` cross-checks provenance with
+  action shape. Catalog, manual, package and new cleaner rules carry
+  `Unprovenanced` and can never inherit automatic approvals from action shape.
+- Fixed pre-existing time-bomb fixture `snapshot::tests::save_load_and_history`
+  (hardcoded timestamp aged past 30-day history retention; now uses `now_secs`).
+- New `src/cleaners/` modules: strict TOML schema/validator (C06/C07), shared
+  single-pass `/proc` activity probes with owner UID scoping and non-blocking
+  `O_NOFOLLOW` `flock` lock probes (C03), deterministic overlap/accounting and
+  `dux.cleaners/1` preview engine with guarded executor (C04/C05/C10), trusted
+  local rule loader (C07) and locale-pinned APT preview parsers/screening (C08).
+- 35 built-in cleaner definitions parsed at registration by the same strict
+  validator (`auto = false` on every one): initial Cargo/npm/pip and APT
+  autoclean (manual, `apt-get -o Debug::NoLocking=0 -y autoclean` with fresh
+  simulation parity) and APT autoremove (report-only), plus T19–T28 providers:
+  Pacman `paccache -d -k 2` report-only (verified against real pacman-contrib
+  1.13.1 `-vv --nocolor` output including footer count check and keep-≥2
+  version verification), Yarn, pnpm store (report-only), Bun, Next.js user SWC
+  cache (project `.next/cache` excluded), Poetry (excludes virtualenvs), uv,
+  Conda archives, Cargo sources (report-only), Go build cache (`go clean -n -cache`
+  checked native preview, report-only apply), Gradle (daemon/lock checks),
+  Maven (preserves `maven-metadata-local.xml` local installs, CAUTION),
+  DNF cache archives (report-only, 16 MiB), DNF obsolete packages (cache-only
+  fixed argv, strict grammar, core/kernel package refusal, report-only),
+  Zypper archive-only cache (`/var/cache/zypp/packages` `*.rpm` only, report-only),
+  APT package lists (report-only, offline impact warning), Composer (excludes
+  VCS clones), GitHub Actions / GitLab Runner / Jenkins workspaces (lease,
+  7-day whole-tree idle and credential preservation), Nginx/Apache configured
+  proxy caches (never touch web roots), Docker/Podman/BuildKit/containerd
+  runtime API summaries (report-only, never traverse internal stores),
+  Terraform plugin cache (report-only, state/secrets guard), Ansible tmp,
+  Pulumi plugins (stacks state excluded) and Hugging Face unreferenced blobs
+  and stale `.incomplete` downloads (snapshot symlink refs retained).
+- Newest-N series retention before age/byte filters with deterministic mtime
+  tie-break (native filename bytes descending), mtime-only age (never atime),
+  checked block/byte arithmetic and `FileItem.uid` recorded in plans.
+- `dux cleaners apply` now previews built-in and local rules and executes with
+  per-instance typed confirmation for local rules (`--confirm <exact target>`
+  or `--interactive` TTY prompt; `--yes` refused for local rules). Fresh
+  snapshot SHA-256 policy fingerprint/revision check revokes stale selections;
+  cross-process `/run/lock/dux-cleaner.lock` advisory lock (never unlinked) plus
+  in-process mutex; `cleaner_apply` summary audit entries (never file contents
+  or paths). `cleanup::audit` writes each line in one `write_all` call to stop
+  interleaved audit lines.
+- TUI view 4 (Cleanup): `e` or `F8` opens a read-only cleaner explanation view
+  (background-loaded, Esc back, ignores all apply/pick keys). Golden tests pin
+  legacy `dux fix`, UI totals, `dux.analyze/1` and `/api/v1/fixes` data contracts.
+- `prometheus_cleaner_metrics` on `/metrics` exposes cleaner gauges labeled
+  only by closed-domain `category` and `reason`.
+- New `[cleaners]` `dux.toml` settings: `roots` (local approved roots),
+  `enabled` (rollback switch, default `true`) and `migrate` (reviewed opt-in
+  migration allowlist; `builtin.cargo-downloads` only, replacing legacy rule
+  via new `Action::RemoveFiles` so old and new never emit together).
+- Legacy CI hardening: removed contradictory `/_work/_temp` inclusion in
+  `ci_dir` and skipped CI folder suggestions that hold job lease locks or
+  contain credential files; local validator enforces `category = "tool_caches"`
+  and `scope = "approved_cache"`; `protect::command_scope` skips `-o` option
+  values for apt/apt-get; fixed musl static build portability and pre-existing
+  `snapshot` test time bomb; OpenAPI documents `GET /api/v1/cleaners`.
+
+- Qualification evidence (2026-12-22, details in `docs/CLEANER_IMPLEMENTATION_PLAN.md` §8):
+  host `cargo test` 248 passed / 0 failed / 4 ignored; clippy `-D warnings` clean
+  on gnu and musl targets. Full unit test binary (247 passed, 0 failed) and
+  11/11 real-process/flock scenarios passed inside disposable Fedora 43,
+  openSUSE 15.6 and Debian 12 KVM VMs with zero package DB or apt-list changes;
+  live `paccache` verified on Arch (`pacman-contrib` 1.13.1); live Docker
+  `system df` runtime previews verified on daemon; fixed real DNF5 `gpg-pubkey.(none)`
+  size parsing and missing-size fail-closed handling from Fedora output.
+  T34's 1M-path benchmark ran twice on a dedicated KVM guest with 5 guest cold
+  runs, but warm IQR failed the ≤5% stability gate on this shared hypervisor
+  (9.11% and 40.59% — invalid sample sets per C11), so **T34 stays unchecked**
+  pending rerun on an uncontended benchmark host. T34 redaction/label, rollback
+  and promotion reviews are done. Nothing committed to git.
+
 ## 1.1.0 (2026-11-29)
 
 Spec section 4.8 (owner decision 2026-11-29).

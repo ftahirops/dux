@@ -6,6 +6,7 @@
 
 use crate::cleanup::{Action, Item};
 use crate::fix::{suggestion, Safety, Suggestion};
+use crate::util::CommandExt;
 use crate::walker::{DirNode, FoundFile, Tree};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -362,6 +363,7 @@ fn remove(
         level: 4,
         what: format!("remove {path}"),
         action: Action::Remove { path: path.into() },
+        provenance: crate::cleanup::Provenance::Unprovenanced,
         frees: bytes,
     };
     suggestion(s, item.what.clone(), why, undo, bytes, Some(item), None).with_category(cat)
@@ -379,6 +381,7 @@ fn remove_dir(
         level: 4,
         what: format!("remove {path}"),
         action: Action::RemoveTree { path: path.into() },
+        provenance: crate::cleanup::Provenance::Unprovenanced,
         frees: bytes,
     };
     suggestion(s, item.what.clone(), why, undo, bytes, Some(item), None).with_category(cat)
@@ -473,6 +476,12 @@ fn tool_dir(p: &str) -> Option<(&'static str, Safety)> {
         .map(|(_, l, s)| (*l, *s))
 }
 
+/// Public read-only predicate of the legacy cargo download cache rule, used
+/// by cleaner shadow-parity tests so comparisons use the exact legacy scope.
+pub(crate) fn is_legacy_cargo_download_cache(p: &str) -> bool {
+    tool_dir(p).is_some_and(|(l, _)| l == "cargo download cache")
+}
+
 /// An old browser build of Playwright/Puppeteer/Cypress: a newer one of
 /// the same browser sits beside it.
 fn old_browser_dir(parent: &str, name: &str) -> bool {
@@ -512,8 +521,38 @@ fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
     p(a).cmp(&p(b))
 }
 
-fn ci_dir(path: &Path) -> bool {
-    let p = path.to_string_lossy();
+/// Shallow bounded scan (depth 2, 200 entries) for CI credential files such as
+/// `.env`, private keys, `.npmrc` or `credentials.json`. When present the
+/// workspace is left alone rather than offered for whole-tree deletion (T25).
+fn ci_workspace_has_credentials(dir: &Path) -> bool {
+    let mut budget = 200usize;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if budget == 0 {
+                return true; // too many entries to verify cleanly -> fail safe
+            }
+            budget -= 1;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if crate::cleaners::registry::is_credential_file_name(&name) {
+                return true;
+            }
+            let p = e.path();
+            if depth < 2 && crate::cleaners::providers::is_ci_directory(&p) {
+                if name == ".git" || name == "node_modules" {
+                    continue;
+                }
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn ci_dir(path: &Path) -> bool {
     let parent = path
         .parent()
         .map(|x| x.to_string_lossy().into_owned())
@@ -531,7 +570,7 @@ fn ci_dir(path: &Path) -> bool {
     let gitlab =
         parent.starts_with("/home/gitlab-runner/builds/") && parent.matches('/').count() == 4;
     let jenkins = parent.ends_with("/jenkins/workspace") || parent.ends_with("/.jenkins/workspace");
-    gh || gitlab || jenkins || p.ends_with("/_work/_temp")
+    gh || gitlab || jenkins
 }
 
 // -------------------------------------------------------- folder scanning
@@ -583,7 +622,11 @@ pub fn folder_suggestions(tree: &Tree, now: i64) -> Vec<Suggestion> {
                 ));
                 continue;
             }
-            if ci_dir(Path::new(&p)) && now - c.newest_change >= 7 * DAY {
+            if ci_dir(Path::new(&p))
+                && now - c.newest_change >= 7 * DAY
+                && !crate::cleaners::providers::ci_job_lease_held(Path::new(&p))
+                && !ci_workspace_has_credentials(Path::new(&p))
+            {
                 out.push(remove_dir(CI, Safety::Caution, &p, c.total_bytes, "A CI runner's work folder untouched for 7+ days; the runner checks it out again on the next job.", "The next CI job fetches it again (slower once)."));
                 continue;
             }
@@ -708,6 +751,7 @@ pub fn tool_suggestions(tree: &Tree) -> Vec<Suggestion> {
                     program: "runuser".into(),
                     args: a,
                 },
+                provenance: crate::cleanup::Provenance::Unprovenanced,
                 frees: n.total_bytes,
             };
             out.push(
@@ -766,7 +810,7 @@ impl InUse {
             }
         }
         // systemd units: WorkingDirectory and paths in ExecStart.
-        if let Ok(o) = std::process::Command::new("systemctl")
+        if let Ok(o) = crate::util::command("systemctl")
             .args([
                 "show",
                 "--type=service",
@@ -778,7 +822,7 @@ impl InUse {
                 "*",
             ])
             .stderr(std::process::Stdio::null())
-            .output()
+            .capped_output(std::time::Duration::from_secs(30), 16 << 20)
         {
             for tok in String::from_utf8_lossy(&o.stdout)
                 .split(|c: char| c.is_whitespace() || c == ';' || c == '=')
@@ -804,10 +848,10 @@ impl InUse {
         }
         // Docker bind mounts.
         if docker.is_some() {
-            if let Ok(o) = std::process::Command::new("docker")
+            if let Ok(o) = crate::util::command("docker")
                 .args(["ps", "-aq"])
                 .stderr(std::process::Stdio::null())
-                .output()
+                .capped_output(std::time::Duration::from_secs(30), 16 << 20)
             {
                 let ids: Vec<String> = String::from_utf8_lossy(&o.stdout)
                     .lines()
@@ -821,10 +865,10 @@ impl InUse {
                             .into(),
                     ];
                     a.extend(ids);
-                    if let Ok(o) = std::process::Command::new("docker")
+                    if let Ok(o) = crate::util::command("docker")
                         .args(&a)
                         .stderr(std::process::Stdio::null())
-                        .output()
+                        .capped_output(std::time::Duration::from_secs(30), 16 << 20)
                     {
                         for l in String::from_utf8_lossy(&o.stdout)
                             .lines()
@@ -929,10 +973,10 @@ pub fn tmp_aged(dir: &str, days: i64, now: i64) -> u64 {
 pub fn server_suggestions(now: i64) -> Vec<Suggestion> {
     let mut out = Vec::new();
     // Snap: disabled revisions.
-    if let Ok(o) = std::process::Command::new("snap")
+    if let Ok(o) = crate::util::command("snap")
         .args(["list", "--all"])
         .stderr(std::process::Stdio::null())
-        .output()
+        .capped_output(std::time::Duration::from_secs(30), 16 << 20)
     {
         for l in String::from_utf8_lossy(&o.stdout).lines().skip(1) {
             let f: Vec<&str> = l.split_whitespace().collect();
@@ -948,6 +992,7 @@ pub fn server_suggestions(now: i64) -> Vec<Suggestion> {
                         program: "snap".into(),
                         args: vec!["remove".into(), name.into(), format!("--revision={rev}")],
                     },
+                    provenance: crate::cleanup::Provenance::Unprovenanced,
                     frees: bytes,
                 };
                 out.push(
@@ -974,8 +1019,13 @@ pub fn server_suggestions(now: i64) -> Vec<Suggestion> {
             what: "files in /tmp older than 10 days and in /var/tmp older than 30 days".into(),
             action: Action::Run {
                 program: "systemd-tmpfiles".into(),
-                args: vec!["--clean".into()],
+                args: vec![
+                    "--clean".into(),
+                    "--prefix=/tmp".into(),
+                    "--prefix=/var/tmp".into(),
+                ],
             },
+            provenance: crate::cleanup::Provenance::Unprovenanced,
             frees: tmp_bytes,
         };
         out.push(suggestion(Safety::Caution, item.what.clone(), "Removed by systemd's own age rules; files in use, sockets and service-private folders are kept.", "Not needed: they are temporary.", tmp_bytes, Some(item), None).with_category(SERVER));
@@ -986,10 +1036,10 @@ pub fn server_suggestions(now: i64) -> Vec<Suggestion> {
 /// Old kernels (Debian/Ubuntu): every installed linux-image except the
 /// running one and the newest other one.
 fn old_kernels() -> Vec<Suggestion> {
-    let Ok(o) = std::process::Command::new("dpkg-query")
+    let Ok(o) = crate::util::command("dpkg-query")
         .args(["-W", "-f", "${Package} ${Status}\n", "linux-image-[0-9]*"])
         .stderr(std::process::Stdio::null())
-        .output()
+        .capped_output(std::time::Duration::from_secs(30), 16 << 20)
     else {
         return Vec::new();
     };
@@ -1037,6 +1087,7 @@ fn old_kernels() -> Vec<Suggestion> {
                     format!("linux-modules-{ver}"),
                 ],
             },
+            provenance: crate::cleanup::Provenance::Unprovenanced,
             frees: bytes,
         };
         out.push(suggestion(Safety::Caution, item.what.clone(), &format!("Not running (running: {running}); the newest other kernel is kept as a fallback."), "Reinstall it with apt if needed.", bytes, Some(item), None).with_category(SERVER));
@@ -1262,7 +1313,7 @@ mod tests {
             mtime: now - age * DAY,
             uid,
             dev: 0,
-            ino: age as u64 + uid as u64,
+            ino: age.unsigned_abs() + uid as u64,
         };
         // Someone else plants a "newer" dump beside a user's only dump.
         let found = vec![
@@ -1312,6 +1363,188 @@ mod tests {
         assert!(old_browser_dir(&p, "chromium-1208"));
         assert!(!old_browser_dir(&p, "chromium-1223"));
         assert!(!old_browser_dir(&p, "firefox-1490"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn cms_all_five_frameworks_preserve_sessions_uploads_backups_and_db_files() {
+        let d = std::env::temp_dir().join(format!("dux-cms-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+
+        // WordPress.
+        let wp = d.join("wp");
+        std::fs::create_dir_all(wp.join("wp-content/cache")).unwrap();
+        std::fs::write(wp.join("wp-config.php"), b"<?php").unwrap();
+        assert!(cms_cache_dir(
+            &wp.join("wp-content/cache").to_string_lossy()
+        ));
+        assert!(cms_cache_dir(
+            &wp.join("wp-content/upgrade").to_string_lossy()
+        ));
+        for sub in [
+            "wp-content/uploads",
+            "wp-content/uploads/2026/12",
+            "wp-content/plugins",
+            "wp-content/themes",
+            "wp-content/backups",
+            "wp-config.php.bak",
+            "wp-includes",
+        ] {
+            let p = wp.join(sub);
+            if !p.exists() {
+                std::fs::create_dir_all(&p).unwrap();
+            }
+            assert!(
+                !cms_cache_dir(&p.to_string_lossy()),
+                "WordPress preserved path {sub}"
+            );
+        }
+
+        // Laravel.
+        let lv = d.join("laravel");
+        std::fs::create_dir_all(&lv).unwrap();
+        std::fs::write(lv.join("artisan"), b"#!/usr/bin/env php").unwrap();
+        assert!(cms_cache_dir(
+            &lv.join("storage/framework/cache/data").to_string_lossy()
+        ));
+        assert!(cms_cache_dir(
+            &lv.join("storage/framework/views").to_string_lossy()
+        ));
+        for sub in [
+            "storage/framework/sessions",
+            "storage/framework/testing",
+            "storage/app",
+            "storage/app/public",
+            "storage/logs",
+            "bootstrap/cache",
+            "vendor",
+            "config",
+        ] {
+            assert!(
+                !cms_cache_dir(&lv.join(sub).to_string_lossy()),
+                "Laravel preserved path {sub}"
+            );
+        }
+
+        // Symfony (bin/console).
+        let sf = d.join("symfony");
+        std::fs::create_dir_all(sf.join("bin")).unwrap();
+        std::fs::write(sf.join("bin/console"), b"#!/usr/bin/env php").unwrap();
+        assert!(cms_cache_dir(&sf.join("var/cache").to_string_lossy()));
+        for sub in [
+            "var/sessions",
+            "var/log",
+            "var/cache-extra",
+            "vendor",
+            "public/uploads",
+            ".env",
+        ] {
+            assert!(
+                !cms_cache_dir(&sf.join(sub).to_string_lossy()),
+                "Symfony preserved path {sub}"
+            );
+        }
+
+        // Magento (bin/magento).
+        let mg = d.join("magento");
+        std::fs::create_dir_all(mg.join("bin")).unwrap();
+        std::fs::write(mg.join("bin/magento"), b"#!/usr/bin/env php").unwrap();
+        assert!(cms_cache_dir(&mg.join("var/page_cache").to_string_lossy()));
+        assert!(cms_cache_dir(
+            &mg.join("var/view_preprocessed").to_string_lossy()
+        ));
+        assert!(cms_cache_dir(&mg.join("var/cache").to_string_lossy()));
+        for sub in [
+            "var/session",
+            "var/sessions",
+            "var/backups",
+            "var/log",
+            "pub/media",
+            "media",
+            "generated",
+            "app/etc",
+        ] {
+            assert!(
+                !cms_cache_dir(&mg.join(sub).to_string_lossy()),
+                "Magento preserved path {sub}"
+            );
+        }
+
+        // Drupal (core dir + sites/<site>/files/{css,js,php}).
+        let dr = d.join("drupal");
+        std::fs::create_dir_all(dr.join("core")).unwrap();
+        assert!(cms_cache_dir(
+            &dr.join("sites/default/files/css").to_string_lossy()
+        ));
+        assert!(cms_cache_dir(
+            &dr.join("sites/default/files/js").to_string_lossy()
+        ));
+        assert!(cms_cache_dir(
+            &dr.join("sites/default/files/php").to_string_lossy()
+        ));
+        for sub in [
+            "sites/default/files",
+            "sites/default/files/private",
+            "sites/default/files/backups",
+            "sites/default/files/uploads",
+            "sites/default/files/css-extra",
+            "sites/default/private",
+            "sites/default",
+            "web/core",
+        ] {
+            assert!(
+                !cms_cache_dir(&dr.join(sub).to_string_lossy()),
+                "Drupal preserved path {sub}"
+            );
+        }
+
+        // Database files inside any cache path are never touched (A6.18).
+        assert!(never("/var/www/site/wp-content/cache/db.sqlite3"));
+        assert!(never(
+            "/srv/app/.m2/repository/a/db.mv.db"
+                .replace(".mv.db", ".db")
+                .as_str()
+        ));
+        assert!(file_rule(b"/var/www/site/wp-content/cache", b"cache.sqlite3").is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn legacy_ci_folder_suggestions_skip_leases_and_credentials() {
+        let d = std::env::temp_dir().join(format!("dux-ci-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let runner = d.join("actions-runner");
+        std::fs::create_dir_all(runner.join("_work")).unwrap();
+        std::fs::write(runner.join(".runner"), b"{}").unwrap();
+        // Build a synthetic DirNode tree via walker on old files.
+        let clean = runner.join("_work/cleanjob");
+        let leased = runner.join("_work/leasedjob");
+        let cred = runner.join("_work/credjob");
+        for j in [&clean, &leased, &cred] {
+            std::fs::create_dir_all(j).unwrap();
+            std::fs::write(j.join("big.cache"), vec![b'x'; 2 << 20]).unwrap();
+        }
+        std::fs::create_dir_all(leased.join(".git")).unwrap();
+        std::fs::write(leased.join(".git/index.lock"), b"").unwrap();
+        std::fs::write(cred.join(".env"), b"SECRET=1").unwrap();
+        let now = crate::util::now_secs() + 30 * DAY;
+        let t = crate::walker::walk(d.to_str().unwrap(), 1).unwrap();
+        let s = folder_suggestions(&t, now);
+        let titles: Vec<&str> = s.iter().map(|x| x.title.as_str()).collect();
+        assert!(
+            titles.iter().any(|t| t.contains("cleanjob")),
+            "clean idle CI workspace suggested: {titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|t| t.contains("leasedjob")),
+            "leased CI workspace skipped: {titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|t| t.contains("credjob")),
+            "credential-bearing CI workspace skipped: {titles:?}"
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

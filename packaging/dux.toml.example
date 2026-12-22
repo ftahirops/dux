@@ -135,3 +135,11 @@
 #curl = "curl"
 # wall used for broadcasts
 #wall = "wall"
+
+[cleaners]
+# Approved exact cache roots for local cleaner rules as "id=/abs/path"
+#roots = []
+# Enable new cleaner planning, local rules and opt-in migrations (false rolls back to legacy fix rules only)
+#enabled = true
+# Reviewed legacy rule IDs migrated to cleaner providers (only builtin.cargo-downloads reviewed; never emitted twice)
+#migrate = []

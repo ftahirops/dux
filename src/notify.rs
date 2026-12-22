@@ -14,7 +14,9 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::OnceLock;
 
 pub const DEFAULT_CONFIG: &str = crate::config::DEFAULT_FILE;
 
@@ -297,14 +299,32 @@ fn header_safe(s: &str) -> String {
         .to_string()
 }
 
+/// Control characters become spaces (newlines/tabs kept) so a path or
+/// container name cannot inject terminal escape sequences.
+fn safe_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn safe_multiline(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// The text people read: title, detail, host.
 pub fn plain_text(a: &Alert) -> String {
-    let mut s = format!("[{}] {}", a.severity.label(), a.title);
+    let mut s = format!("[{}] {}", a.severity.label(), safe_line(&a.title));
     if !a.body.is_empty() {
         s.push('\n');
-        s.push_str(&a.body);
+        s.push_str(&safe_multiline(&a.body));
     }
-    s.push_str(&format!("\nhost: {}", a.host));
+    s.push_str(&format!("\nhost: {}", safe_line(&a.host)));
     s
 }
 
@@ -475,17 +495,24 @@ pub fn email_curl_config(c: &NotifyConfig, message_path: &Path) -> String {
 
 /// Text for `wall`. Short: terminals show it as is.
 pub fn wall_text(a: &Alert) -> String {
-    let mut s = format!("dux {} on {}: {}\n", a.severity.label(), a.host, a.title);
+    let mut s = format!(
+        "dux {} on {}: {}\n",
+        a.severity.label(),
+        safe_line(&a.host),
+        safe_line(&a.title)
+    );
     for line in a.body.lines().take(6) {
         s.push_str("  ");
-        s.push_str(line);
+        s.push_str(&safe_line(line));
         s.push('\n');
     }
     s
 }
 
 fn run_curl(c: &NotifyConfig, config_text: &str) -> Result<()> {
-    let mut child = Command::new(&c.curl_bin)
+    let bin = crate::util::trusted_bin(&c.curl_bin)
+        .with_context(|| format!("{} is not a trusted executable", c.curl_bin.display()))?;
+    let mut child = crate::util::command(&bin.to_string_lossy())
         .args([
             "--silent",
             "--show-error",
@@ -517,7 +544,9 @@ fn run_curl(c: &NotifyConfig, config_text: &str) -> Result<()> {
 }
 
 fn run_wall(c: &NotifyConfig, text: &str) -> Result<()> {
-    let mut child = Command::new(&c.wall_bin)
+    let bin = crate::util::trusted_bin(&c.wall_bin)
+        .with_context(|| format!("{} is not a trusted executable", c.wall_bin.display()))?;
+    let mut child = crate::util::command(&bin.to_string_lossy())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -539,13 +568,31 @@ fn run_wall(c: &NotifyConfig, text: &str) -> Result<()> {
     }
 }
 
+/// A private directory for transient notification files.
+fn private_dir() -> PathBuf {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from("/run/dux");
+    }
+    if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(x).join("dux");
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        return PathBuf::from(h).join(".cache/dux");
+    }
+    std::env::temp_dir().join("dux")
+}
+
 fn send_email(c: &NotifyConfig, a: &Alert, now: i64) -> Result<()> {
-    // The message itself is not secret; write it to a private temp file so
-    // curl's stdin stays free for the config that carries the password.
-    // create_new (O_EXCL) never follows a planted symlink; the nanosecond
-    // suffix and retries stop another user from blocking mail by creating the
-    // file name in advance.
-    let dir = std::env::temp_dir();
+    // The message itself is not secret; write it to a private directory so
+    // an attacker-influenced TMPDIR cannot expose it. create_new (O_EXCL)
+    // never follows a planted symlink.
+    let dir = private_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let (path, mut f) = {
         use std::os::unix::fs::OpenOptionsExt;
         let mut attempt = 0;
@@ -642,14 +689,48 @@ pub fn send(c: &NotifyConfig, a: &Alert, allow_wall: bool, now: i64) -> SendRepo
     r
 }
 
+struct Delivery {
+    c: NotifyConfig,
+    a: Alert,
+    allow_wall: bool,
+    now: i64,
+}
+
+/// One long-lived delivery worker instead of a thread per alert, so a burst
+/// cannot exhaust the process's threads.
+fn delivery_queue() -> &'static SyncSender<Delivery> {
+    static TX: OnceLock<SyncSender<Delivery>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Delivery>(256);
+        let _ = std::thread::Builder::new()
+            .name("dux-notify".into())
+            .spawn(move || {
+                while let Ok(d) = rx.recv() {
+                    let _ = send(&d.c, &d.a, d.allow_wall, d.now);
+                }
+            });
+        tx
+    })
+}
+
 /// Send without blocking the caller; delivery can take up to the timeout per channel.
 pub fn send_async(c: &NotifyConfig, a: Alert, allow_wall: bool, now: i64) {
-    let c = c.clone();
-    let _ = std::thread::Builder::new()
-        .name("dux-notify".into())
-        .spawn(move || {
-            let _ = send(&c, &a, allow_wall, now);
-        });
+    let d = Delivery {
+        c: c.clone(),
+        a,
+        allow_wall,
+        now,
+    };
+    match delivery_queue().try_send(d) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!("notification queue is full; dropping an alert");
+        }
+        Err(TrySendError::Disconnected(d)) => {
+            // Worker could not start: deliver inline rather than lose it.
+            let _ = send(&d.c, &d.a, d.allow_wall, d.now);
+        }
+    }
 }
 
 #[cfg(test)]

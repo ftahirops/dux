@@ -7,10 +7,10 @@
 //! `dux cleanup` and only runs with `--apply`.
 
 use crate::cleanup::{Action, Item};
+use crate::util::CommandExt;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::process::Command;
 
 /// Parse Docker's decimal SI sizes: "31MB", "12.92kB", "1.2GB", "0B", "N/A".
 pub fn parse_si(s: &str) -> u64 {
@@ -173,6 +173,19 @@ pub struct Report {
 }
 
 impl Report {
+    /// Which CLI owns this report's resources: `podman` only when nothing
+    /// came from the Docker store (on a Podman-only host `docker` fails).
+    pub fn primary_runtime(&self) -> &'static str {
+        let docker = self.images.iter().any(|i| i.runtime == "docker")
+            || self.containers.iter().any(|c| c.runtime == "docker")
+            || self.volumes.iter().any(|v| v.runtime == "docker");
+        if docker {
+            "docker"
+        } else {
+            "podman"
+        }
+    }
+
     /// The volume a mount names. Docker shortens long names with "…"; a
     /// shortened name counts only when exactly one volume has that prefix,
     /// so an ambiguous mount is never attributed to a guessed volume.
@@ -204,14 +217,17 @@ impl Report {
 
     pub fn image_of(&self, c: &Container) -> Option<usize> {
         self.images.iter().position(|i| {
-            (!c.image_id.is_empty() && i.id == c.image_id && i.runtime == c.runtime)
-                || i.name == c.image
-                || i.name == format!("{}:latest", c.image)
-                || (!i.id.is_empty()
-                    && (c.image == i.id
-                        || i.id
-                            .trim_start_matches("sha256:")
-                            .starts_with(c.image.trim_start_matches("sha256:"))))
+            // A Docker container never uses a Podman image (same names can
+            // exist in both stores).
+            i.runtime == c.runtime
+                && ((!c.image_id.is_empty() && i.id == c.image_id)
+                    || i.name == c.image
+                    || i.name == format!("{}:latest", c.image)
+                    || (!i.id.is_empty()
+                        && (c.image == i.id
+                            || i.id
+                                .trim_start_matches("sha256:")
+                                .starts_with(c.image.trim_start_matches("sha256:")))))
         })
     }
 
@@ -440,9 +456,9 @@ pub fn parse_df(text: &str) -> Result<Report> {
 }
 
 fn docker(args: &[&str]) -> Result<String> {
-    let out = Command::new("docker")
+    let out = crate::util::command("docker")
         .args(args)
-        .output()
+        .capped_output(std::time::Duration::from_secs(60), 32 << 20)
         .context("running docker (is it installed?)")?;
     anyhow::ensure!(
         out.status.success(),
@@ -497,7 +513,7 @@ pub fn upper_dir(runtime: &str, id: &str) -> Result<String> {
         runtime != "podman",
         "Podman did not report a writable folder"
     );
-    let out = Command::new("ctr")
+    let out = crate::util::command("ctr")
         .args([
             "-n",
             "moby",
@@ -508,7 +524,7 @@ pub fn upper_dir(runtime: &str, id: &str) -> Result<String> {
             "/nonexistent",
             id,
         ])
-        .output()
+        .capped_output(std::time::Duration::from_secs(60), 32 << 20)
         .context("running ctr (containerd image store)")?;
     anyhow::ensure!(
         out.status.success(),
@@ -666,9 +682,9 @@ pub fn parse_podman(ps: &str, images: &str, volumes: &str) -> Result<Report> {
 }
 
 fn podman(args: &[&str]) -> Result<String> {
-    let out = Command::new("podman")
+    let out = crate::util::command("podman")
         .args(args)
-        .output()
+        .capped_output(std::time::Duration::from_secs(60), 32 << 20)
         .context("running podman")?;
     anyhow::ensure!(
         out.status.success(),
@@ -707,6 +723,25 @@ fn collect_podman() -> Result<Report> {
 }
 
 /// Collect the full report from Docker and, when installed, Podman.
+/// Parse a Docker/Go timestamp: RFC3339 (`2024-05-01T12:00:00Z`) or the
+/// `time.Time` String form (`2024-05-01 12:00:00 +0000 UTC`).
+fn parse_docker_time(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Some(t) = crate::util::parse_rfc3339(s) {
+        return Some(t);
+    }
+    let mut parts = s.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let off = match parts.next() {
+        Some(o) if o.len() == 5 && (o.starts_with('+') || o.starts_with('-')) => {
+            format!("{}:{}", &o[..3], &o[3..])
+        }
+        _ => String::new(),
+    };
+    crate::util::parse_rfc3339(&format!("{date}T{time}{off}"))
+}
+
 pub fn collect() -> Result<Report> {
     let docker_report =
         docker(&["system", "df", "-v", "--format", "{{json .}}"]).and_then(|t| parse_df(&t));
@@ -751,24 +786,22 @@ pub fn collect() -> Result<Report> {
             "image".to_string(),
             "inspect".into(),
             "--format".into(),
-            "{{.Id}} {{.Metadata.LastTagTime}} {{.Created}}".into(),
+            "{{.Id}}\t{{.Metadata.LastTagTime}}\t{{.Created}}".into(),
         ];
         a.extend(ids);
         let args: Vec<&str> = a.iter().map(String::as_str).collect();
         if let Ok(t) = docker(&args) {
             for l in t.lines() {
-                let mut f = l.split_whitespace();
-                let (Some(id), Some(d), Some(tm)) = (f.next(), f.next(), f.next()) else {
+                let mut f = l.split('\t');
+                let (Some(id), Some(last), Some(created)) = (f.next(), f.next(), f.next()) else {
                     continue;
                 };
                 let id = id.trim_start_matches("sha256:");
-                // "0001-01-01" means never tagged here: fall back to the build date.
-                let when = crate::util::parse_rfc3339(&format!("{d}T{tm}Z"))
+                // The tag time is zero ("0001-01-01T00:00:00Z") when the
+                // image was never tagged here; fall back to the build date.
+                let when = parse_docker_time(last)
                     .filter(|t| *t > 0)
-                    .or_else(|| {
-                        f.find(|x| x.contains('T'))
-                            .and_then(crate::util::parse_rfc3339)
-                    })
+                    .or_else(|| parse_docker_time(created))
                     .unwrap_or(0);
                 for i in r.images.iter_mut().filter(|i| {
                     let x = i.id.trim_start_matches("sha256:");
@@ -848,8 +881,9 @@ pub fn collect() -> Result<Report> {
 /// volumes are never removed, only listed.
 pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log: u64) -> Vec<Item> {
     let mut items = Vec::new();
+    let prog = r.primary_runtime();
     let run = |args: &[&str]| Action::Run {
-        program: "docker".into(),
+        program: prog.into(),
         args: args.iter().map(|s| s.to_string()).collect(),
     };
     if r.build_cache_reclaimable > 0 {
@@ -858,6 +892,7 @@ pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log:
             what: "Docker build cache older than 7 days".into(),
             action: run(&["builder", "prune", "-f", "--filter", "until=168h"]),
             frees: r.build_cache_reclaimable,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
         });
     }
     let dangling: u64 = r
@@ -872,6 +907,7 @@ pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log:
             what: "dangling (untagged, unused) images".into(),
             action: run(&["image", "prune", "-f"]),
             frees: dangling,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
         });
     }
     for c in &r.containers {
@@ -888,6 +924,7 @@ pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log:
                     keep: 10 << 20,
                 },
                 frees: c.log_bytes.saturating_sub(10 << 20),
+                provenance: crate::cleanup::Provenance::Unprovenanced,
             });
         }
     }
@@ -906,6 +943,7 @@ pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log:
                 what: "unused images that arrived here 30+ days ago".into(),
                 action: run(&["image", "prune", "-a", "-f", "--filter", "until=720h"]),
                 frees: unused,
+                provenance: crate::cleanup::Provenance::Unprovenanced,
             });
         }
     }
@@ -922,6 +960,7 @@ pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log:
                 what: "stopped containers older than 7 days".into(),
                 action: run(&["container", "prune", "-f", "--filter", "until=168h"]),
                 frees: stopped,
+                provenance: crate::cleanup::Provenance::Unprovenanced,
             });
         }
     }
@@ -1115,5 +1154,18 @@ mod tests {
                 .any(|i| format!("{:?}", i.action).contains("volume")),
             "volumes are never removed"
         );
+    }
+
+    #[test]
+    fn docker_times_parse_rfc3339_and_go_string_forms() {
+        let rfc = parse_docker_time("2024-05-01T12:00:00Z").expect("rfc3339");
+        // `time.Time`'s String() form, as `docker inspect --format` prints it.
+        assert_eq!(
+            parse_docker_time("2024-05-01 12:00:00 +0000 UTC"),
+            Some(rfc)
+        );
+        // "Never tagged here" is the zero time; it must be recognised as <=0.
+        assert!(parse_docker_time("0001-01-01T00:00:00Z").is_some_and(|t| t <= 0));
+        assert!(parse_docker_time("0001-01-01 00:00:00 +0000 UTC").is_some_and(|t| t <= 0));
     }
 }
