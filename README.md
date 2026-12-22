@@ -14,6 +14,8 @@ dux logs            every log by owner, size, growth and writer
 dux docker          Docker and Podman: stacks, images, containers, volumes, inside a container
 dux projects        projects and apps: source, build output, caches, git
 dux fix             every cleanup suggestion, rated; pick and apply (--dry-run, --details)
+dux cleaners        cleaner registry: list, validate, apply (preview-first, typed local rules)
+dux fix --explain   read-only cleaner explanation by ID (with --details, --offset, --limit, --json)
 dux leaks           deleted files still held open: space you cannot see
 dux io              live disk I/O: who writes and reads which files
 dux analyze --json  one versioned document (dux.analyze/1) for platforms and scripts
@@ -30,10 +32,102 @@ Cleanup view) or approve automatic cleanup. Every read command takes `--json`.
 Reports read the sentinel's last snapshot when it is under 75 minutes old;
 `--fresh` walks the disk now.
 
-> **Release 1.1.1**, built to the approved specification
-> [docs/SPEC.md](docs/SPEC.md). This release ships for x86_64 (`.deb`, `.rpm`,
-> static binary); arm64 packages follow in a later release. Platforms that
-> embed dux: see [docs/INTEGRATION.md](docs/INTEGRATION.md).
+`dux --version` shows the exact release and commit (for example
+`dux 1.2.0 (<commit>)`).
+
+> **Release 1.2.0**, built to the approved specification
+> [docs/SPEC.md](docs/SPEC.md) and cleaner development spec
+> [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64
+> (`.deb`, `.rpm`, static musl binary). Platforms that embed dux: see
+> [docs/INTEGRATION.md](docs/INTEGRATION.md).
+
+## What is new in 1.2
+
+- **Cleaner registry with 35 built-in previews and manual rules**, all
+  `auto = false` and never auto-applied. Built-in TOML definitions are compiled
+  into the binary and parsed by the same strict validator used for local files:
+  unknown keys rejected at every level, closed enum domains, numeric and array
+  limits, relative path rules (no `..`, globs, backslashes or absolute paths),
+  `auto = true` rejected.
+- **Preview and explain before anything changes:** `dux cleaners list`,
+  `dux cleaners validate`, `dux fix --explain ID` (read-only; rejects apply
+  flags with exit 2; bounded file details with `--offset`/`--limit` 1–1000 and
+  `path_hex` for non-UTF-8 names) and `dux cleaners apply ID` preview mode.
+  Plans use **mtime-only age** (never `atime`, safe on `noatime`/`relatime`),
+  single-link files only (`nlink == 1`), `(dev, ino)` and overlap deduplication
+  with deterministic precedence, newest-N series retention before age/size
+  filters, and checked byte sums that fail closed on overflow.
+- **Guarded execution with typed local rules:** built-ins apply with `--yes` or
+  `--confirm <exact target>`; local (`local.`) rules never accept `--yes` or
+  bulk flags and require exact target-path typed confirmation (`--confirm` or
+  interactive `--interactive` on a TTY). Before mutating, a fresh snapshot must
+  match the preview's SHA-256 policy fingerprint and revision (editing or
+  deleting a rule revokes pending selections). Execution re-checks `/proc` and
+  locks every ≤64 files and verifies `(dev, ino, mtime, size, nlink)` per file,
+  serializes competing runs with an in-process mutex plus an `flock` on
+  `/run/lock/dux-cleaner.lock` (never unlinked), and logs `cleaner_apply` audit
+  records (including refusals/revocations) without file paths or contents.
+  `cleanup::audit` now writes each line in one atomic `write_all` call.
+- **Provenance-bound automatic cleanup:** every cleanup `Item` carries an
+  explicit `Provenance` and `auto::kind_of` requires both matching provenance
+  and matching action shape. Catalog, manual, package and cleaner items are
+  `Unprovenanced`, so copied/forged action strings can never inherit automatic
+  cleanup approvals. `Provenance::ProjectBuildOutput` 24-hour notice and all
+  legacy approvals are unchanged.
+- **Package previews grounded in real distro tools:** APT autoclean manual
+  native apply (`apt-get -o Debug::NoLocking=0 -y autoclean` after fresh
+  simulation parity) and APT autoremove report-only (refuses Essential,
+  `Priority: required`, protected and all kernel packages). Pacman uses exact
+  `paccache -d -k 2 -vv --nocolor` grammar with footer-count verification and
+  keeps ≥2 versions per package. DNF package-cache preview measures `.rpm`
+  files directly (`dnf clean` has no dry-run) and DNF obsolete preview runs
+  `dnf -q --cacheonly list --obsoletes` (`LC_ALL=C`, never refreshes metadata on
+  preview; refuses core and kernel RPMs). Zypper preview is strictly archive-only
+  inside `/var/cache/zypp/packages`; APT lists preview explains offline impact
+  and `apt-get update` recovery. All of these stay report-only except autoclean.
+- **Server and ecosystem coverage:** Cargo/npm/pip plus Yarn, pnpm store
+  (report-only), Bun, Next.js SWC user cache (project `.next/cache` untouched),
+  Poetry (virtualenvs excluded), uv, Conda archives, Cargo sources (report-only),
+  Go build cache preview, Gradle (daemon/lock checks), Maven (preserves locally
+  installed artifacts, CAUTION), Composer (no VCS clones), CI workspaces (job
+  lease, 7-day idle and credential preservation), Nginx/Apache configured proxy
+  caches (never web content), Docker/Podman/BuildKit/containerd runtime API
+  summaries (internal stores never traversed), Terraform/Ansible/Pulumi caches
+  (state/secrets/inventories preserved; A6.26 Pulumi warning separate), and
+  Hugging Face unreferenced blobs and stale `.incomplete` downloads (snapshot
+  symlink references retained; open transfers block).
+- **Administrator rules and rollback switches:** local TOML rules in
+  `/etc/dux/cleaners.d/*.toml` load with dirfd-relative `openat(O_NOFOLLOW)`
+  root-owned trust checks and **all-or-nothing set rejection**. `[cleaners]` in
+  `dux.toml` adds `roots`, `enabled` (rollback switch) and `migrate` (reviewed
+  opt-in switch — only `builtin.cargo-downloads` reviewed so far; it replaces
+  the legacy rule via selective file actions and never emits both).
+- **Integrations and TUI:** read-only token-protected `GET /api/v1/cleaners`
+  (`dux.cleaners/1` summary rows with exact 13 normative fields — no file
+  paths, target paths, usernames or process arguments, cached up to 30 s),
+  bounded-label Prometheus gauges on `/metrics`, a read-only TUI cleaner
+  explanation sub-view (`e` in Cleanup), OpenAPI entry for `/api/v1/cleaners`,
+  and expanded `fix --explain` fields (`fingerprint`, `observed_at`, `coverage`).
+- **Legacy safety fixes:** legacy CI suggestions no longer include `/_work/_temp`
+  (a contradictory OR clause re-included it) and skip folders holding job lease
+  locks or credential files; `command_scope` skips `-o` option values for apt;
+  fixed `gpg-pubkey.(none)` in RPM size parsing (missing size evidence now fails
+  closed instead of reporting 0 bytes); fixed pre-existing `snapshot` test time
+  bomb. Legacy `dux fix`, UI totals, `dux.analyze/1` and `/api/v1/fixes` are
+  protected by golden tests.
+- **UI-7 and 1.1.1 included in this release line:** Usage by group opens on an
+  Overview (`o d p s l` group letters, folded rows, "+N small" aggregation),
+  letter-only keys everywhere (no F-keys), and tmpfs memory alerts with top
+  entries and open-file holders (from 1.1.1).
+- **Qualification status:** merged build passes `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings` (gnu and musl) and **249 passed, 0
+  failed, 4 ignored** in `cargo test`. Unit suites also passed inside disposable
+  Fedora 43, openSUSE 15.6 and Debian 12 KVM VMs, alongside live Arch `paccache`
+  and live Docker daemon checks and end-to-end `.deb` apply tests. The 1M-path
+  performance harness is included, but its 15-warm-run IQR ≤5% stability gate
+  failed on this shared hypervisor (roadmap item T34 intentionally left open
+  pending rerun on an uncontended benchmark host — details in
+  [docs/CLEANER_IMPLEMENTATION_PLAN.md](docs/CLEANER_IMPLEMENTATION_PLAN.md) §8.3).
 
 ## What is new in 1.1
 
@@ -127,6 +221,14 @@ Changes apply within seconds, with no restart. A mistake is reported in the
 system log with its line and reason, and dux keeps the last good settings. An
 old `/etc/dux/notify.conf` is still read; `dux.toml` wins.
 
+The `[cleaners]` section controls the cleaner registry:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `roots` (`DUX_CLEANER_ROOTS`) | `[]` | Approved exact cache roots for `local.` rules, `"id=/absolute/path"` strings (parsed as TOML strings, never comma-split); must exist, be symlink-free, root-owned and not group/world writable |
+| `enabled` (`DUX_CLEANERS_ENABLED`) | `true` | Master switch for new cleaner planning, local execution and migrations; `false` rolls back immediately to legacy rules (`disabled`/`policy_denied` rows, zero `/proc` observations) |
+| `migrate` (`DUX_CLEANER_MIGRATE`) | `[]` | Reviewed legacy IDs to migrate into legacy `dux fix` (`builtin.cargo-downloads` only on reviewed allowlist; ignored for anything else; never emits old and new together) |
+
 ## Alerts
 
 The sentinel checks each disk every minute, and every 5 seconds once a disk is
@@ -193,10 +295,126 @@ legacy cargo download rule). Report-only package/container previews (APT
 autoremove, Pacman, DNF obsolete/archives, Zypper archives, APT lists,
 container runtime summaries) never execute commands and print operator hints.
 
+Disambiguate multi-instance IDs (several users' caches) with `--owner-uid U`
+and/or `--path P`. `cleaners apply` exits `1` on report-only rules with
+`--yes`, on local rules with `--yes`, on typed-path mismatch and on a changed
+rule fingerprint; on success it prints completed/failed/skipped counts.
+
+Built-in definitions (every one `auto = false`; summary rows expose the exact
+13 `dux.cleaners/1` fields including `status`, `reason` and `auto_eligible`):
+
+| Built-in ID | Scope / target | Rating · execution mode |
+| --- | --- | --- |
+| `builtin.cargo-downloads` | `~/.cargo/registry/cache` `.crate` files | SAFE · manual files |
+| `builtin.npm-cache` | `~/.npm/_cacache` content blobs (30d+) | SAFE · manual files |
+| `builtin.pip-cache` | `~/.cache/pip` files (30d+) | SAFE · manual files |
+| `builtin.apt-autoclean` | APT obsolete package archives (`apt-get` simulation) | SAFE · manual native |
+| `builtin.apt-autoremove-preview` | APT `autoremove` packages (simulated, screened) | CAUTION · report-only |
+| `builtin.pacman-cache-preview` | Pacman cache (`paccache -d -k 2`, keeps ≥2 versions) | CAUTION · report-only |
+| `builtin.yarn-cache` | `~/.cache/yarn` files (30d+; project `.yarn/cache` never targeted) | CAUTION · manual files |
+| `builtin.pnpm-store` | `~/.local/share/pnpm/store` unlinked files (reported) | CAUTION · report-only |
+| `builtin.bun-cache` | `~/.bun/install/cache` files (30d+) | CAUTION · manual files |
+| `builtin.nextjs-cache` | `~/.cache/next-swc` SWC cache (project `.next/cache` never targeted) | CAUTION · manual files |
+| `builtin.poetry-cache` | `~/.cache/pypoetry` files (virtualenvs excluded) | CAUTION · manual files |
+| `builtin.uv-cache` | `~/.cache/uv` unlinked files (14d+) | CAUTION · manual files |
+| `builtin.conda-cache` | `~/.conda/pkgs` `.conda`/`.tar.bz2` archives only | CAUTION · manual files |
+| `builtin.cargo-sources` | `~/.cargo/registry/src` unpacked sources (reported) | CAUTION · report-only |
+| `builtin.go-build-cache` | `~/.cache/go-build` (`go clean -n -cache` checked preview) | CAUTION · report-only |
+| `builtin.gradle-cache` | `~/.gradle/caches` (daemon/lock files checked) | CAUTION · manual files |
+| `builtin.maven-cache` | `~/.m2/repository` (local `mvn install` artifacts kept, CAUTION) | CAUTION · manual files |
+| `builtin.dnf-cache-preview` | Cached `*.rpm` in `/var/cache/libdnf5` & `/var/cache/dnf` (≥16 MiB) | SAFE · report-only |
+| `builtin.dnf-obsolete-preview` | Installed obsoleted RPMs (`--cacheonly`; core/kernel refused) | CAUTION · report-only |
+| `builtin.zypper-cache-preview` | `*.rpm` strictly inside `/var/cache/zypp/packages` only | CAUTION · report-only |
+| `builtin.apt-lists-preview` | `/var/lib/apt/lists` indexes (offline impact explained) | CAUTION · report-only |
+| `builtin.composer-cache` | `~/.cache/composer` (VCS/git clone dirs excluded) | SAFE · manual files |
+| `builtin.ci-github-actions` | Registered GHA `_work/<job>` (7d idle, credentials/.git/artifacts kept) | CAUTION · manual files |
+| `builtin.ci-gitlab-runner` | GitLab `builds/<token>/<n>/.../<proj>` (7d idle, credentials kept) | CAUTION · manual files |
+| `builtin.ci-jenkins` | Jenkins `workspace/<job>` (7d idle, credentials kept, no `@tmp`) | CAUTION · manual files |
+| `builtin.nginx-proxy-cache` | Only `proxy_cache_path` roots in nginx config (never web roots) | CAUTION · manual files |
+| `builtin.apache-proxy-cache` | Only `CacheRoot` roots in Apache config (never DocumentRoot) | CAUTION · manual files |
+| `builtin.docker-runtime-preview` | Docker daemon `system df` summary (Images + Build Cache) | CAUTION · report-only |
+| `builtin.podman-runtime-preview` | Podman `system df` summary (images/build cache) | CAUTION · report-only |
+| `builtin.buildkit-runtime-preview` | BuildKit cache via `system df` Build Cache row | CAUTION · report-only |
+| `builtin.containerd-runtime-preview` | Unreferenced CRI images via `crictl` (running+stopped refs kept) | CAUTION · report-only |
+| `builtin.terraform-cache` | `~/.terraform.d/plugin-cache` (state/tfvars/secrets guarded) | CAUTION · report-only |
+| `builtin.ansible-cache` | `~/.ansible/tmp` only (inventories/vault/collections untouched) | CAUTION · manual files |
+| `builtin.pulumi-plugins` | `~/.pulumi/plugins` only (`stacks` state never touched) | CAUTION · manual files |
+| `builtin.huggingface-cache` | HF hub `blobs/`: unreferenced blobs + stale `.incomplete` (snapshot refs kept) | CAUTION · manual files |
+
+"manual files" built-ins apply through `dux cleaners apply ID --yes` (or
+`--confirm <exact target path>`; typed confirmation is recommended for CAUTION
+rules such as CI, proxy and Maven caches); "manual native" runs only its fixed native tool
+command after fresh simulation parity; **report-only** rules never execute from
+dux and instead print exact review data and operator command hints.
+
+Local rule example — approved root in `/etc/dux/dux.toml` (root-owned, mode
+0755 or stricter):
+
+```toml
+[cleaners]
+roots = ["app-cache=/var/cache/myapp"]
+```
+
+Rule `/etc/dux/cleaners.d/10-app-cache.toml` (root-owned regular file, mode
+0644 or stricter, ≤64 KiB; parent directories root-owned and not group/world
+writable; at most 128 `*.toml` files):
+
+```toml
+schema = 1
+id = "local.app-cache"
+revision = 1
+name = "App cache"
+category = "tool_caches"
+provider = "aged_cache_files"
+safety = "caution"
+summary = "Remove old app cache files"
+recovery = "App rebuilds cache"
+
+[detect]
+scope = "approved_cache"
+root_id = "app-cache"
+relative_path = "cache"
+requires_tools = []
+
+[retention]
+minimum_age_days = 14
+minimum_bytes = 0
+```
+
+A target must be a subdirectory inside the approved root; the whole local set
+is rejected if any rule fails trust, schema, root or ID checks (built-ins keep
+working, `cleaners validate` exits `1` with every file/field error, and summary
+lists show `invalid`/`invalid_rule`). Local rules must use `category =
+"tool_caches"`, `provider = "aged_cache_files"`, `safety` `"caution"` or
+`"risky"` (never `"safe"`), `auto` omitted or `false`, and `approved_cache`
+scope. Selection is strictly regular single-link files by mtime age inside that
+exact subdirectory (plus size and activity probes). Apply with:
+
+```
+dux cleaners apply local.app-cache                          # preview
+dux cleaners apply local.app-cache --confirm /var/cache/myapp/cache
+```
+
+### Cleaner status, reason and JSON contract (`dux.cleaners/1`)
+
+Summary rows (`cleaners list --json`, `fix --explain` base fields,
+`GET /api/v1/cleaners` items) carry exactly: `id`, `revision`, `origin`,
+`owner_uid` (numeric UID, never username), `status`, `reason`, `safety`,
+`eligible_bytes`, `blocked_bytes`, `eligible_files`, `blocked_files`,
+`estimate` (`allocated`, `estimated` or `unknown`), `auto_eligible` (`false`).
+`reason` is `null` iff `status` is `eligible`, and otherwise from the 11 reason
+codes (`busy`, `lock_held`, `visibility_unknown`, `protected`, `retained`,
+`missing_tool`, `missing_marker`, `scope_changed`, `conflict`, `policy_denied`,
+`invalid_rule`) paired only with allowed statuses per spec C10.
+
 ### Automatic cleanup
 
 Automatic cleanup is off by default and never turned on by an install or
-upgrade. If you turn it on, you approve:
+upgrade.
+Every automatic action must carry the matching built-in provenance AND action
+shape (`auto::kind_of` checks both), so catalog, local or new cleaner items
+cannot inherit an existing automatic approval even if their command text
+looks identical. New cleaner and local rules are never in `auto`. If you turn it on, you approve:
 
 - the folders it may touch,
 - each action: journal, rotated logs, big active logs, project build output,
@@ -241,8 +459,15 @@ dux web --listen 127.0.0.1:8099        # prints the URL with its access token
   Each returns the same JSON as the matching CLI `--json`; see
   `/usr/share/doc/dux/openapi.yaml`.
 - **Metrics:** `/metrics` in Prometheus format: per-mount size, used, free,
-  inodes and growth, active alerts, sentinel health, and folder sizes and
-  growth.
+  inodes and growth, active alerts, sentinel health, folder sizes and growth,
+  plus `dux_cleaner_plans`, `dux_cleaner_eligible_bytes` and
+  `dux_cleaner_blocked_files` gauges labeled **only** by bounded `category` and
+  `reason` values (never rule IDs, paths or usernames).
+- **Cleaner API:** `/api/v1/cleaners` works independently of the walk snapshot
+  and returns summary rows only (`dux.cleaners/1`), cached up to 30 seconds so
+  dashboard polls never spawn repeated package simulations. Like all `/api/v1`
+  routes, `/api/v1/fixes` and `/api/v1/cleaners` stay read-only — there are no
+  write endpoints.
 - **Access:** every request needs the token, as `X-Dux-Token` or
   `Authorization: Bearer`.
 
@@ -251,6 +476,9 @@ dux web --listen 127.0.0.1:8099        # prints the URL with its access token
 Linux on x86_64 (arm64 packages in a later release). Tested on ext4, xfs, btrfs, vfat, tmpfs,
 overlayfs, NFS and bind mounts. A dead network mount never hangs dux. The
 sentinel runs at the lowest CPU and I/O priority.
+Package previews and unit tests were additionally verified on Debian 12,
+Fedora 43 (DNF5 5.2.17), openSUSE Leap 15.6 (Zypper 1.14.94) and Arch Linux
+(`pacman-contrib` 1.13.1); the static musl binary runs across all of them.
 
 ## License
 
@@ -258,4 +486,4 @@ dux 1.0 and later: [PolyForm Noncommercial 1.0.0](LICENSE). Free for any
 noncommercial use; commercial use needs a license from the author. v0.8.4 and
 earlier remain under the MIT license.
 
-History: [CHANGELOG.md](CHANGELOG.md). Specification: [docs/SPEC.md](docs/SPEC.md).
+History: [CHANGELOG.md](CHANGELOG.md). Specifications: [docs/SPEC.md](docs/SPEC.md), [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). Roadmap and evidence: [TODO.md](TODO.md), [docs/CLEANER_IMPLEMENTATION_PLAN.md](docs/CLEANER_IMPLEMENTATION_PLAN.md).
