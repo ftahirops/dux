@@ -127,7 +127,7 @@
 #docker_volumes = false
 
 [ui]
-# How often the Activity view refreshes (1s-60s); F6 freezes it
+# How often the Activity view refreshes (1s-60s); f freezes it
 #refresh = "5s"
 
 [programs]

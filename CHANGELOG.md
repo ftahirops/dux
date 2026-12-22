@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased (cleaner registry slice, not shipped)
+## 1.2.0 (2026-12-22)
+
+- Terminal UI, Usage by group: opens on an Overview of every group's size,
+  share of the disk and what is biggest in it; `o d p s l` open a group; places,
+  projects and log groups start folded; items under 1 MiB behind one "+N small"
+  row; columns fit their content (spec UI-7).
+- Letter-only UI (no F-keys): `?` help, `R` rescan, `q` quit, `d` disk, `n`
+  never-touch, `A` apply, `f` freeze (spec UI-2). The cleaner explanation view
+  uses the `e` letter key in view 4.
 
 - Provenance-bound auto cleanup (spec CLEANER_SPEC C04): `cleanup::Item` now
   carries explicit `Provenance` and `auto::kind_of` cross-checks provenance with
@@ -46,7 +54,7 @@
   in-process mutex; `cleaner_apply` summary audit entries (never file contents
   or paths). `cleanup::audit` writes each line in one `write_all` call to stop
   interleaved audit lines.
-- TUI view 4 (Cleanup): `e` or `F8` opens a read-only cleaner explanation view
+- TUI view 4 (Cleanup): `e` opens a read-only cleaner explanation view
   (background-loaded, Esc back, ignores all apply/pick keys). Golden tests pin
   legacy `dux fix`, UI totals, `dux.analyze/1` and `/api/v1/fixes` data contracts.
 - `prometheus_cleaner_metrics` on `/metrics` exposes cleaner gauges labeled
@@ -63,7 +71,7 @@
   `snapshot` test time bomb; OpenAPI documents `GET /api/v1/cleaners`.
 
 - Qualification evidence (2026-12-22, details in `docs/CLEANER_IMPLEMENTATION_PLAN.md` §8):
-  host `cargo test` 248 passed / 0 failed / 4 ignored; clippy `-D warnings` clean
+  host `cargo test` after merging `v1.1.1` and UI-7: 249 passed / 0 failed / 4 ignored; clippy `-D warnings` clean
   on gnu and musl targets. Full unit test binary (247 passed, 0 failed) and
   11/11 real-process/flock scenarios passed inside disposable Fedora 43,
   openSUSE 15.6 and Debian 12 KVM VMs with zero package DB or apt-list changes;
@@ -74,7 +82,12 @@
   runs, but warm IQR failed the ≤5% stability gate on this shared hypervisor
   (9.11% and 40.59% — invalid sample sets per C11), so **T34 stays unchecked**
   pending rerun on an uncontended benchmark host. T34 redaction/label, rollback
-  and promotion reviews are done. Nothing committed to git.
+  and promotion reviews are done.
+## 1.1.1 (2026-12-16)
+
+- A tmpfs is named as memory in alerts ("/dev/shm (shared memory, tmpfs in
+  RAM) is 97% full"), and its alerts list the 5 biggest entries and the
+  processes holding deleted files there (spec MON-11).
 
 ## 1.1.0 (2026-11-29)
 

@@ -507,7 +507,7 @@ pub const SETTINGS: &[Setting] = &[
         "DUX_UI_REFRESH",
         Duration,
         "5s",
-        "How often the Activity view refreshes (1s-60s); F6 freezes it",
+        "How often the Activity view refreshes (1s-60s); f freezes it",
     ),
     // [programs]
     s(

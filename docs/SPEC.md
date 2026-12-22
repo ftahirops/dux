@@ -77,6 +77,7 @@ Problems dux must solve:
 | MON-8 SHOULD | Health probes: filesystem errors, RAID degraded, disk latency, I/O and memory pressure, SMART |
 | MON-9 MUST | A failing or hanging channel never delays other channels; every failure is logged |
 | MON-10 MUST | No repeats: alert once on crossing a level, again only after +5 points (at most hourly), once on recovery (3 points below, held 2 min); at most 30 alerts per hour in total [decided] |
+| MON-11 MUST | A tmpfs (`/dev/shm`, `/run`, `/tmp`, `/var/tmp`) is named as memory in alerts, e.g. "/dev/shm (shared memory, tmpfs in RAM)"; its space alerts list its 5 biggest entries and, when deleted-but-open or mapped files hold 10 % or more of it, the processes holding them [decided 2026-12-16] |
 
 ### 4.2 CLI reports
 
@@ -106,11 +107,12 @@ General rules are in section 6. Every report supports `--json`.
 | ID | Requirement |
 | --- | --- |
 | UI-1 MUST | Views: 1 Disk usage (folder browser on /, disk selector on top, read-only), 2 Activity, 3 Usage by group (Docker, Projects, Services, Logs, each in detail), 4 Cleanup (what can be cleaned, summed per group), 5 History [decided] |
-| UI-2 MUST | htop-style key bar (F-keys with names), mouse support, lists biggest first, each list fits one screen with pages; never-touch can be added and removed everywhere [decided] |
+| UI-2 MUST | Key bar with names, letters and numbers only, never F-keys (terminals and multiplexers take them) [decided 2026-12-16]: 1-5 views, ? help, R rescan, q quit, n never-touch, A apply in Cleanup; mouse support, lists biggest first, each list fits one screen with pages; never-touch can be added and removed everywhere [decided] |
 | UI-3 MUST | Every action shows exactly what it will do, asks to confirm (RISKY: typed confirmation), runs with live progress, reports space measured as freed |
 | UI-4 MUST | Responsive with 1,000,000 entries in one folder and 1,000 containers |
 | UI-5 MUST | Renders without crashing at any terminal size |
 | UI-6 MUST | A confirmation is bound to the exact item shown; a rescan can never change its target |
+| UI-7 MUST | Usage by group opens on an Overview: every group's size, share of the disk used and what is biggest in it, with a note that groups overlap (Docker data counted under Services is named). One letter opens a group (o d p s l). Places, projects and log groups start folded with totals; items under 1 MiB sit behind one "+N small" row; columns are as wide as their content [decided 2026-12-16] |
 
 ### 4.4 Cleanup (manual)
 
@@ -398,7 +400,7 @@ containers, emit, classify, fault) is **deleted** [decided, done].
 | ID | Feature | Was | Decision |
 | --- | --- | --- | --- |
 | A11.1 | Views | 8 views, Browse first | 1 Disk usage (folder browser on /, disk selector on top, read-only) · 2 Activity · 3 Usage by group (Docker, Projects, Services, Logs, each in detail) · 4 Cleanup (what can be cleaned, summed per group) · 5 History |
-| A11.2 | Keys | single letters | htop-style key bar: F-keys with names, mouse-clickable |
+| A11.2 | Keys | single letters | key bar of letters with names, mouse-clickable; no F-keys (UI-2) |
 | A11.3 | Confirmation | typed D for RISKY | keep for Cleanup actions |
 | A11.4 | Sorting | s/n/C/M | biggest first only |
 | A11.5 | Long lists | scroll | each list fits one screen, with pages |

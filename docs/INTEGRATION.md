@@ -182,7 +182,7 @@ should not store them across runs.
 ### Cleaner registry commands (BUILT, read-only by default)
 
 - `dux cleaners list [--json]`: definition/instance status and reasons (`dux.cleaners/1` in JSON). 35 built-in definitions cover Cargo/npm/pip/Yarn/pnpm(report-only)/Bun/Next-SWC/Poetry/uv/Conda/Gradle/Maven caches, Cargo sources (report-only), Go build cache native preview, APT autoclean/autoremove/lists, Pacman (`paccache -d -k 2` verified grammar, report-only), DNF cache/obsolete (report-only), Zypper archive-only (report-only), Composer, GitHub Actions/GitLab Runner/Jenkins workspaces (credential, lease and 7-day idle checks), Nginx/Apache configured proxy caches, Docker/Podman/BuildKit/containerd runtime API summaries (report-only), Terraform plugin cache (report-only), Ansible tmp, Pulumi plugins and Hugging Face unreferenced blobs/stale incomplete downloads. New cleaners are never emitted by `auto` (`auto_eligible` is always `false`) and only enter legacy `dux fix` if explicitly opted in via `[cleaners] migrate` (reviewed allowlist: `builtin.cargo-downloads`, replacing legacy suggestion via `Action::RemoveFiles`, never both).
-- TUI: in view 4 (Cleanup) press `e` or `F8` for the read-only cleaner explanation view (background load, Esc back; never picks or applies).
+- TUI: in view 4 (Cleanup) press `e` for the read-only cleaner explanation view (background load, Esc back; never picks or applies).
 - Prometheus `/metrics`: adds `dux_cleaner_plans`, `dux_cleaner_eligible_bytes`, `dux_cleaner_blocked_files` with only `category` and `reason` labels (closed domains).
 - `dux fix --explain ID --json` adds `fingerprint`, `observed_at`, `coverage` (and `uid` per detail row) to explain rows; summary rows keep the exact 13 C10 fields.
 - `dux cleaners validate [--json]`: validates built-ins, `[cleaners] roots` and local rule trust/schema; exits `1` on any error (text prints file/field errors; `--json` returns `{ok, builtins_count, local_count, errors}`).
@@ -520,7 +520,7 @@ One versioned document. From the sentinel's snapshot when it is younger than
   1 MiB and up, any size inside a web root). 7.9 MB for 3.3 M files.
 - **Used by:** `analyze`, `doctor`, `fix`, `biggest` (with `--min` 50M or
   more), `logs` (`--min` 10M or more), `projects`, the terminal UI at start,
-  and `dux web`. F5 in the UI, the UI after a cleanup, and `--fresh` walk.
+  and `dux web`. R (rescan) in the UI, the UI after a cleanup, and `--fresh` walk.
 - **`where --json`:** `{path, filesystem, bytes, entries, snapshot_at,
   snapshot_age_seconds, folders: [{path, bytes}], previous_at,
   changes: [{path, before, after, delta}]}`.
