@@ -20,7 +20,14 @@ Environment=MALLOC_ARENA_MAX=2
 StateDirectory=dux/sentinel
 # The audit log of every action dux takes (automatic cleanup included).
 LogsDirectory=dux
-TasksMax=32
+# /run/dux, private to the service (ProtectSystem=strict makes /run
+# read-only otherwise). Email no longer needs a file, but helpers may.
+RuntimeDirectory=dux
+RuntimeDirectoryMode=0700
+# Up to 16 walk threads, a few hung usage checks on dead network mounts
+# (capped at 8), one delivery thread per channel, background workers and
+# their children (curl, smartctl, journalctl, docker).
+TasksMax=128
 # No PrivateTmp and no ProtectKernelModules: both mount empty folders over
 # /tmp, /var/tmp and /usr/lib/modules inside the service, so its walks (and
 # every report built from its snapshot) would miss what is really there.
@@ -32,6 +39,24 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+# Unix sockets (sd_notify, docker), IPv4/IPv6 (curl to ntfy, Slack,
+# webhooks, mail), netlink (address lookups in libc and curl).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Only what the sentinel uses, as root:
+#   CAP_DAC_READ_SEARCH  walk every folder and read /proc of all processes
+#   CAP_DAC_OVERRIDE     automatic cleanup in folders of other users; wall
+#                        writing to users' terminals
+#   CAP_FOWNER           delete in sticky folders (/tmp) owned by others
+#   CAP_CHOWN            an emptied log keeps its owner (tail and truncate)
+#   CAP_SYS_PTRACE       read /proc/<pid>/fd, io and maps of other users'
+#                        processes (writers, deleted-but-open files)
+#   CAP_SYS_RAWIO        smartctl on SATA/SAS disks
+#   CAP_SYS_ADMIN        smartctl on NVMe disks
+#   CAP_SYSLOG           read /dev/kmsg when there is no journal
+# No ProtectKernelLogs: it would hide /dev/kmsg, the fallback for kernel
+# filesystem errors without journald (spec RT-4).
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN CAP_SYS_PTRACE CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SYSLOG
 
 [Install]
 WantedBy=multi-user.target
