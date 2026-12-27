@@ -442,21 +442,31 @@ emptied stay watched; if one grows back fast, dux alerts and names the writer.
 
 ## Terminal UI
 
-`dux` opens five views, instantly from the last scan while a new one runs:
+`dux` opens six views, instantly from the last scan while a new one runs in
+the background (nothing ever waits for a scan):
 
-1. **Disk usage**: folder browser, biggest first, with a disk selector (`d`). Read-only.
-2. **Activity**: disk I/O now and who writes (`f` freezes it).
-3. **Usage by group**: an Overview of every group's size and what is biggest
+1. **Disk usage**: folder browser, biggest first, with a disk selector (`d`).
+2. **Disk map**: the same folder as a block map (WinDirStat style): each
+   block's area is its share; click or Enter opens it, Esc goes up; what the
+   selected block holds is listed underneath.
+3. **Activity**: disk I/O now and who writes (`f` freezes it).
+4. **Usage by group**: an Overview of every group's size and what is biggest
    in it, then each group in detail: `o` Overview, `d` Docker, `p` Projects,
-   `s` Services, `l` Logs. Places, projects and log groups start folded with
-   their totals; items under 1 MiB sit behind one "+N small" row.
-4. **Cleanup**: everything cleanable, folded by category (Enter opens one,
+   `s` Services, `l` Logs. A git repository is one project; projects are
+   grouped by folder.
+5. **Cleanup**: everything cleanable, folded by category (Enter opens one,
    Space picks, `A` applies after a confirmation that shows every warning).
    Press `e` for read-only cleaner explanations (Esc back; never applies).
-5. **History**: every action dux took.
+6. **History**: every action dux took.
+
+Multi-select works on Disk usage, Disk map, Logs, Docker and Projects: Space
+picks, `a` picks all, `c` clears, then one key acts on all picked (`x` deletes
+picked files and folders after typing `delete`; Logs `r` picks every rotated
+log; `A` cleans or removes picked). Every bulk action lists what it will do
+and asks first.
 
 Keys are letters and numbers only, never F-keys (terminals and tmux take
-many of those): `1`-`5` views, `?` help, `R` rescan (the only rescan key),
+many of those): `1`-`6` views, `?` help, `R` rescan (the only rescan key),
 `q` quit, `Esc` back, `n` never-touch on and off wherever a path is shown,
 `F` Free space now when a disk is 90 % full. Logs: `x` removes rotated logs.
 The screen is dark on any terminal (`NO_COLOR` gives monochrome); below
