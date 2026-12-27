@@ -107,14 +107,17 @@ General rules are in section 6. Every report supports `--json`.
 
 | ID | Requirement |
 | --- | --- |
-| UI-1 MUST | Views: 1 Disk usage (folder browser on /, disk selector on top, read-only), 2 Activity, 3 Usage by group (Docker, Projects, Services, Logs, each in detail), 4 Cleanup (what can be cleaned, summed per group), 5 History [decided] |
-| UI-2 MUST | Key bar with names, letters and numbers only, never F-keys (terminals and multiplexers take them) [decided 2026-12-16]: 1-5 views, ? help, R rescan (the only rescan key; lowercase letters are per-screen actions), q quit, n never-touch, A apply in Cleanup, F Free space now, Esc back on every sub-page; project page: j/k move, u keep, x remove, Space toggle, A apply; Logs: x removes rotated logs; mouse support, lists biggest first, each list fits one screen with pages; never-touch can be added and removed everywhere [decided] |
+| UI-1 MUST | Views: 1 Disk usage (folder browser on /, disk selector on top), 2 Disk map (block map of the same folder), 3 Activity, 4 Usage by group (Docker, Projects, Services, Logs, each in detail), 5 Cleanup (what can be cleaned, summed per group), 6 History [decided; renumbered 2026-12-27] |
+| UI-2 MUST | Key bar with names, letters and numbers only, never F-keys (terminals and multiplexers take them) [decided 2026-12-16]: 1-6 views (Tab/Shift-Tab), ? help, R rescan (the only rescan key; lowercase letters are per-screen actions), q quit, n never-touch, A apply in Cleanup, F Free space now, Esc back on every sub-page; project page: j/k move, u keep, x remove, Space toggle, A apply; Logs: x removes rotated logs; mouse support, lists biggest first, each list fits one screen with pages; never-touch can be added and removed everywhere [decided] |
 | UI-3 MUST | Every action shows exactly what it will do, asks to confirm (RISKY: typed confirmation), runs with live progress, reports space measured as freed |
 | UI-4 MUST | Responsive with 1,000,000 entries in one folder and 1,000 containers |
 | UI-5 MUST | Renders without crashing at any terminal size |
 | UI-6 MUST | A confirmation is bound to the exact item shown; a rescan can never change its target |
-| UI-7 MUST | Usage by group opens on an Overview: every group's size, share of the disk used and what is biggest in it, with a note that groups overlap (Docker data counted under Services is named). One letter opens a group (o d p s l). Places, projects and log groups start folded with totals; items under 1 MiB sit behind one "+N small" row; columns are as wide as their content [decided 2026-12-16] |
+| UI-7 MUST | Usage by group opens on an Overview: every group's size, share of the disk used and what is biggest in it, with a note that groups overlap (Docker data counted under Services is named). One letter opens a group (o d p s l). Folders of projects, projects and log groups start folded with totals; items under 1 MiB sit behind one "+N small" row; columns are as wide as their content [decided 2026-12-16] |
 | UI-8 MUST | Dark theme on any terminal (explicit dark background; green-teal accent, green/amber/red severity, never blue or cyan; 256-colour fallback without truecolor; monochrome under NO_COLOR). Every section sits in its own rounded, titled box with its size or count on the right; tables have aligned columns and right-aligned sizes. Header (version, host, scan age, disk gauges) on every screen. Layout adapts: wide >= 140 columns list + detail side by side, medium 100-139 detail below, narrow < 100 fewer columns; below 60x15 a boxed "terminal too small". Usage by group is a grid of cards (2-3 per row, 1 when narrow) [decided 2026-12-27] |
+| UI-10 MUST | Disk map (view 2), WinDirStat-style: each item of the current folder is a block whose area is its share (squarified); big blocks show name, size and %; colours by kind with a legend; the tail is one "+N smaller" block. Arrows/hjkl move between blocks, Enter or a click opens a folder, Esc/Backspace, a breadcrumb click or a click on the frame goes up. A box under the map lists what the selected block holds. Views 1 and 2 share folder, cursor and picks [decided 2026-12-27] |
+| UI-11 MUST | Multi-select on Disk usage, Disk map, Logs, Docker and Projects: Space picks, `a` picks all, `c` clears, one key acts on all picked (Disk: `x` delete; Logs: `A` clean picked, `r` picks all rotated logs; Docker: `A` remove picked; Projects: `A` cleans build output of picked). Every bulk action confirms with the full list and total. Deleting picked files or folders in Disk usage or Disk map is RISKY: red box, typed `delete` (or the count); refused for the scanned folder itself or outside it, system and top-level folders, never-listed and never-touch paths, symlinks, other filesystems and mount points, and folders holding a file open; every check repeated at deletion; audited; never automatic [decided 2026-12-27] |
+| UI-12 MUST | No blocking rescans: after an action the numbers update at once (bytes subtracted up the tree, removed entries dropped), only the affected folders are walked again in the background, Docker is collected again in the background; no action is ever blocked by a scan; the header shows "updating…". `R` forces a full rescan, also in the background [decided 2026-12-27] |
 | UI-9 MUST | Free space now: when a disk is 90 % full or more, a banner names it and the SAFE space Cleanup can free; F (or a click) opens Cleanup with every SAFE item picked; applying still asks [decided 2026-12-27] |
 
 ### 4.4 Cleanup (manual)
@@ -384,10 +387,10 @@ containers, emit, classify, fault) is **deleted** [decided, done].
 | --- | --- | --- | --- |
 | A8.1 | Types | Node, Rust, Go, Python, PHP, Ruby, Java, .NET, C/C++, Compose, git | keep; add Flutter/Dart, Elixir, Swift, Terraform/Pulumi |
 | A8.2 | Build/cache folders | 18 names | keep; add build/_build/.build, vendor (PHP always; Go only when not tracked by git), bin+obj (.NET), .terraform, .pulumi |
-| A8.3 | Never a project | /, top-level, temp, system | keep |
+| A8.3 | Never a project | /, top-level, temp, system | keep; a folder with a real git repository (a `.git` folder with HEAD, or a `.git` file) is ONE project even when it is a home folder, its marker sub-folders are its components; without git, the top-most marker folder; never a project root: fixtures, testdata, test-data, examples, example, samples, `__fixtures__`, node_modules, vendor, third_party and anything inside them [decided 2026-12-27] |
 | A8.4 | Idle threshold | 30 days | 10 days |
 | A8.5 | Details | name, description, branch, remote | keep |
-| A8.6 | Grouping | by place | keep |
+| A8.6 | Grouping | by place | by folder: the nearest folder holding two or more projects, else the parent, labelled "folder"; same-named projects show their folder [decided 2026-12-27] |
 
 ### A9. Docker and Podman
 | ID | Feature | Was | Decision |
@@ -403,7 +406,7 @@ containers, emit, classify, fault) is **deleted** [decided, done].
 ### A11. Terminal UI
 | ID | Feature | Was | Decision |
 | --- | --- | --- | --- |
-| A11.1 | Views | 8 views, Browse first | 1 Disk usage (folder browser on /, disk selector on top, read-only) · 2 Activity · 3 Usage by group (Docker, Projects, Services, Logs, each in detail) · 4 Cleanup (what can be cleaned, summed per group) · 5 History |
+| A11.1 | Views | 8 views, Browse first | 1 Disk usage · 2 Disk map · 3 Activity · 4 Usage by group · 5 Cleanup · 6 History (UI-1) |
 | A11.2 | Keys | single letters | key bar of letters with names, mouse-clickable; no F-keys (UI-2) |
 | A11.3 | Confirmation | typed D for RISKY | keep for Cleanup actions |
 | A11.4 | Sorting | s/n/C/M | biggest first only |

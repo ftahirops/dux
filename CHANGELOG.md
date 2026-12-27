@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 (unreleased)
+
+- **Disk map** (view 2): a WinDirStat-style block map of the current folder; block area is its share; click or Enter opens a folder, Esc or a click on the frame goes up; the selected block's contents are listed underneath (spec UI-10). Views are now 1 Disk usage, 2 Disk map, 3 Activity, 4 Usage by group, 5 Cleanup, 6 History.
+- **Multi-select everywhere**: Space, `a`, `c` on Disk usage, Disk map, Logs, Docker and Projects, one key acts on all picked. Logs: `r` picks all rotated logs, `A` cleans picked. Docker: `A` removes picked. Projects: `A` cleans build output of picked. Disk usage and Disk map: `x` deletes picked files and folders, RISKY with typed `delete`, refused for system, never-touch, mount points, other filesystems and open files, audited (spec UI-11).
+- **No blocking rescans**: after an action the numbers update at once and only the changed folders are walked again in the background; nothing waits for a scan (spec UI-12).
+- **Projects**: a git repository is one project, also a home folder, with its sub-projects as components; test fixtures, examples, vendor and node_modules are never projects; projects are grouped by folder ("folder /root/xgs-w1 · 35 projects"); same-named projects show their folder. JSON gains `group` and `components` (spec A8.3, A8.6).
+- Fixed: a disk could vanish from the UI's list (and Usage by group show "0.0% of used") when two usage checks of it ran at once.
+
 ## 1.2.3 (2026-12-27)
 
 Includes 1.2.1 and 1.2.2, which were not published separately.
