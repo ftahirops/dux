@@ -294,26 +294,59 @@ pub fn file_for(dir: &Path, mount: &str) -> PathBuf {
 
 pub fn save_full(dir: &Path, t: &Tree, found: &[FoundFile]) -> Result<(PathBuf, usize)> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = file_for(dir, &t.root_path);
-    let tmp = path.with_extension("snap.tmp");
+    let path = file_for(dir, &crate::walker::canonical_root(&t.root_path));
     let bytes = encode_full(t, found);
-    {
-        let mut f =
-            std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
+    write_atomic(&path, &bytes)?;
     Ok((path, bytes.len()))
 }
 
+/// Replace `path` with `bytes` atomically and durably: write a private
+/// (0600) temporary file unique to this process beside it, fsync it, rename
+/// it into place and fsync the directory, so a crash leaves either the old
+/// file or the new one and two writers never share a temporary file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let res = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("renaming into {}", path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(d) = std::fs::File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// A mount's snapshot, found by its canonical path ("/var/" and a symlink
+/// to /var use the same file).
 pub fn load(dir: &Path, mount: &str) -> Result<Option<Tree>> {
-    load_path(&file_for(dir, mount))
+    load_path(&file_for(dir, &crate::walker::canonical_root(mount)))
 }
 
 /// The tree and the file list of a mount's snapshot.
 pub fn load_full(dir: &Path, mount: &str) -> Result<Option<(Tree, Vec<FoundFile>)>> {
-    let path = file_for(dir, mount);
+    let path = file_for(dir, &crate::walker::canonical_root(mount));
     let mut b = Vec::new();
     match std::fs::File::open(&path) {
         Ok(mut f) => {
@@ -389,9 +422,7 @@ pub fn append_history(dir: &Path, t: &Tree, top: &[(String, u64)]) -> Result<()>
             })
             .map(|l| format!("{l}\n"))
             .collect();
-        let tmp = path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, kept)?;
-        std::fs::rename(&tmp, &path)?;
+        write_atomic(&path, kept.as_bytes())?;
     }
     Ok(())
 }
@@ -552,6 +583,43 @@ mod tests {
             file_for(&dir, "/var/lib/docker"),
             dir.join("var_lib_docker.snap")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writes_are_private_atomic_and_keyed_on_the_canonical_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dux-snap-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let real = std::fs::canonicalize(dir.join("real")).unwrap();
+        let mut t = sample();
+        t.root_path = real.to_str().unwrap().to_string();
+        let snaps = dir.join("snaps");
+        let (path, _) = save_full(&snaps, &t, &[]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // No temporary file is left behind.
+        let names: Vec<String> = std::fs::read_dir(&snaps)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        // The same snapshot through a trailing slash and through a symlink.
+        for alias in [
+            format!("{}/", real.display()),
+            dir.join("link").to_str().unwrap().to_string(),
+        ] {
+            assert!(load(&snaps, &alias).unwrap().is_some(), "{alias}");
+            assert!(load_full(&snaps, &alias).unwrap().is_some(), "{alias}");
+        }
+        // Overwriting replaces the content.
+        write_atomic(&dir.join("x"), b"one").unwrap();
+        write_atomic(&dir.join("x"), b"two").unwrap();
+        assert_eq!(std::fs::read(dir.join("x")).unwrap(), b"two");
+        // A failed write leaves no temporary file.
+        assert!(write_atomic(&dir.join("missing/x"), b"z").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
