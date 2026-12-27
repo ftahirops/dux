@@ -104,6 +104,18 @@
 # Where folder snapshots and history are kept
 #snapshot_dir = "/var/lib/dux/sentinel"
 
+[storage]
+# Check ZFS pools, btrfs device errors, hardware RAID and LVM thin pools
+#probes = true
+# How often (at least 1m); each tool has a 15 s cap
+#every = "5m"
+# Alert when a user, group or project nears its hard quota (only where quotas are on)
+#quota_alerts = true
+# ...at this share of the hard limit
+#quota_pct = 90
+# When a network share fills, name its biggest top-level folders (10 s look, never a full walk)
+#remote_top = true
+
 [auto]
 # Clean up automatically when a disk reaches start_pct
 #enabled = false

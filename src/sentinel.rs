@@ -108,6 +108,8 @@ pub struct Settings {
     pub snapshot_dir: std::path::PathBuf,
     /// Automatic cleanup (spec 4.5): off unless enabled and approved.
     pub auto: crate::auto::Policy,
+    /// Pools, RAID, quotas, thin pools, network shares (`[storage]`).
+    pub storage: crate::storage::Config,
 }
 
 impl Default for Settings {
@@ -148,6 +150,7 @@ impl Default for Settings {
             walk_threads: 2,
             snapshot_dir: std::path::PathBuf::from(crate::snapshot::DEFAULT_DIR),
             auto: crate::auto::Policy::default(),
+            storage: crate::storage::Config::default(),
         }
     }
 }
@@ -267,6 +270,7 @@ impl Settings {
         }
         s.walk_threads = num("DUX_WALK_THREADS", s.walk_threads as f64)? as usize;
         s.auto = crate::auto::Policy::from_raw(&get)?;
+        s.storage = crate::storage::Config::from_raw(&get)?;
         if get("DUX_AUTO_CLEANUP_LEVEL").is_some_and(|v| v != "0") {
             // AUTO-1: the old level setting never turns the new cleanup on.
             tracing::warn!(
@@ -344,6 +348,7 @@ pub fn mount_name(m: &Mount) -> String {
     let what = match m.path.as_str() {
         "/dev/shm" => "shared memory",
         "/run" => "runtime files",
+        p if p.starts_with("/run/user/") => "user runtime files",
         _ => "temporary files",
     };
     format!("{} ({what}, tmpfs in RAM)", m.path)
@@ -497,8 +502,9 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
         {
             continue;
         }
-        // tmpfs is watched only where filling it breaks things.
-        if fstype == "tmpfs" && !matches!(path.as_str(), "/tmp" | "/run" | "/dev/shm" | "/var/tmp")
+        // Every tmpfs of the host, not those of containers (spec MON-11).
+        if crate::storage::is_memory_fs(&fstype)
+            && !crate::storage::watch_memory_fs(&path, lf.get(5).copied().unwrap_or(""))
         {
             continue;
         }
@@ -1742,6 +1748,9 @@ pub struct Daemon {
     rates: HashMap<String, f64>,
     started: i64,
     smart: crate::util::Worker<Vec<crate::probes::Finding>>,
+    /// Storage probes (pools, RAID, quotas, thin pools) every few minutes.
+    storage: crate::util::Worker<Vec<crate::probes::Finding>>,
+    last_storage: i64,
     /// Slow work off the main loop; its results are alerts ready to send
     /// (tmpfs contents added, attribution, regrowth).
     slow: crate::util::Worker<Vec<Alert>>,
@@ -1833,6 +1842,8 @@ impl Daemon {
             rates: HashMap::new(),
             started: wall,
             smart: crate::util::Worker::new("dux-smart", 1),
+            storage: crate::util::Worker::new("dux-storage", 1),
+            last_storage: i64::MIN / 2,
             slow: crate::util::Worker::new("dux-slow", 32),
             status_failing: false,
             state_failing: false,
@@ -1964,6 +1975,11 @@ impl Daemon {
                 alerts.extend(self.sentinel.feed(f, false, now));
             }
         }
+        while let Some(findings) = self.storage.try_recv() {
+            for f in findings {
+                alerts.extend(self.sentinel.feed(f, false, now));
+            }
+        }
         let mut ready: Vec<Alert> = Vec::new();
         while let Some(a) = self.slow.try_recv() {
             ready.extend(a);
@@ -2055,6 +2071,8 @@ impl Daemon {
                     for a in self.sentinel.observe(m, &u, now) {
                         if needs_contents(m, &a) {
                             self.add_contents(m, u.used, a, &mut ready);
+                        } else if needs_remote_top(m, &a, &self.sentinel.settings) {
+                            self.add_remote_top(m, a, &mut ready);
                         } else {
                             alerts.push(a);
                         }
@@ -2179,6 +2197,57 @@ impl Daemon {
         }
     }
 
+    /// Name the biggest folders of a full network share: a short,
+    /// time-boxed look at its top levels on the slow worker (never a walk
+    /// of the whole share; a server that does not answer is left alone).
+    fn add_remote_top(&mut self, m: &Mount, mut a: Alert, ready: &mut Vec<Alert>) {
+        let path = m.path.clone();
+        let budget = Duration::from_secs(10);
+        if self.once {
+            a.body.push_str(&crate::storage::remote_top(&path, budget));
+            ready.push(a);
+            return;
+        }
+        let mut job_alert = a.clone();
+        let submitted = self.slow.submit(move || {
+            let extra = std::panic::catch_unwind(|| crate::storage::remote_top(&path, budget));
+            job_alert.body.push_str(&extra.unwrap_or_default());
+            vec![job_alert]
+        });
+        if !submitted {
+            ready.push(a);
+        }
+    }
+
+    /// Storage probes (ZFS pools, btrfs device errors, hardware RAID, LVM
+    /// thin pools, quotas) on their own worker, every `[storage] every`.
+    fn storage_probe(&mut self, now: i64) -> Vec<crate::probes::Finding> {
+        let st = &self.sentinel.settings;
+        let cfg = st.storage.clone();
+        if !cfg.probes || now - self.last_storage < cfg.every.as_secs() as i64 {
+            return Vec::new();
+        }
+        let (warn, crit) = (st.warn_pct, st.crit_pct);
+        let quota = cfg.quota_alerts.then_some(cfg.quota_pct);
+        let job = move || {
+            let want = crate::storage::Want {
+                health: true,
+                quotas: quota.is_some(),
+                snapshots: false,
+                reserved: false,
+            };
+            crate::storage::findings(&crate::storage::collect(want), warn, crit, quota)
+        };
+        if self.once {
+            self.last_storage = now;
+            return job();
+        }
+        if self.storage.pending() == 0 && self.storage.submit(job) {
+            self.last_storage = now;
+        }
+        Vec::new()
+    }
+
     /// Health probes, once a minute: quick reads of /sys and /proc inline,
     /// SMART (up to 20 s a disk) on its own worker, hourly.
     fn probe(&mut self, now: i64) -> Vec<Alert> {
@@ -2208,6 +2277,7 @@ impl Daemon {
                 self.last_smart = now;
             }
         }
+        findings.extend(self.storage_probe(now));
         for f in findings {
             out.extend(self.sentinel.feed(f, false, now));
         }
@@ -2392,6 +2462,15 @@ impl Daemon {
 /// A tmpfs space alert (not a recovery) says what fills it.
 fn needs_contents(m: &Mount, a: &Alert) -> bool {
     m.fstype == "tmpfs"
+        && a.key == format!("space:{}", m.path)
+        && matches!(a.severity, Severity::Warning | Severity::Critical)
+}
+
+/// A network share's space alert (not a recovery) names its biggest
+/// top-level folders, unless `[storage] remote_top` is off.
+fn needs_remote_top(m: &Mount, a: &Alert, st: &Settings) -> bool {
+    st.storage.remote_top
+        && is_remote(&m.fstype)
         && a.key == format!("space:{}", m.path)
         && matches!(a.severity, Severity::Warning | Severity::Critical)
 }
@@ -2616,7 +2695,7 @@ mod tests {
 30 22 0:50 / /mnt/nas rw - nfs4 nas:/export rw\n";
         let ms = parse_mountinfo(text);
         let paths: Vec<&str> = ms.iter().map(|m| m.path.as_str()).collect();
-        assert_eq!(paths, vec!["/", "/run", "/boot", "/mnt/nas"]);
+        assert_eq!(paths, vec!["/", "/run", "/run/user/0", "/boot", "/mnt/nas"]);
         assert_eq!(unescape_mount("/mnt/srv\\040copy"), "/mnt/srv copy");
     }
 
