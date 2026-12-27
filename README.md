@@ -265,7 +265,7 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 curl -fsSL https://github.com/ftahirops/dux/releases/latest/download/install.sh | sudo sh
 ```
 
-The script picks the package for your system and CPU (x86_64 or arm64),
+The script picks the package for your system and CPU (x86_64 today; arm64 once its packages are published),
 checks its SHA-256 against the release's `SHA256SUMS`, and installs it:
 
 | System | Package |
