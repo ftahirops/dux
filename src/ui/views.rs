@@ -57,6 +57,11 @@ pub struct State {
     /// Picked image identities for bulk removal in Images (`runtime\tid\tname`),
     /// so untagged `<none>` images never collide with each other.
     pub img_picks: BTreeSet<String>,
+    /// Picked stopped containers (`runtime\tid\tname`), unused volumes
+    /// (`runtime\tname`) and log files (by path) for the bulk actions.
+    pub ctr_picks: BTreeSet<String>,
+    pub vol_picks: BTreeSet<String>,
+    pub log_picks: BTreeSet<String>,
     /// Expanded log groups and project groups (by key); everything starts
     /// folded with its total.
     log_open: BTreeSet<String>,
@@ -96,7 +101,8 @@ fn fs_of(item: &Item, docker_root: Option<&str>) -> String {
     let p = match &item.action {
         Action::Remove { path }
         | Action::TailAndTruncate { path, .. }
-        | Action::RemoveTree { path } => {
+        | Action::RemoveTree { path }
+        | Action::RemovePicked { path, .. } => {
             // Measure on the folder: the path itself is gone afterwards.
             path.parent()
                 .map(|d| d.to_path_buf())
@@ -201,6 +207,20 @@ impl Job {
             rx,
             started: Instant::now(),
             finished: None,
+        }
+    }
+
+    /// A finished job with these results, for tests of what follows one.
+    #[cfg(test)]
+    pub(crate) fn finished(items: Vec<Item>, steps: Vec<Step>) -> Job {
+        let (_tx, rx) = channel();
+        Job {
+            title: "test".into(),
+            items,
+            steps,
+            rx,
+            started: Instant::now(),
+            finished: Some(Instant::now()),
         }
     }
 
@@ -398,6 +418,122 @@ pub(crate) fn image_picked_items(r: &Report, picks: &BTreeSet<String>) -> Vec<It
         .map(|(i, _)| i)
         .collect();
     image_items_for_indices(r, &idxs)
+}
+
+pub(crate) fn ctr_pick_key(c: &crate::docker::Container) -> String {
+    format!("{}\t{}\t{}", c.runtime, c.id, c.name)
+}
+
+pub(crate) fn vol_pick_key(v: &crate::docker::Volume) -> String {
+    format!("{}\t{}", v.runtime, v.name)
+}
+
+/// A volume no container uses (the only kind that may be removed).
+pub(crate) fn volume_unused(r: &Report, i: usize) -> bool {
+    r.volumes
+        .get(i)
+        .is_some_and(|v| v.links == 0 && r.users_of_volume(i).is_empty())
+}
+
+/// Can row `i` of a Docker page be picked, and its pick key.
+pub(crate) fn docker_pick(r: &Report, sub: usize, i: usize) -> Option<String> {
+    match sub {
+        D_IMAGES => (!image_in_use(r, i)).then(|| image_pick_key(&r.images[i])),
+        D_CONTAINERS => r
+            .containers
+            .get(i)
+            .filter(|c| !c.running())
+            .map(ctr_pick_key),
+        D_VOLUMES => volume_unused(r, i).then(|| vol_pick_key(&r.volumes[i])),
+        _ => None,
+    }
+}
+
+/// Bytes a row of a Docker page frees when removed.
+fn docker_frees(r: &Report, sub: usize, i: usize) -> u64 {
+    match sub {
+        D_IMAGES => r.images.get(i).map_or(0, |x| x.unique),
+        D_CONTAINERS => r.containers.get(i).map_or(0, |c| c.writable + c.log_bytes),
+        D_VOLUMES => r.volumes.get(i).map_or(0, |v| v.size),
+        _ => 0,
+    }
+}
+
+impl State {
+    /// The picks of a Docker page.
+    pub(crate) fn picks_of(&self, sub: usize) -> Option<&BTreeSet<String>> {
+        match sub {
+            D_IMAGES => Some(&self.img_picks),
+            D_CONTAINERS => Some(&self.ctr_picks),
+            D_VOLUMES => Some(&self.vol_picks),
+            _ => None,
+        }
+    }
+
+    fn picks_mut(&mut self, sub: usize) -> Option<&mut BTreeSet<String>> {
+        match sub {
+            D_IMAGES => Some(&mut self.img_picks),
+            D_CONTAINERS => Some(&mut self.ctr_picks),
+            D_VOLUMES => Some(&mut self.vol_picks),
+            _ => None,
+        }
+    }
+
+    /// Drop picks whose resource is gone or no longer pickable.
+    pub(super) fn prune_picks(&mut self, r: Option<&Report>) {
+        let Some(r) = r else { return };
+        for sub in [D_IMAGES, D_CONTAINERS, D_VOLUMES] {
+            let keys: BTreeSet<String> = (0..docker_rows(r, sub))
+                .filter_map(|i| docker_pick(r, sub, i))
+                .collect();
+            if let Some(p) = self.picks_mut(sub) {
+                p.retain(|k| keys.contains(k));
+            }
+        }
+    }
+}
+
+/// How many rows of a Docker page are picked, and what they free.
+pub(crate) fn docker_picked(r: &Report, sub: usize, st: &State) -> (usize, u64) {
+    let Some(picks) = st.picks_of(sub) else {
+        return (0, 0);
+    };
+    if picks.is_empty() {
+        return (0, 0);
+    }
+    (0..docker_rows(r, sub))
+        .filter(|&i| docker_pick(r, sub, i).is_some_and(|k| picks.contains(&k)))
+        .fold((0, 0), |(n, b), i| (n + 1, b + docker_frees(r, sub, i)))
+}
+
+/// The remove actions for the picked rows of a Docker page.
+pub(crate) fn docker_picked_items(r: &Report, sub: usize, st: &State) -> Vec<Item> {
+    let Some(picks) = st.picks_of(sub) else {
+        return Vec::new();
+    };
+    (0..docker_rows(r, sub))
+        .filter(|&i| docker_pick(r, sub, i).is_some_and(|k| picks.contains(&k)))
+        .filter_map(|i| docker_action(r, sub, i, KeyCode::Char('x')).ok().flatten())
+        .flat_map(|(items, _)| items)
+        .collect()
+}
+
+/// "Images · 3 picked · 1.2 GiB": a box title with its picks.
+fn picked_title(base: &str, (n, b): (usize, u64)) -> String {
+    if n == 0 {
+        base.to_string()
+    } else {
+        format!("{base} · {n} picked · {}", human(b as i64))
+    }
+}
+
+/// The pick mark of a row: "[x]", "[ ]", or " - " when it cannot be picked.
+fn pick_mark(key: Option<String>, picks: &BTreeSet<String>) -> &'static str {
+    match key {
+        None => " - ",
+        Some(k) if picks.contains(&k) => "[x]",
+        Some(_) => "[ ]",
+    }
 }
 
 fn draw_image_action_bar(f: &mut Frame, r: &Report, picks: &BTreeSet<String>, area: Rect) {
@@ -696,6 +832,7 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
         }
         D_CONTAINERS => {
             let cols = [
+                col(super::PICK, 3),
                 col("container", 18).flex(),
                 col("state", 8).p(3),
                 col("stack", 14).p(2),
@@ -710,14 +847,16 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
                 app,
                 area,
                 pn(
-                    "Containers",
-                    format!("{} · x removes a stopped one", r.containers.len()),
+                    &picked_title("Containers", docker_picked(r, D_CONTAINERS, &app.v)),
+                    format!("{} · Space picks a stopped one", r.containers.len()),
                 ),
                 lv(&cols, r.containers.len(), "No containers."),
                 |i| {
                     let c = &r.containers[i];
+                    let mark = pick_mark(docker_pick(r, D_CONTAINERS, i), &app.v.ctr_picks);
                     (
                         vec![
+                            tx(mark),
                             tx(if c.runtime == "podman" {
                                 format!("{} [podman]", c.name)
                             } else {
@@ -731,7 +870,13 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
                             tx(c.mounts.len().to_string()),
                             tx(c.image.clone()),
                         ],
-                        if c.running() { t().ok() } else { t().warn() },
+                        if mark == "[x]" {
+                            t().ok().add_modifier(Modifier::BOLD)
+                        } else if c.running() {
+                            t().ok()
+                        } else {
+                            t().warn()
+                        },
                     )
                 },
             );
@@ -744,7 +889,7 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
                 .map(|&i| r.images[i].unique)
                 .sum();
             let cols = [
-                col("pick", 4),
+                col(super::PICK, 3),
                 col("group", 7).p(2),
                 col("image", 20).flex(),
                 col("size", 11).r().p(3),
@@ -759,7 +904,7 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
                 app,
                 area,
                 pn(
-                    "Images",
+                    &picked_title("Images", docker_picked(r, D_IMAGES, &app.v)),
                     format!(
                         "{} · {n_unused} unused, {}",
                         r.images.len(),
@@ -813,6 +958,7 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
         }
         D_VOLUMES => {
             let cols = [
+                col(super::PICK, 3),
                 col("status", 7),
                 col("volume", 20).flex(),
                 col("size", 11).r(),
@@ -825,9 +971,9 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
                 app,
                 area,
                 pn(
-                    "Volumes",
+                    &picked_title("Volumes", docker_picked(r, D_VOLUMES, &app.v)),
                     format!(
-                        "{}, {} · x removes an unused one (RISKY)",
+                        "{}, {} · Space picks an unused one (RISKY)",
                         r.volumes.len(),
                         human(r.volumes_total() as i64)
                     ),
@@ -841,8 +987,10 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
                         .map(|&c| r.containers[c].name.clone())
                         .collect();
                     let unused = v.links == 0 && users.is_empty();
+                    let mark = pick_mark(docker_pick(r, D_VOLUMES, i), &app.v.vol_picks);
                     (
                         vec![
+                            tx(mark),
                             tx(if unused { "UNUSED" } else { "IN USE" }),
                             tx(v.compose_name.clone().unwrap_or_else(|| v.name.clone())),
                             tx(human(v.size as i64)),
@@ -850,7 +998,13 @@ fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect
                             tx(if unused { "-".into() } else { users.join(", ") }),
                             tx(v.mountpoint.clone()),
                         ],
-                        if unused { t().warn() } else { t().text() },
+                        if mark == "[x]" {
+                            t().ok().add_modifier(Modifier::BOLD)
+                        } else if unused {
+                            t().warn()
+                        } else {
+                            t().text()
+                        },
                     )
                 },
             );
@@ -1718,6 +1872,59 @@ fn log_rows(app: &App, groups: &[LogGroup]) -> Vec<LogRow> {
     out
 }
 
+/// The action for a picked log: a rotated copy is removed, an active text
+/// log truncated; None when neither may be done to it.
+pub(crate) fn log_pick_item(l: &LogFile) -> Option<Item> {
+    if l.rotated {
+        log_remove_items(std::iter::once(l))
+            .ok()
+            .and_then(|mut v| v.pop())
+    } else {
+        log_truncate_item(l).ok()
+    }
+}
+
+/// How many logs are picked and what acting on them frees.
+pub(super) fn log_picked(app: &App) -> (usize, u64) {
+    if app.v.log_picks.is_empty() {
+        return (0, 0);
+    }
+    app.data
+        .logs
+        .iter()
+        .filter(|l| app.v.log_picks.contains(&l.path))
+        .filter_map(log_pick_item)
+        .fold((0, 0), |(n, b), i| (n + 1, b + i.frees))
+}
+
+/// The actions for the picked logs: remove rotated, truncate active.
+pub(super) fn log_picked_items(app: &App) -> Vec<Item> {
+    app.data
+        .logs
+        .iter()
+        .filter(|l| app.v.log_picks.contains(&l.path))
+        .filter_map(log_pick_item)
+        .collect()
+}
+
+/// The pick mark of a log group: all, some or none of what can be picked.
+fn group_mark(app: &App, g: &LogGroup) -> &'static str {
+    let can: Vec<&str> = g
+        .files
+        .iter()
+        .map(|&i| &app.data.logs[i])
+        .filter(|l| log_pick_item(l).is_some())
+        .map(|l| l.path.as_str())
+        .collect();
+    let on = can.iter().filter(|p| app.v.log_picks.contains(**p)).count();
+    match (can.len(), on) {
+        (0, _) => " - ",
+        (n, k) if k == n => "[x]",
+        (_, 0) => "[ ]",
+        _ => "[-]",
+    }
+}
+
 /// The last few lines of a text log, bounded and made printable.
 pub(crate) fn tail_lines(path: &str, n: usize) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -1785,6 +1992,7 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
         28,
     );
     let cols = [
+        col(super::PICK, 3),
         col("log group / file", name_w),
         col("kind / writer", kind_w).p(2),
         col("size", 11).r(),
@@ -1797,7 +2005,7 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
         app,
         list,
         panel(
-            "Logs",
+            &picked_title("Logs", log_picked(app)),
             &format!(
                 "{} in {} files · {} groups · journal {}",
                 human(total as i64),
@@ -1824,6 +2032,7 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
                 let open = app.v.log_open.contains(&g.key);
                 (
                     vec![
+                        tx(group_mark(app, g)),
                         tx(format!("{} {}", if open { "▾" } else { "▸" }, g.owner)),
                         tx(g.category),
                         tx(human(g.total as i64)),
@@ -1851,8 +2060,14 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
                 } else {
                     "active"
                 };
+                let mark = match log_pick_item(l) {
+                    None => " - ",
+                    Some(_) if app.v.log_picks.contains(&l.path) => "[x]",
+                    Some(_) => "[ ]",
+                };
                 (
                     vec![
+                        tx(mark),
                         tx(format!(
                             "    {}",
                             l.path.rsplit('/').next().unwrap_or(&l.path)
@@ -1863,7 +2078,13 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
                         tx(""),
                         tx(crate::insight::age_text(l.mtime, now)),
                     ],
-                    if l.rotated { t().muted() } else { t().text() },
+                    if mark == "[x]" {
+                        t().ok().add_modifier(Modifier::BOLD)
+                    } else if l.rotated {
+                        t().muted()
+                    } else {
+                        t().text()
+                    },
                 )
             }
         },
@@ -1912,7 +2133,7 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
                 },
             ));
             lines.push(Line::styled(
-                "Enter shows its files · x removes its rotated copies",
+                "Enter shows its files · Space picks them · x removes its rotated copies",
                 t().muted(),
             ));
         }
@@ -2351,7 +2572,7 @@ fn top3(mut v: Vec<(String, u64)>) -> Vec<(String, u64)> {
     v
 }
 
-/// The groups of view 3 with their sizes, biggest first.
+/// The groups of view 4 with their sizes, biggest first.
 pub(super) fn overview_rows(app: &App) -> Vec<GroupRow> {
     let mut v = Vec::new();
     match &app.data.docker {
@@ -2484,7 +2705,7 @@ pub(super) fn draw_overview(f: &mut Frame, app: &App, area: Rect) {
         )));
     }
     note.push(Line::styled(
-        "Everything else on the disk: 1 Disk usage. What can be cleaned: 4 Cleanup.",
+        "Everything else on the disk: 1 Disk usage and 2 Disk map. What can be cleaned: 5 Cleanup.",
         t().muted(),
     ));
     // The note box is as tall as its wrapped text.
@@ -2773,18 +2994,8 @@ fn confirm(app: &mut App, items: Vec<Item>, force_risky: bool) {
 
 /// Keys for the organised views. Returns true when the key was handled.
 pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
-    // While a scan runs the view is hidden and its data is about to be
-    // replaced: no actions until it finishes.
-    if app.loading
-        && matches!(app.tab, DOCKER | LOGS | PROJECTS)
-        && matches!(
-            code,
-            KeyCode::Char('t' | 'x' | 'b' | 'v' | 'u' | 'A' | 'a') | KeyCode::Enter
-        )
-    {
-        app.message = "Scanning; actions are available when the scan finishes.".into();
-        return true;
-    }
+    // A scan running in the background blocks nothing: every action
+    // checks its target again when it runs (SAFE-5).
     match app.tab {
         DOCKER => {
             let Some(r) = app.data.docker.clone() else {
@@ -2876,6 +3087,71 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
                     }
                     true
                 }
+                KeyCode::Char(' ') if matches!(app.v.dsub, D_CONTAINERS | D_VOLUMES) => {
+                    let sub = app.v.dsub;
+                    let n = docker_rows(&r, sub);
+                    if n > 0 {
+                        let i = app.sel[DOCKER].min(n - 1);
+                        match docker_pick(&r, sub, i) {
+                            None => {
+                                app.message = if sub == D_CONTAINERS {
+                                    "This container is running; only stopped ones can be picked."
+                                        .into()
+                                } else {
+                                    "This volume is used by a container; only unused ones can be picked."
+                                        .into()
+                                }
+                            }
+                            Some(k) => {
+                                if let Some(p) = app.v.picks_mut(sub) {
+                                    if !p.remove(&k) {
+                                        p.insert(k);
+                                    }
+                                }
+                                app.sel[DOCKER] = (i + 1).min(n - 1);
+                            }
+                        }
+                    }
+                    true
+                }
+                KeyCode::Char('a') if matches!(app.v.dsub, D_CONTAINERS | D_VOLUMES) => {
+                    let sub = app.v.dsub;
+                    let keys: Vec<String> = (0..docker_rows(&r, sub))
+                        .filter_map(|i| docker_pick(&r, sub, i))
+                        .collect();
+                    if let Some(p) = app.v.picks_mut(sub) {
+                        p.extend(keys.iter().cloned());
+                    }
+                    app.message = format!(
+                        "Picked {} {} · A removes them (asks first), c clears.",
+                        keys.len(),
+                        if sub == D_CONTAINERS {
+                            "stopped containers"
+                        } else {
+                            "unused volumes"
+                        }
+                    );
+                    true
+                }
+                KeyCode::Char('c') if matches!(app.v.dsub, D_CONTAINERS | D_VOLUMES) => {
+                    if let Some(p) = app.v.picks_mut(app.v.dsub) {
+                        p.clear();
+                    }
+                    app.message = "Picks cleared.".into();
+                    true
+                }
+                KeyCode::Char('A') if matches!(app.v.dsub, D_CONTAINERS | D_VOLUMES) => {
+                    let sub = app.v.dsub;
+                    let items = docker_picked_items(&r, sub, &app.v);
+                    if items.is_empty() {
+                        app.message = "Nothing picked: Space picks a row, a picks all.".into();
+                    } else {
+                        // Containers may hold the only copy of data; volumes do.
+                        // The picks are cleared when the confirmation is accepted.
+                        confirm(app, items, true);
+                    }
+                    true
+                }
                 KeyCode::Right | KeyCode::Left => {
                     let n = DSUB.len();
                     let to = if code == KeyCode::Right {
@@ -2901,7 +3177,80 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
             }
         }
         LOGS => match code {
-            KeyCode::Enter | KeyCode::Char(' ') => {
+            KeyCode::Char(' ') => {
+                let groups = log_groups(app);
+                let rows = log_rows(app, &groups);
+                let files: Vec<usize> = match rows.get(app.sel[LOGS]) {
+                    Some(LogRow::Group(gi)) => groups[*gi].files.clone(),
+                    Some(LogRow::File(_, li)) => vec![*li],
+                    None => Vec::new(),
+                };
+                let paths: Vec<String> = files
+                    .iter()
+                    .map(|&i| &app.data.logs[i])
+                    .filter(|l| log_pick_item(l).is_some())
+                    .map(|l| l.path.clone())
+                    .collect();
+                if paths.is_empty() {
+                    app.message = if files.is_empty() {
+                        String::new()
+                    } else {
+                        "Nothing here can be picked: protected, binary, or a rotated copy still open."
+                            .into()
+                    };
+                } else {
+                    let all_on = paths.iter().all(|p| app.v.log_picks.contains(p));
+                    for p in paths {
+                        if all_on {
+                            app.v.log_picks.remove(&p);
+                        } else {
+                            app.v.log_picks.insert(p);
+                        }
+                    }
+                    app.sel[LOGS] = (app.sel[LOGS] + 1).min(rows.len().saturating_sub(1));
+                }
+                true
+            }
+            KeyCode::Char(c @ ('a' | 'r')) => {
+                // a: everything that can be picked on the rows shown (a
+                // folded group stands for its files); r: every rotated copy.
+                let paths: Vec<String> = app
+                    .data
+                    .logs
+                    .iter()
+                    .filter(|l| c == 'a' || l.rotated)
+                    .filter(|l| log_pick_item(l).is_some())
+                    .map(|l| l.path.clone())
+                    .collect();
+                let n = paths.len();
+                app.v.log_picks.extend(paths);
+                app.message = if n == 0 {
+                    "Nothing to pick.".into()
+                } else {
+                    format!(
+                        "Picked {n} {} · A acts on them (asks first), c clears.",
+                        if c == 'r' { "rotated logs" } else { "logs" }
+                    )
+                };
+                true
+            }
+            KeyCode::Char('c') => {
+                app.v.log_picks.clear();
+                app.message = "Picks cleared.".into();
+                true
+            }
+            KeyCode::Char('A') => {
+                let items = log_picked_items(app);
+                if items.is_empty() {
+                    app.message =
+                        "Nothing picked: Space picks a log or a group, a all, r all rotated."
+                            .into();
+                } else {
+                    confirm(app, items, false);
+                }
+                true
+            }
+            KeyCode::Enter => {
                 let groups = log_groups(app);
                 let rows = log_rows(app, &groups);
                 let gi = match rows.get(app.sel[LOGS]) {
