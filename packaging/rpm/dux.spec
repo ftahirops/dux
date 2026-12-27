@@ -6,7 +6,8 @@ Release:        %{dux_release}
 Summary:        Disk-full alerts, folder attribution and safe cleanup
 License:        PolyForm-Noncommercial-1.0.0
 URL:            https://github.com/ftahirops/dux
-BuildArch:      %{dux_arch}
+# No BuildArch: build-rpm.sh passes --target, so an aarch64 package can be
+# built on an x86_64 host (rpmbuild refuses a BuildArch the host cannot run).
 Recommends:     curl
 Recommends:     util-linux
 Suggests:       smartmontools
