@@ -1092,4 +1092,215 @@ mod tests {
             assert!(!e.is_empty());
         }
     }
+
+    #[test]
+    fn apt_simulation_grammar_edge_cases_fail_closed() {
+        let ok = "Reading package lists...\nDel libfoo 1.2-3 [100 kB]\nDel libbar [2.0] [5 kB]\nDel libbar [2.0] [5 kB]\nRemv oldpkg [1.0] (stale)\nRemv nover (note)\nRemv plain\n\nlowercase noise\n";
+        let v = parse_apt_autoclean(ok).unwrap();
+        let names: Vec<(&str, Option<&str>)> = v
+            .iter()
+            .map(|c| (c.name.as_str(), c.version.as_deref()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("libfoo", Some("1.2-3")),
+                ("libbar", Some("2.0")),
+                ("oldpkg", Some("1.0")),
+                ("nover", None),
+                ("plain", None),
+            ]
+        );
+        for bad in [
+            "Remv \n",
+            "Remv Bad_Name\n",
+            "Remv pkg [1.0\n",
+            "Remv pkg [ ]\n",
+            "Remv pkg [1.0] trailing\n",
+            "Del pkg [1.0] (paren)\n",
+            "Del pkg (1.0)\n",
+            "Del pkg 1.0 trailing\n",
+            "Remv pkg junk\n",
+            "Purg pkg\n",
+            "Unknown\n",
+        ] {
+            assert!(parse_apt_autoclean(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            parse_apt_removals("Del x 1\n").is_ok(),
+            "Del ignored for removals"
+        );
+        assert!(simulate_apt("install").is_err());
+    }
+
+    #[test]
+    fn dpkg_rpm_and_dnf_tables_reject_malformed_rows() {
+        let t = parse_dpkg_status_table(
+            "libc6\tyes\trequired\nfoo\tno\toptional\n\nbar\tno\trequired\n",
+        )
+        .unwrap();
+        assert_eq!(t.into_iter().collect::<Vec<_>>(), vec!["bar", "libc6"]);
+        assert!(parse_dpkg_status_table("only\ttwo\n").is_err());
+        assert!(parse_dpkg_status_table("Bad\tno\tx\n").is_err());
+        assert!(running_kernel_package().starts_with("linux-image-"));
+
+        let m = parse_rpm_qa_sizes("bash.x86_64\t100\ngpg-pubkey.(none)\t0\n\n").unwrap();
+        assert_eq!(m.get("bash.x86_64"), Some(&100));
+        for bad in [
+            "bash\t1\n",
+            "bash.x86_64 1\n",
+            "bash.x86_64\t-1\n",
+            "ba sh.x86_64\t1\n",
+        ] {
+            assert!(parse_rpm_qa_sizes(bad).is_err(), "{bad:?}");
+        }
+
+        let dnf = "Obsoleting packages\nnew.x86_64 2-1.fc43 updates\n  old.x86_64 1-1.fc43 @System\n  old.x86_64 1-1.fc43 @System\n";
+        assert!(parse_dnf_obsoletes(dnf).is_err(), "@ is not a repo token");
+        let dnf = "Obsoleting packages\r\nnew.x86_64 2-1.fc43 updates\n\n  old.x86_64 1-1.fc43 installed\n  old.x86_64 1-1.fc43 installed\n";
+        let v = parse_dnf_obsoletes(dnf).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].name, "old.x86_64");
+        for bad in [
+            "",
+            "Wrong header\n",
+            "Obsoleting packages\n  two fields\n",
+            "Obsoleting packages\n  noarch 1 repo\n",
+            "Obsoleting packages\n  x.X 1 repo\n",
+            "Obsoleting packages\n  x.x86_64 [1] repo\n",
+        ] {
+            assert!(parse_dnf_obsoletes(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(rpm_base_name("kernel-core.x86_64"), "kernel-core");
+        assert_eq!(rpm_base_name("plain"), "plain");
+        let prot: BTreeSet<String> = ["mine".to_string()].into();
+        let pk = |n: &str| PackageChange {
+            name: n.into(),
+            version: None,
+        };
+        let r = screen_rpm_removals(
+            &[
+                pk("bash.x86_64"),
+                pk("kernel-core.x86_64"),
+                pk("mine.noarch"),
+            ],
+            &prot,
+        )
+        .unwrap_err();
+        assert_eq!(r.len(), 3, "{r:?}");
+        assert!(screen_rpm_removals(&[pk("leaf.noarch")], &prot).is_ok());
+        let ess: BTreeSet<String> = ["libc6".to_string()].into();
+        let r = screen_removals(
+            &[
+                pk("libc6"),
+                pk("mine"),
+                pk("linux-headers-6.8"),
+                pk("linux-modules-6.8"),
+            ],
+            &ess,
+            &prot,
+        )
+        .unwrap_err();
+        assert_eq!(r.len(), 4, "{r:?}");
+    }
+
+    #[test]
+    fn paccache_report_and_archive_sizes_edge_cases() {
+        let cache = Path::new("/var/cache/pacman/pkg");
+        let good = "==> Candidate packages:\n/var/cache/pacman/pkg/a-1-1-x86_64.pkg.tar.zst\n\n==> finished dry run: 1 candidates (disk space saved: 1 MiB)\n";
+        assert_eq!(parse_paccache_report(good, cache).unwrap().len(), 1);
+        assert!(parse_paccache_report("", cache).unwrap().is_empty());
+        for bad in [
+            "==> Candidate packages:\n==> Candidate packages:\n",
+            "==> finished dry run: 0 candidates (disk space saved: 0 B)\n==> finished dry run: 0 candidates (disk space saved: 0 B)\n",
+            "==> finished dry run: nope\n",
+            "==> finished dry run: x candidates (disk space saved: 0 B)\n",
+            "==> finished dry run: 0 other\n",
+            "==> something else\n",
+            "Error: bad\n",
+            "==> finished dry run: 0 candidates (disk space saved: 0 B)\n/var/cache/pacman/pkg/a-1-1-x86_64.pkg.tar.zst\n",
+            "==> finished dry run: 2 candidates (disk space saved: 0 B)\n",
+            "/var/cache/pacman/pkg/a-1-1-x86_64.pkg.tar.zst\n",
+        ] {
+            assert!(parse_paccache_report(bad, cache).is_err(), "{bad:?}");
+        }
+        for bad in [
+            "/var/cache/pacman/pkg/a b-1-1-x86_64.pkg.tar.zst\n",
+            " /var/cache/pacman/pkg/a-1-1-x86_64.pkg.tar.zst\n",
+            "/elsewhere/a-1-1-x86_64.pkg.tar.zst\n",
+            "/var/cache/pacman/pkg\n",
+            "/var/cache/pacman/pkg/../x-1-1-any.pkg.tar.zst\n",
+            "/var/cache/pacman/pkg/a.pkg.tar.zst.pkg.tar.zst\n",
+            "/var/cache/pacman/pkg/a-1-1-x86_64.pkg.tar.\n",
+            "/var/cache/pacman/pkg/readme.txt\n",
+        ] {
+            assert!(parse_paccache_paths(bad, cache).is_err(), "{bad:?}");
+        }
+        let dup = "/var/cache/pacman/pkg/a-1-1-x86_64.pkg.tar.zst\n/var/cache/pacman/pkg/a-1-1-x86_64.pkg.tar.zst\n";
+        assert_eq!(parse_paccache_paths(dup, cache).unwrap().len(), 1);
+        assert_eq!(
+            arch_pkg_name_from_filename("a-b-1.0-1-any.pkg.tar"),
+            Some("a-b".into())
+        );
+        assert_eq!(arch_pkg_name_from_filename("x.tar.zst"), None);
+        assert_eq!(arch_pkg_name_from_filename("1-1-any.pkg.tar.zst"), None);
+        assert_eq!(arch_pkg_name_from_filename(".bad-1-1-any.pkg.tar.xz"), None);
+        let f = |n: &str| PathBuf::from(format!("/c/{n}"));
+        let cache_files = vec![
+            f("a-1-1-any.pkg.tar.zst"),
+            f("a-2-1-any.pkg.tar.zst"),
+            f("a-3-1-any.pkg.tar.zst"),
+            f("README"),
+        ];
+        assert!(verify_pacman_keep_two(&cache_files, &[f("a-1-1-any.pkg.tar.zst")]).is_ok());
+        assert!(verify_pacman_keep_two(
+            &cache_files,
+            &[f("a-1-1-any.pkg.tar.zst"), f("a-2-1-any.pkg.tar.zst")]
+        )
+        .is_err());
+        assert!(verify_pacman_keep_two(&cache_files, &[f("b-1-1-any.pkg.tar.zst")]).is_err());
+        assert!(verify_pacman_keep_two(&cache_files, &[f("README")]).is_err());
+
+        let d = std::env::temp_dir().join(format!("dux-pkg-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("foo_1.0_amd64.deb"), vec![b'x'; 5000]).unwrap();
+        std::fs::write(d.join("other_1.0_amd64.deb"), b"x").unwrap();
+        std::fs::write(d.join("nounderscore.deb"), b"x").unwrap();
+        std::fs::write(d.join("foo.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(d.join("foo_1.0_amd64.deb"), d.join("foo_2.0_amd64.deb"))
+            .unwrap();
+        let pk = |n: &str| PackageChange {
+            name: n.into(),
+            version: None,
+        };
+        let sizes = archive_sizes_for_packages(&d, &[pk("foo"), pk("gone")]);
+        assert!(sizes["foo"] >= 4096, "{sizes:?}");
+        assert_eq!(sizes["gone"], 0);
+        assert!(!sizes.contains_key("other"));
+        assert_eq!(
+            archive_sizes_for_packages(&d.join("absent"), &[pk("foo")])["foo"],
+            0
+        );
+        // Protected package list: missing is empty, a bad name is refused.
+        assert!(load_protected_packages(&d.join("absent"))
+            .unwrap()
+            .is_empty());
+        let lst = d.join("protect");
+        std::fs::write(&lst, "# comment\n\nmine\n").unwrap();
+        if unsafe { libc::geteuid() } == 0 {
+            std::fs::set_permissions(&lst, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(load_protected_packages(&lst).unwrap().len(), 1);
+            std::fs::write(&lst, "Bad Name\n").unwrap();
+            assert!(load_protected_packages(&lst).is_err());
+            std::fs::set_permissions(&lst, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(
+                load_protected_packages(&lst).is_err(),
+                "world-writable refused"
+            );
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(trusted_tool("").is_none() && trusted_tool("a/b").is_none());
+        assert!(run_pinned("definitely-not-a-tool-xyz", &[], Duration::from_secs(1)).is_err());
+    }
 }
