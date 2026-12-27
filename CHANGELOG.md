@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 (unreleased)
+
+- Undo: CAUTION/RISKY deletes, duplicates and hand-picked files go to a per-disk quarantine for 7 days (`[quarantine] days`); `dux undo` lists, restores and purges; History `u` restores; `--no-quarantine` and TUI `p`/`P` delete at once; automatic cleanup purges the oldest quarantine first.
+- Log rotation check in `dux logs`, `dux fix`, Cleanup and `--json`: logs with no logrotate rule, rules failing `logrotate -d`, rules without compress or a size limit; dux can write a checked rule, `dux logs --remove-rule NAME` removes it.
+- Compress rotated logs (SAFE gzip), from `dux fix`, Cleanup, Logs `z`, and as an automatic cleanup action (`compress_logs`, off by default).
+- `dux dupes [PATH]` and Usage by group `f` Duplicates: same-content files of 1 MiB+ (size, edges, SHA-256), Docker volumes and container layers by name, images under several tags; RISKY, picked by hand, last copy never removed.
+- Storage: every host tmpfs watched; ZFS pools, btrfs device errors, hardware RAID, LVM thin pools and quotas alerted; doctor STORAGE section; snapshots and reserved blocks named behind a df/du gap; a full network share's alert names its biggest folders; storage alerts clear when the pool/volume/quota is gone.
+- 50 built-in cleaners: Kubernetes nodes, APT autoremove, paccache, zypper, DNF obsolete, yum, Flatpak, old RPM kernels, browser and IDE caches, `git gc` as the repo owner, MySQL binlog purge and inactive PostgreSQL slot (RISKY, typed confirmation); RISKY rules refuse `--yes`.
+- `dux biggest --older-than/--newer-than`; Disk usage `o` shows only what has not changed for 30, 90 or 365 days.
+- arm64 (aarch64) packages and static binary.
+
 ## 1.3.1 (2026-12-27)
 
 - `dux web` with `--token` or `DUX_WEB_TOKEN` no longer prints the token or copies it to `/run/dux/web-token`; only a random token is stored there.

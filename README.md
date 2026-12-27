@@ -17,6 +17,8 @@ dux fix             every cleanup suggestion, rated; pick and apply (--dry-run, 
 dux cleaners        cleaner registry: list, validate, apply (preview-first, typed local rules)
 dux fix --explain   read-only cleaner explanation by ID (with --details, --offset, --limit, --json)
 dux leaks           deleted files still held open: space you cannot see
+dux dupes [PATH]    duplicate files (and Docker images under several tags); pick copies to remove
+dux undo            the quarantine: list, restore (dux undo ID) or purge what dux removed
 dux io              live disk I/O: who writes and reads which files
 dux analyze --json  one versioned document (dux.analyze/1) for platforms and scripts
 dux web             read-only web dashboard, JSON API and Prometheus metrics
@@ -33,13 +35,49 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 `--fresh` walks the disk now.
 
 `dux --version` shows the exact release and commit (for example
-`dux 1.3.1 (<commit>)`).
+`dux 1.4.0 (<commit>)`).
 
-> **Release 1.3.1**, built to the approved specification
+> **Release 1.4.0**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md) and cleaner development spec
-> [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64
+> [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64 and arm64
 > (`.deb`, `.rpm`, static musl binary). Platforms that embed dux: see
 > [docs/INTEGRATION.md](docs/INTEGRATION.md).
+
+## What is new in 1.4
+
+- **Undo:** CAUTION and RISKY deletes, duplicates and files you pick by hand
+  are moved to a quarantine on the same disk for 7 days (`[quarantine] days`).
+  `dux undo` lists it, `dux undo ID` restores (never over an existing path),
+  `dux undo --purge ID|--all|--older-than DAYS` deletes for good; History `u`
+  restores. SAFE items (caches, rotated logs, the journal) are deleted at once.
+  On a disk at 95 %+ dux warns that quarantine frees nothing until purged and
+  offers delete-now (`--no-quarantine`, or `p`/`P` in a confirmation).
+- **Log rotation check:** `dux logs` reports big or growing logs no logrotate
+  rule covers, rules that fail `logrotate -d`, and rules without compress or a
+  size limit. dux can write a checked rule (`/etc/logrotate.d/dux-NAME`, shown
+  in full first); `dux logs --remove-rule NAME` removes it.
+- **Compress rotated logs:** uncompressed rotated logs become `.gz` (SAFE),
+  from `dux fix`, Cleanup or `z` in the Logs view; also an automatic cleanup
+  action you approve separately (`compress_logs`).
+- **Duplicate files:** `dux dupes [PATH]` and Usage by group `f`: same-content
+  files of 1 MiB+, Docker volumes and container layers included (always
+  kept), and Docker images under several tags. You pick the copies to remove
+  (RISKY, quarantined); the copy that stays is read again first, so the last
+  copy is never removed.
+- **Storage checks:** every tmpfs, ZFS pools, btrfs device errors, hardware
+  RAID (storcli, perccli, ssacli), LVM thin pools and user/group/project quotas
+  are alerted when those tools are installed; `dux doctor` and `dux where`
+  name snapshots and reserved blocks behind a df/du gap; a full network share's
+  alert names its biggest folders. Report-only: dux never deletes snapshots.
+- **More cleaners (50 built-in):** Kubernetes nodes (`crictl rmi --prune`, dead
+  pods' logs, orphaned emptyDir), APT autoremove, paccache, zypper, DNF
+  obsolete, yum, unused Flatpak runtimes, old RPM kernels (running kernel
+  kept), browser and VS Code/Cursor/JetBrains caches, `git gc` for bloated
+  repos, and RISKY database actions: MySQL binlog purge (7 days, never the
+  current log) and dropping an inactive PostgreSQL replication slot by name.
+- **Old files:** `dux biggest --older-than 90d` (d/w/m/y); Disk usage `o` shows
+  only what has not changed for 30, 90 or 365 days.
+- **arm64:** packages and a static binary for 64-bit ARM.
 
 ## What is new in 1.3
 
@@ -79,7 +117,7 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 
 ## What is new in 1.2
 
-- **Cleaner registry with 35 built-in previews and manual rules**, all
+- **Cleaner registry with built-in previews and manual rules** (35 in 1.2, 50 in 1.4), all
   `auto = false` and never auto-applied. Built-in TOML definitions are compiled
   into the binary and parsed by the same strict validator used for local files:
   unknown keys rejected at every level, closed enum domains, numeric and array
@@ -345,8 +383,8 @@ Built-in definitions (every one `auto = false`; summary rows expose the exact
 | `builtin.npm-cache` | `~/.npm/_cacache` content blobs (30d+) | SAFE · manual files |
 | `builtin.pip-cache` | `~/.cache/pip` files (30d+) | SAFE · manual files |
 | `builtin.apt-autoclean` | APT obsolete package archives (`apt-get` simulation) | SAFE · manual native |
-| `builtin.apt-autoremove-preview` | APT `autoremove` packages (simulated, screened) | CAUTION · report-only |
-| `builtin.pacman-cache-preview` | Pacman cache (`paccache -d -k 2`, keeps ≥2 versions) | CAUTION · report-only |
+| `builtin.apt-autoremove-preview` | APT `autoremove --purge` packages (simulated, screened; exact set re-checked) | CAUTION · manual native |
+| `builtin.pacman-cache-preview` | Pacman cache (`paccache -r -k 2`, keeps ≥2 versions) | CAUTION · manual native |
 | `builtin.yarn-cache` | `~/.cache/yarn` files (30d+; project `.yarn/cache` never targeted) | CAUTION · manual files |
 | `builtin.pnpm-store` | `~/.local/share/pnpm/store` unlinked files (reported) | CAUTION · report-only |
 | `builtin.bun-cache` | `~/.bun/install/cache` files (30d+) | CAUTION · manual files |
@@ -359,8 +397,8 @@ Built-in definitions (every one `auto = false`; summary rows expose the exact
 | `builtin.gradle-cache` | `~/.gradle/caches` (daemon/lock files checked) | CAUTION · manual files |
 | `builtin.maven-cache` | `~/.m2/repository` (local `mvn install` artifacts kept, CAUTION) | CAUTION · manual files |
 | `builtin.dnf-cache-preview` | Cached `*.rpm` in `/var/cache/libdnf5` & `/var/cache/dnf` (≥16 MiB) | SAFE · report-only |
-| `builtin.dnf-obsolete-preview` | Installed obsoleted RPMs (`--cacheonly`; core/kernel refused) | CAUTION · report-only |
-| `builtin.zypper-cache-preview` | `*.rpm` strictly inside `/var/cache/zypp/packages` only | CAUTION · report-only |
+| `builtin.dnf-obsolete-preview` | Installed obsoleted RPMs (`dnf remove` of the exact previewed set, `rpm -e --test` first; core/kernel refused) | CAUTION · manual native |
+| `builtin.zypper-cache-preview` | `zypper clean --all` (packages and metadata under `/var/cache/zypp`) | CAUTION · manual native |
 | `builtin.apt-lists-preview` | `/var/lib/apt/lists` indexes (offline impact explained) | CAUTION · report-only |
 | `builtin.composer-cache` | `~/.cache/composer` (VCS/git clone dirs excluded) | SAFE · manual files |
 | `builtin.ci-github-actions` | Registered GHA `_work/<job>` (7d idle, credentials/.git/artifacts kept) | CAUTION · manual files |
@@ -371,15 +409,29 @@ Built-in definitions (every one `auto = false`; summary rows expose the exact
 | `builtin.docker-runtime-preview` | Docker daemon `system df` summary (Images + Build Cache) | CAUTION · report-only |
 | `builtin.podman-runtime-preview` | Podman `system df` summary (images/build cache) | CAUTION · report-only |
 | `builtin.buildkit-runtime-preview` | BuildKit cache via `system df` Build Cache row | CAUTION · report-only |
-| `builtin.containerd-runtime-preview` | Unreferenced CRI images via `crictl` (running+stopped refs kept) | CAUTION · report-only |
+| `builtin.containerd-runtime-preview` | Unreferenced CRI images, `crictl rmi --prune` (running, stopped and pinned images kept) | CAUTION · manual native |
 | `builtin.terraform-cache` | `~/.terraform.d/plugin-cache` (state/tfvars/secrets guarded) | CAUTION · report-only |
 | `builtin.ansible-cache` | `~/.ansible/tmp` only (inventories/vault/collections untouched) | CAUTION · manual files |
 | `builtin.pulumi-plugins` | `~/.pulumi/plugins` only (`stacks` state never touched) | CAUTION · manual files |
 | `builtin.huggingface-cache` | HF hub `blobs/`: unreferenced blobs + stale `.incomplete` (snapshot refs kept) | CAUTION · manual files |
+| `builtin.yum-clean` | `yum clean all` (hosts with yum and no dnf) | SAFE · manual native |
+| `builtin.flatpak-unused` | `flatpak uninstall --system --unused` | CAUTION · manual native |
+| `builtin.rpm-old-kernels` | Old RPM kernels beyond `installonly_limit` (≥2); running kernel refused | CAUTION · manual native |
+| `builtin.kubelet-dead-pod-logs` | `/var/log/pods` logs of pods `crictl pods` no longer lists | SAFE · manual files |
+| `builtin.kubelet-orphan-emptydir` | emptyDir volumes of deleted pods | CAUTION · manual files |
+| `builtin.chrome-cache` / `builtin.chromium-cache` | `~/.cache/google-chrome`, `~/.cache/chromium` | SAFE · manual files |
+| `builtin.firefox-cache` | `~/.cache/mozilla/firefox/*/cache2` only (profiles in `~/.mozilla` never) | SAFE · manual files |
+| `builtin.vscode-server-cache` | VS Code Server VSIX cache and logs | SAFE · manual files |
+| `builtin.vscode-server-old` / `builtin.cursor-server-old` | Old server versions (newest kept) | CAUTION · manual files |
+| `builtin.jetbrains-cache` | `~/.cache/JetBrains` | CAUTION · manual files |
+| `builtin.mysql-binlogs` | `PURGE BINARY LOGS` older than 7 days (current log kept; refused with lagging replicas) | RISKY · typed confirmation |
+| `builtin.pg-inactive-slot` | Drop an inactive PostgreSQL replication slot holding WAL | RISKY · typed slot name |
+| `builtin.pg-wal-report` | PostgreSQL WAL size, inactive slots, archiver failures | report-only |
 
 "manual files" built-ins apply through `dux cleaners apply ID --yes` (or
 `--confirm <exact target path>`; typed confirmation is recommended for CAUTION
-rules such as CI, proxy and Maven caches); "manual native" runs only its fixed native tool
+rules such as CI, proxy and Maven caches; RISKY rules refuse `--yes` and need `--confirm <text>`
+or `--interactive`); "manual native" runs only its fixed native tool
 command after fresh simulation parity; **report-only** rules never execute from
 dux and instead print exact review data and operator command hints.
 
@@ -467,19 +519,20 @@ emptied stay watched; if one grows back fast, dux alerts and names the writer.
 `dux` opens six views, instantly from the last scan while a new one runs in
 the background (nothing ever waits for a scan):
 
-1. **Disk usage**: folder browser, biggest first, with a disk selector (`d`).
+1. **Disk usage**: folder browser, biggest first, with a disk selector (`d`);
+   `o` shows only what has not changed for 30, 90 or 365 days.
 2. **Disk map**: the same folder as a block map (WinDirStat style): each
    block's area is its share; click or Enter opens it, Esc goes up; what the
    selected block holds is listed underneath.
 3. **Activity**: disk I/O now and who writes (`f` freezes it).
 4. **Usage by group**: an Overview of every group's size and what is biggest
    in it, then each group in detail: `o` Overview, `d` Docker, `p` Projects,
-   `s` Services, `l` Logs. A git repository is one project; projects are
-   grouped by folder.
+   `s` Services, `l` Logs, `f` Duplicates. A git repository is one project;
+   projects are grouped by folder. In Logs, `z` compresses picked rotated logs.
 5. **Cleanup**: everything cleanable, folded by category (Enter opens one,
    Space picks, `A` applies after a confirmation that shows every warning).
    Press `e` for read-only cleaner explanations (Esc back; never applies).
-6. **History**: every action dux took.
+6. **History**: every action dux took; `u` restores one that is in quarantine.
 
 Multi-select works on Disk usage, Disk map, Logs, Docker and Projects: Space
 picks, `a` picks all, `c` clears, then one key acts on all picked (`x` deletes
@@ -526,7 +579,7 @@ dux web --listen 127.0.0.1:8099 --token "$TOKEN"   # your token; never printed o
 
 ## Platforms
 
-Linux on x86_64 (arm64 packages in a later release). Tested on ext4, xfs, btrfs, vfat, tmpfs,
+Linux on x86_64 and arm64 (aarch64). Tested on ext4, xfs, btrfs, vfat, tmpfs,
 overlayfs, NFS and bind mounts. A dead network mount never hangs dux. The
 sentinel runs at the lowest CPU and I/O priority.
 Package previews and unit tests were additionally verified on Debian 12,
