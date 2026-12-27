@@ -595,7 +595,11 @@ pub fn statvfs(path: &str) -> Result<Usage> {
 }
 
 pub fn statvfs_within(path: &str, limit: std::time::Duration) -> Result<Usage> {
-    {
+    // A concurrent check of the same mount (the UI and its scan thread
+    // ask at once): wait for it rather than fail, or that disk would drop
+    // out of the caller's list. A check older than `limit` means the mount
+    // hangs.
+    loop {
         let mut flight = STATVFS_IN_FLIGHT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -603,9 +607,9 @@ pub fn statvfs_within(path: &str, limit: std::time::Duration) -> Result<Usage> {
             if start.elapsed() >= limit {
                 anyhow::bail!("{path} is not responding (an earlier check is still waiting; a network filesystem may be down)");
             }
-            // A concurrent caller is already checking this mount; skip this
-            // round rather than report a false "not responding".
-            anyhow::bail!("{path}: another usage check is already running");
+            drop(flight);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
         }
         // Each hung check holds a thread; never hold more than a few, so
         // dead network mounts cannot use up the unit's TasksMax.
@@ -613,6 +617,7 @@ pub fn statvfs_within(path: &str, limit: std::time::Duration) -> Result<Usage> {
             anyhow::bail!("{path} is not checked: {} other usage checks are not responding (network filesystems may be down)", flight.len());
         }
         flight.push((path.to_string(), std::time::Instant::now()));
+        break;
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let p = path.to_string();
@@ -2457,6 +2462,14 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
 /// /var/log is at or below `target_pct`; report what was done.
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_usage_checks_of_one_mount_both_answer() {
+        let hs: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| statvfs("/").is_ok()))
+            .collect();
+        assert!(hs.into_iter().all(|h| h.join().unwrap()));
+    }
+
     use super::*;
 
     const GIB: u64 = 1 << 30;
