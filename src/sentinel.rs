@@ -1307,6 +1307,18 @@ impl Sentinel {
         self.judge(f.key, f.level, f.value, worse, f.title, f.body, now)
     }
 
+    /// Alert keys with one of `prefixes` held above Ok.
+    pub fn held_keys(&self, prefixes: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .conds
+            .iter()
+            .filter(|(k, c)| c.level != Level::Ok && prefixes.iter().any(|p| k.starts_with(p)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
     /// The level currently held for an alert key (Ok when none).
     pub fn level_of(&self, key: &str) -> Level {
         self.conds.get(key).map(|c| c.level).unwrap_or(Level::Ok)
@@ -1630,6 +1642,44 @@ pub fn hidden_by_sandbox() -> Vec<String> {
 
 /// Whether a mount answers its usage check: a warning while it hangs (a
 /// network filesystem whose server is gone), Ok when it answers again.
+/// Alert keys of the storage checks (`storage::findings`).
+const STORAGE_KEYS: &[&str] = &[
+    "zpool:",
+    "btrfs:",
+    "hwraid:",
+    "thinpool:",
+    "quota:",
+    "ramfs:",
+];
+
+/// Recoveries for held storage alerts whose pool, volume, quota or mount is
+/// no longer reported: after two storage reports in a row without it (one
+/// report may miss it when a tool times out).
+fn storage_gone(
+    held: &[String],
+    findings: &[crate::probes::Finding],
+    missing: &mut HashMap<String, u8>,
+) -> Vec<crate::probes::Finding> {
+    let seen: std::collections::HashSet<&str> = findings.iter().map(|f| f.key.as_str()).collect();
+    missing.retain(|k, _| held.contains(k) && !seen.contains(k.as_str()));
+    let mut out = Vec::new();
+    for k in held.iter().filter(|k| !seen.contains(k.as_str())) {
+        let n = missing.entry(k.clone()).or_insert(0);
+        *n += 1;
+        if *n >= 2 {
+            missing.remove(k);
+            out.push(crate::probes::Finding {
+                key: k.clone(),
+                level: Level::Ok,
+                value: 0.0,
+                title: format!("{k} is no longer reported"),
+                body: "The storage check no longer finds it (removed, unmounted or its tool is gone); the alert is cleared.".into(),
+            });
+        }
+    }
+    out
+}
+
 fn responding(path: &str, error: Option<&str>) -> crate::probes::Finding {
     crate::probes::Finding {
         key: format!("unresponsive:{path}"),
@@ -1750,6 +1800,9 @@ pub struct Daemon {
     smart: crate::util::Worker<Vec<crate::probes::Finding>>,
     /// Storage probes (pools, RAID, quotas, thin pools) every few minutes.
     storage: crate::util::Worker<Vec<crate::probes::Finding>>,
+    /// Storage alerts held while their pool, volume or quota was missing
+    /// from the last report(s): cleared after two reports in a row.
+    storage_missing: HashMap<String, u8>,
     last_storage: i64,
     /// Slow work off the main loop; its results are alerts ready to send
     /// (tmpfs contents added, attribution, regrowth).
@@ -1843,6 +1896,7 @@ impl Daemon {
             started: wall,
             smart: crate::util::Worker::new("dux-smart", 1),
             storage: crate::util::Worker::new("dux-storage", 1),
+            storage_missing: HashMap::new(),
             last_storage: i64::MIN / 2,
             slow: crate::util::Worker::new("dux-slow", 32),
             status_failing: false,
@@ -1976,7 +2030,12 @@ impl Daemon {
             }
         }
         while let Some(findings) = self.storage.try_recv() {
-            for f in findings {
+            let gone = storage_gone(
+                &self.sentinel.held_keys(STORAGE_KEYS),
+                &findings,
+                &mut self.storage_missing,
+            );
+            for f in findings.into_iter().chain(gone) {
                 alerts.extend(self.sentinel.feed(f, false, now));
             }
         }
@@ -3514,5 +3573,34 @@ mod tests {
             "--once leaves the daemon's state alone"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_alerts_clear_after_two_reports_without_them() {
+        let f = |k: &str, l: Level| crate::probes::Finding {
+            key: k.into(),
+            level: l,
+            value: 0.0,
+            title: String::new(),
+            body: String::new(),
+        };
+        let held = vec!["thinpool:vg/pool".to_string(), "zpool:tank".to_string()];
+        let mut miss = HashMap::new();
+        // tank is still reported; the pool is missing once: nothing yet.
+        let r = storage_gone(&held, &[f("zpool:tank", Level::Warning)], &mut miss);
+        assert!(r.is_empty());
+        // Seen again in between: the count starts over.
+        let r = storage_gone(&held, &[f("thinpool:vg/pool", Level::Warning)], &mut miss);
+        assert!(r.is_empty());
+        assert!(miss.contains_key("zpool:tank"));
+        let r = storage_gone(&held, &[], &mut miss);
+        assert_eq!(r.len(), 1, "tank: second report in a row without it");
+        assert_eq!((r[0].key.as_str(), r[0].level), ("zpool:tank", Level::Ok));
+        let r = storage_gone(&held, &[], &mut miss);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].key, "thinpool:vg/pool");
+        // A key no longer held is forgotten.
+        let r = storage_gone(&[], &[], &mut miss);
+        assert!(r.is_empty() && miss.is_empty());
     }
 }

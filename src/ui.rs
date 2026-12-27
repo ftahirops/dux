@@ -242,6 +242,9 @@ struct App {
     map_tiles: RefCell<Vec<(map::Tile, Rect)>>,
     /// The screen the disk selector returns to (Disk usage or the map).
     disks_back: usize,
+    /// Disk usage and Disk map: show only entries unchanged for this many
+    /// days (`o` cycles 30, 90, 365, off). Biggest first still.
+    age_days: Option<u64>,
     /// The data shown is the sentinel's snapshot from this time, until the
     /// fresh walk finishes.
     snapshot_at: Option<i64>,
@@ -302,6 +305,7 @@ impl App {
             disk_picks: Default::default(),
             map_tiles: RefCell::new(Vec::new()),
             disks_back: BROWSE,
+            age_days: None,
             snapshot_at: None,
             cached_at: None,
             page: Cell::new(20),
@@ -543,6 +547,10 @@ impl App {
                     });
                 }
             }
+        }
+        if let Some(days) = self.age_days {
+            let cut = crate::util::now_secs() - (days as i64) * 86_400;
+            v.retain(|e| e.mtime <= cut);
         }
         // Biggest first, always (spec A11.4).
         v.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
@@ -1345,6 +1353,7 @@ fn keybar(app: &App) -> Vec<KeyItem> {
             k("i", "Info"),
             k("n", "Never-touch"),
             k("u", "Update folder"),
+            k("o", "Old only"),
         ]),
         MAP => v.extend([
             main("Enter", "Open"),
@@ -1585,7 +1594,14 @@ fn draw_browse(f: &mut Frame, app: &App, body: Rect) {
     let picked = picks::title(app, "");
     let room = usize::from(list.width)
         .saturating_sub(widgets::width(&right) + widgets::width(&picked) + 10);
-    let title = format!("{}{picked}", widgets::trunc_mid(&app.cwd, room.max(12)));
+    let aged = app
+        .age_days
+        .map(|d| format!(" · unchanged {d}+ days"))
+        .unwrap_or_default();
+    let title = format!(
+        "{}{aged}{picked}",
+        widgets::trunc_mid(&app.cwd, room.max(12))
+    );
     let cols = [
         col(PICK, 3),
         col("size", 11).r(),
@@ -2994,7 +3010,7 @@ fn free_space_now(app: &mut App) {
 fn help_lines(app: &App) -> Vec<Line<'static>> {
     let this = match app.tab {
         _ if app.cleaners_open => "Cleaner explanations (read-only): ↑↓ move · Esc back",
-        BROWSE => "Disk usage: Enter/→ open a folder · ←/Backspace/Esc up · Space pick a file or folder ([x]; a click on [ ] too) · a pick this page · c clear · x delete what is picked (RISKY: lists everything, type delete) · d choose a disk · i info · n never-touch on/off · u update this folder's sizes",
+        BROWSE => "Disk usage: Enter/→ open a folder · ←/Backspace/Esc up · Space pick a file or folder ([x]; a click on [ ] too) · a pick this page · c clear · x delete what is picked (RISKY: lists everything, type delete) · d choose a disk · i info · n never-touch on/off · u update this folder's sizes · o only what has not changed for 30, 90 or 365 days (biggest first still; o again to switch, then off)",
         MAP => "Disk map: each block is a file or folder, its area its size · arrows or h j k l move between blocks · Enter or a click opens a folder (a file shows its details) · Esc/Backspace, a click beside the blocks or on the path goes up · Space pick (right click too) · a pick all blocks · c clear · x delete picked (typed) · d disk · i info · u update sizes · the box under the map shows what the block holds",
         DISKS => "Choose a disk: Enter browses it · Esc or d back",
         OVERVIEW => "Usage by group: a card per group · Enter or a letter opens one: d Docker · p Projects · s Services · l Logs · f Duplicates · g next · ←→↑↓ move",
@@ -3350,6 +3366,28 @@ fn disk_key(app: &mut App, code: KeyCode) -> bool {
             }
         }
         KeyCode::Char('u') => app.rescan_here(),
+        KeyCode::Char('o') => {
+            app.age_days = match app.age_days {
+                None => Some(30),
+                Some(30) => Some(90),
+                Some(90) => Some(365),
+                _ => None,
+            };
+            app.relist();
+            app.sel[BROWSE] = app.sel[BROWSE].min(app.entries.len().saturating_sub(1));
+            app.message = match app.age_days {
+                Some(d) => format!(
+                    "Showing only what has not changed for {d}+ days ({} here); o again for {}.",
+                    app.entries.len(),
+                    match d {
+                        30 => "90+",
+                        90 => "a year+",
+                        _ => "everything",
+                    }
+                ),
+                None => "Showing everything again.".into(),
+            };
+        }
         KeyCode::Char('d') => {
             app.disks_back = app.tab;
             app.sel[DISKS] = app
@@ -5964,6 +6002,46 @@ mod journal_tests {
             frees: 3 << 30,
             provenance: crate::cleanup::Provenance::Unprovenanced,
         }
+    }
+
+    #[test]
+    fn o_shows_only_what_has_not_changed_for_long() {
+        let d = std::env::temp_dir().join(format!("dux-ui-age-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("new.bin"), vec![1u8; 8192]).unwrap();
+        std::fs::write(d.join("old.bin"), vec![1u8; 4096]).unwrap();
+        // old.bin: last changed 200 days ago.
+        let t = libc::timespec {
+            tv_sec: (crate::util::now_secs() - 200 * 86_400) as libc::time_t,
+            tv_nsec: 0,
+        };
+        let c = std::ffi::CString::new(d.join("old.bin").to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path and two timespecs.
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), 0) },
+            0
+        );
+        let mut app = App::new(d.to_str().unwrap());
+        app.loading = false;
+        app.cwd = d.to_string_lossy().into_owned();
+        app.list_dir();
+        let names = |a: &App| a.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&app), ["new.bin", "old.bin"], "biggest first");
+        let k = |a: &mut App| key(a, KeyCode::Char('o'), crossterm::event::KeyModifiers::NONE);
+        app.tab = BROWSE;
+        assert!(!k(&mut app), "o does not quit");
+        assert_eq!(app.age_days, Some(30));
+        assert_eq!(names(&app), ["old.bin"]);
+        assert!(app.message.contains("30+ days"), "{}", app.message);
+        k(&mut app);
+        k(&mut app);
+        assert_eq!(app.age_days, Some(365));
+        assert!(app.entries.is_empty(), "nothing a year old");
+        k(&mut app);
+        assert_eq!(app.age_days, None);
+        assert_eq!(names(&app).len(), 2);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

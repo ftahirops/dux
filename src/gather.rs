@@ -142,6 +142,18 @@ pub fn disks() -> Vec<Disk> {
 
 /// Rated fixes for logs: rotated copies (SAFE), big active text logs (CAUTION),
 /// an oversized journal (SAFE vacuum). Binary and protected logs are skipped.
+/// Is this a "compress rotated log" suggestion for a file already offered
+/// for removal?
+fn compress_of_removed(
+    x: &Suggestion,
+    removed: &std::collections::HashSet<std::path::PathBuf>,
+) -> bool {
+    matches!(
+        x.item.as_ref().map(|i| &i.action),
+        Some(Action::Log(crate::logops::LogOp::Compress { file })) if removed.contains(&file.path)
+    )
+}
+
 pub fn log_fixes(logs: &[LogFile], journal: Option<u64>) -> Vec<Suggestion> {
     let mut s = Vec::new();
     if let Some(j) = journal.filter(|j| *j > 1 << 30) {
@@ -373,7 +385,22 @@ fn gather_on_this_thread(
             .filter(|s| !(has_journal_fix && s.title.starts_with("shrink the systemd journal"))),
     );
     if let Some(r) = &g.rotation {
-        fixes.extend(crate::logrotate::suggestions(r, g.at));
+        // A rotated copy already offered for removal is not also offered for
+        // compressing: picking both would do one and skip the other.
+        let removed: std::collections::HashSet<std::path::PathBuf> = fixes
+            .iter()
+            .filter_map(|x| x.item.as_ref())
+            .flat_map(|i| match &i.action {
+                Action::Remove { path } => vec![path.clone()],
+                Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        fixes.extend(
+            crate::logrotate::suggestions(r, g.at)
+                .into_iter()
+                .filter(|x| !compress_of_removed(x, &removed)),
+        );
     }
     if let Some(r) = &g.docker {
         fixes.extend(
@@ -948,5 +975,43 @@ mod tests {
         assert!(!f(&view(b"/var/log", b"app.log", 1 << 20)));
         assert!(f(&view(b"/srv", b"disk.img", 60 << 20)));
         assert!(!f(&view(b"/srv", b"notes.txt", 1 << 20)));
+    }
+
+    #[test]
+    fn a_rotated_copy_offered_for_removal_is_not_also_offered_for_compressing() {
+        let f = |p: &str| crate::cleanup::PlannedFile {
+            path: p.into(),
+            dev: 1,
+            ino: 2,
+            mtime: 3,
+            size: 4,
+            single_link: true,
+        };
+        let gz = |p: &str| {
+            fix::assess(Item {
+                level: 1,
+                what: "compress".into(),
+                action: Action::Log(crate::logops::LogOp::Compress { file: f(p) }),
+                frees: 1,
+                provenance: crate::cleanup::Provenance::CompressRotated,
+            })
+        };
+        let removed: std::collections::HashSet<std::path::PathBuf> =
+            ["/var/log/a.log.4".into()].into_iter().collect();
+        assert!(compress_of_removed(&gz("/var/log/a.log.4"), &removed));
+        assert!(!compress_of_removed(&gz("/var/log/a.log.1"), &removed));
+        let other = fix::assess(Item {
+            level: 2,
+            what: "remove".into(),
+            action: Action::Remove {
+                path: "/var/log/a.log.4".into(),
+            },
+            frees: 1,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
+        });
+        assert!(
+            !compress_of_removed(&other, &removed),
+            "only compress offers are dropped"
+        );
     }
 }
