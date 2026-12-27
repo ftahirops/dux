@@ -285,7 +285,8 @@ pub fn state_json(g: Option<&Gathered>, walking: bool, progress: u64) -> Value {
             json!({"path": l.path, "bytes": l.bytes, "kind": l.kind.label(), "category": cat, "owner": owner, "rotated": l.rotated, "protected": l.protected, "binary": crate::cleanup::is_binary_log(std::path::Path::new(&l.path)), "writer": l.writer, "container": l.container, "mtime": l.mtime})
         })
         .collect();
-    let projects: Vec<Value> = g.projects.iter().map(|p| json!({"path": p.path, "name": p.name, "type": p.type_label(), "description": p.description, "branch": p.branch, "remote": p.remote, "location": crate::ui::views::proj_location(&p.path), "kinds": p.kinds, "total": p.total, "source": p.source(), "build_output": p.artifacts, "git": p.git, "last_activity": p.last_activity, "build_output_dirs": p.artifact_dirs})).collect();
+    let groups = crate::insight::project_groups(&g.projects);
+    let projects: Vec<Value> = g.projects.iter().zip(&groups).map(|(p, grp)| json!({"path": p.path, "group": grp, "components": crate::api::components_json(p), "name": p.name, "type": p.type_label(), "description": p.description, "branch": p.branch, "remote": p.remote, "location": crate::ui::views::proj_location(&p.path), "kinds": p.kinds, "total": p.total, "source": p.source(), "build_output": p.artifacts, "git": p.git, "last_activity": p.last_activity, "build_output_dirs": p.artifact_dirs})).collect();
     let apps: Vec<Value> = g
         .apps
         .iter()
@@ -820,13 +821,13 @@ if(sel&&sel.startsWith('l:')){const l=S.logs.find(x=>'l:'+x.path===sel);if(l){co
 right=panel(l.path.split('/').pop(),[['file',l.path],['belongs to',l.category+' · '+l.owner],['size',H(l.bytes)+' · changed '+ago(l.mtime)+' ago'],['state',l.protected?'security or accounting log: dux never touches it':l.binary?'binary journal: use the journal group':l.rotated?'rotated copy: SAFE to remove':'active log'],['writer',l.writer||'no process has it open now']],pre)}}
 v.appendChild(split(left,right))}
 // ---- Projects
-function renderProjects(v){const m=new Map();S.projects.forEach(p=>{if(!m.has(p.location))m.set(p.location,[]);m.get(p.location).push(p)});const places=[...m.entries()].sort((a,b)=>b[1].reduce((s,p)=>s+p.total,0)-a[1].reduce((s,p)=>s+p.total,0));
-const rows=[];places.forEach(([k,ps])=>{const closed=closedPlaces.has(k);rows.push({cls:'grp',onclick:()=>{closed?closedPlaces.delete(k):closedPlaces.add(k);render()},cells:[(closed?'▸ ':'▾ ')+k,ps.length+' projects',H(ps.reduce((s,p)=>s+p.total,0)),H(ps.reduce((s,p)=>s+p.build_output,0)),H(ps.reduce((s,p)=>s+p.git,0)),'','']});
+function renderProjects(v){const m=new Map();S.projects.forEach(p=>{if(!m.has(p.group))m.set(p.group,[]);m.get(p.group).push(p)});const places=[...m.entries()].sort((a,b)=>b[1].reduce((s,p)=>s+p.total,0)-a[1].reduce((s,p)=>s+p.total,0));
+const rows=[];places.forEach(([k,ps])=>{const closed=closedPlaces.has(k);rows.push({cls:'grp',onclick:()=>{closed?closedPlaces.delete(k):closedPlaces.add(k);render()},cells:[(closed?'▸ ':'▾ ')+'folder '+k,ps.length+' projects',H(ps.reduce((s,p)=>s+p.total,0)),H(ps.reduce((s,p)=>s+p.build_output,0)),H(ps.reduce((s,p)=>s+p.git,0)),'','']});
 if(!closed)ps.forEach(p=>rows.push({cls:sel==='p:'+p.path?'sel':'',onclick:()=>{sel='p:'+p.path;render()},cells:['    '+p.name,p.type,H(p.total),H(p.build_output),H(p.git),Math.floor((Date.now()/1000-p.last_activity)/86400)+'d',p.path]}))});
 const left=table(['project','type','total','build/cache','git','idle','path'],rows);let right=null;const p=S.projects.find(x=>'p:'+x.path===sel);
 if(p){const ex=el('div');ex.appendChild(el('h3','Build output and caches (rebuilt by the project tools)'));ex.appendChild(table(['folder','size'],p.build_output_dirs.map(([dd,b])=>[dd.slice(p.path.length+1)||dd,H(b)])));
 ex.appendChild(el('p','Remove build output from the terminal UI (dux, key 6), or from Fixes for idle projects.','muted'));
-right=panel(p.name,[['type',p.type],['about',p.description],['path',p.path],['git','branch '+(p.branch||'-')+' · '+(p.remote||'-')],['size','source '+H(p.source)+' · build output '+H(p.build_output)+' · git '+H(p.git)],['idle',Math.floor((Date.now()/1000-p.last_activity)/86400)+' days']],ex)}
+right=panel(p.name,[['type',p.type],['about',p.description],['path',p.path],['git','branch '+(p.branch||'-')+' · '+(p.remote||'-')],['size','source '+H(p.source)+' · build output '+H(p.build_output)+' · git '+H(p.git)],['parts',(p.components||[]).map(c=>(c.path.slice(p.path.length+1)||c.path)+' ('+c.kinds.join(', ')+')').join(' · ')||'-'],['idle',Math.floor((Date.now()/1000-p.last_activity)/86400)+' days']],ex)}
 v.appendChild(split(left,right));v.appendChild(el('h3','Apps and data'));v.appendChild(table(['size','app','path'],S.apps.map(a=>[H(a.bytes),a.app,a.path])))}
 // ---- History
 async function renderHistory(v){const r=await api('/api/history');if(tab!=='History')return;

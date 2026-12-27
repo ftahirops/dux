@@ -1238,7 +1238,15 @@ fn keybar(app: &App) -> Vec<KeyItem> {
             k("n", "Never-touch"),
             main("Esc", "Back"),
         ]),
-        OVERVIEW | PROJECTS => v.extend([main("Enter", "Open"), k("g", "Next group")]),
+        PROJECTS => v.extend([
+            main("Enter", "Open"),
+            k("Space", "Pick"),
+            k("a", "All"),
+            k("c", "Clear"),
+            main("A", "Clean picked"),
+            k("g", "Next group"),
+        ]),
+        OVERVIEW => v.extend([main("Enter", "Open"), k("g", "Next group")]),
         DOCKER if app.v.ddetail.is_some() => v.extend([
             main("Esc", "Back"),
             k("t", "Truncate log"),
@@ -2382,8 +2390,31 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                 ),
                 Line::from(""),
             ];
-            for x in items {
-                lines.push(say(format!("  • {}", x.what)));
+            // Every folder when they fit; else one line per project; the
+            // keys below always stay on screen.
+            let room = usize::from(area.height.saturating_sub(10)).max(3);
+            let mut list: Vec<(String, u64)> = items
+                .iter()
+                .map(|x| (format!("  • {}", x.what), x.frees))
+                .collect();
+            if list.len() > room {
+                list = project_apply_lines(app, items);
+            }
+            if list.len() > room {
+                let rest = list.split_off(room - 1);
+                let bytes: u64 = rest.iter().map(|(_, b)| b).sum();
+                list.push((
+                    format!(
+                        "  … and {} more projects ({})",
+                        rest.len(),
+                        human(bytes as i64)
+                    ),
+                    bytes,
+                ));
+            }
+            let list = list.into_iter().map(|(l, _)| l);
+            for l in list {
+                lines.push(say(l));
             }
             lines.push(Line::from(""));
             lines.push(Line::styled(
@@ -2460,6 +2491,48 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// A cleanup of many projects, one line each, biggest first:
+/// "• name  3 folders  1.2 GiB  path".
+fn project_apply_lines(app: &App, items: &[Item]) -> Vec<(String, u64)> {
+    let mut per: Vec<(String, String, usize, u64)> = Vec::new();
+    for x in items {
+        let Action::RemoveTree { path } = &x.action else {
+            continue;
+        };
+        let p = path.to_string_lossy();
+        let owner = app
+            .data
+            .projects
+            .iter()
+            .filter(|q| p.starts_with(&format!("{}/", q.path)))
+            .max_by_key(|q| q.path.len());
+        let (name, root) = owner.map_or_else(
+            || (p.to_string(), p.to_string()),
+            |q| (q.name_or_dir(), q.path.clone()),
+        );
+        match per.iter_mut().find(|e| e.1 == root) {
+            Some(e) => {
+                e.2 += 1;
+                e.3 += x.frees;
+            }
+            None => per.push((name, root, 1, x.frees)),
+        }
+    }
+    per.sort_by_key(|e| std::cmp::Reverse(e.3));
+    per.iter()
+        .map(|(n, r, c, b)| {
+            (
+                format!(
+                    "  • {n}  {c} folder{}  {}  {r}",
+                    if *c == 1 { "" } else { "s" },
+                    human(*b as i64)
+                ),
+                *b,
+            )
+        })
+        .collect()
+}
+
 /// Keys while an overlay is open. Returns true if the key was consumed.
 fn overlay_key(app: &mut App, code: KeyCode) -> bool {
     match std::mem::replace(&mut app.overlay, Overlay::None) {
@@ -2477,6 +2550,7 @@ fn overlay_key(app: &mut App, code: KeyCode) -> bool {
         Overlay::ApplyProject { items, .. } => {
             if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                 app.project_open = None;
+                app.v.proj_picks.clear();
                 app.apply_items(items);
             } else {
                 app.message = "Nothing removed.".into();
@@ -2673,7 +2747,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         DOCKER => "Docker: ←→ Overview/Stacks/Containers/Images/Volumes/Logs/Storage · Enter details · t truncate log · x remove · b prune build cache · Esc overview",
         LOGS => "Logs: Enter opens a group · t truncate · x remove rotated copies · v vacuum journal · Esc overview",
         PROJECTS if app.project_open.is_some() => "Project page: x mark remove · u keep · Space toggle · a all · n never-touch on/off · A or Enter apply (asks) · Esc back",
-        PROJECTS => "Projects: Enter opens a place, then a project page · items under 1 MiB are folded · Esc overview",
+        PROJECTS => "Projects: rows marked folder hold several projects; Enter opens a folder or a project page · Space picks a project (or every project in a folder) · a pick all · c clear · A clean build output of the picked (asks first) · items under 1 MiB are folded · Esc overview",
         SERVICES => "Services: disk use of each running service (data folders and logs) · Esc overview",
         FIXES => "Cleanup: categories folded with totals · Enter opens one · Space picks an item, a category or its smaller items · s all SAFE · a all but RISKY · c clear · n never-touch on/off · A apply (asks first; RISKY needs D) · e cleaner explanations (read-only)",
         HISTORY => "History: every action dux took, newest first",
@@ -3960,12 +4034,9 @@ mod tests {
         assert!(matches!(app.overlay, Overlay::None));
         app.tab = PROJECTS;
         assert_eq!(app.data.projects.len(), 1);
-        // Places start folded: row 0 is the place, Enter opens it.
+        // A lone project is its own row (folders hold two or more).
         app.sel[PROJECTS] = 0;
-        assert_eq!(app.rows(), 1, "folded at first");
-        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.rows(), 2, "Enter opens the place");
-        app.sel[PROJECTS] = 1;
+        assert_eq!(app.rows(), 1);
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.project_open.is_some());
         key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);

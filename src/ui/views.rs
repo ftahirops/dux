@@ -1,6 +1,6 @@
 //! The organised views of `dux ui`: Docker (stacks, containers, images,
 //! volumes, logs, storage, each with a detail page and actions), Logs grouped
-//! by what they belong to, Projects grouped by location, the Overview cards,
+//! by what they belong to, Projects grouped by folder, the Overview cards,
 //! the action runner with live progress, and the History of every action
 //! dux took. Every screen is drawn with the shared panel language of
 //! `widgets` and the colours of `theme`.
@@ -61,6 +61,8 @@ pub struct State {
     /// folded with its total.
     log_open: BTreeSet<String>,
     proj_open: BTreeSet<String>,
+    /// Picked projects (by path) for cleaning their build output at once.
+    pub proj_picks: BTreeSet<String>,
     /// Opened "+N small" rows (by key).
     small_open: BTreeSet<String>,
     pub job: Option<Job>,
@@ -2049,6 +2051,7 @@ fn log_action(app: &App, code: KeyCode) -> Result<Option<(Vec<Item>, bool)>, Str
 // ------------------------------------------------------------- projects ----
 
 /// Where a project lives: /home/<user>, /var/www, /srv, /opt, /root...
+/// (kept for the web dashboard's `location` field).
 pub(crate) fn proj_location(path: &str) -> String {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match parts.as_slice() {
@@ -2060,58 +2063,175 @@ pub(crate) fn proj_location(path: &str) -> String {
 }
 
 enum ProjRow {
-    Group(String, Vec<usize>),
-    Project(usize),
+    /// A folder holding two or more projects (never a project itself).
+    Folder(String, Vec<usize>),
+    /// A project; `true` when listed inside an open folder row.
+    Project(usize, bool),
     /// Items under 1 MiB, folded into one row: (key, count, bytes).
     Small(String, usize, u64),
 }
 
-/// Projects and places smaller than this sit behind a "+N small" row.
+/// Projects and folders smaller than this sit behind a "+N small" row.
 pub(crate) const SMALL: u64 = 1 << 20;
 
-fn proj_rows(app: &App) -> Vec<ProjRow> {
+/// Projects by the folder they are listed under (insight::project_groups).
+fn proj_folders(app: &App) -> BTreeMap<String, Vec<usize>> {
     let mut m: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, p) in app.data.projects.iter().enumerate() {
-        m.entry(proj_location(&p.path)).or_default().push(i);
+    for (i, g) in crate::insight::project_groups(&app.data.projects)
+        .into_iter()
+        .enumerate()
+    {
+        m.entry(g).or_default().push(i);
     }
-    let total = |v: &[usize]| v.iter().map(|&i| app.data.projects[i].total).sum::<u64>();
-    let mut groups: Vec<(String, Vec<usize>)> = m.into_iter().collect();
-    groups.sort_by_key(|(_, v)| std::cmp::Reverse(total(v)));
-    for (_, v) in groups.iter_mut() {
-        v.sort_by_key(|&i| std::cmp::Reverse(app.data.projects[i].total));
+    m
+}
+
+fn proj_rows(app: &App) -> Vec<ProjRow> {
+    let ps = &app.data.projects;
+    let total = |v: &[usize]| v.iter().map(|&i| ps[i].total).sum::<u64>();
+    // A folder with one project shows just the project.
+    let mut top: Vec<(Option<String>, Vec<usize>)> = proj_folders(app)
+        .into_iter()
+        .map(|(k, v)| {
+            if v.len() >= 2 {
+                (Some(k), v)
+            } else {
+                (None, v)
+            }
+        })
+        .collect();
+    top.sort_by_key(|(_, v)| std::cmp::Reverse(total(v)));
+    for (_, v) in top.iter_mut() {
+        v.sort_by_key(|&i| std::cmp::Reverse(ps[i].total));
     }
     let mut out = Vec::new();
-    let (big, small): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(_, v)| total(v) >= SMALL);
-    let show_small = app.v.small_open.contains("places");
+    let (big, small): (Vec<_>, Vec<_>) = top.into_iter().partition(|(_, v)| total(v) >= SMALL);
+    let show_small = app.v.small_open.contains("projects");
     for (k, v) in big
         .into_iter()
         .chain(small.iter().filter(|_| show_small).cloned())
     {
-        let open = app.v.proj_open.contains(&k);
-        if open {
-            let (b, s): (Vec<usize>, Vec<usize>) = v
-                .iter()
-                .partition(|&&i| app.data.projects[i].total >= SMALL);
-            out.push(ProjRow::Group(k.clone(), v));
-            out.extend(b.into_iter().map(ProjRow::Project));
+        let Some(k) = k else {
+            out.push(ProjRow::Project(v[0], false));
+            continue;
+        };
+        if app.v.proj_open.contains(&k) {
+            let (b, s): (Vec<usize>, Vec<usize>) = v.iter().partition(|&&i| ps[i].total >= SMALL);
+            out.push(ProjRow::Folder(k.clone(), v));
+            out.extend(b.into_iter().map(|i| ProjRow::Project(i, true)));
             let key = format!("in:{k}");
             if !s.is_empty() {
                 if app.v.small_open.contains(&key) {
-                    out.extend(s.into_iter().map(ProjRow::Project));
+                    out.extend(s.into_iter().map(|i| ProjRow::Project(i, true)));
                 } else {
-                    let bytes = s.iter().map(|&i| app.data.projects[i].total).sum();
+                    let bytes = s.iter().map(|&i| ps[i].total).sum();
                     out.push(ProjRow::Small(key, s.len(), bytes));
                 }
             }
         } else {
-            out.push(ProjRow::Group(k, v));
+            out.push(ProjRow::Folder(k, v));
         }
     }
     if !small.is_empty() && !show_small {
+        let n = small.iter().map(|(_, v)| v.len()).sum();
         let bytes = small.iter().map(|(_, v)| total(v)).sum();
-        out.push(ProjRow::Small("places".into(), small.len(), bytes));
+        out.push(ProjRow::Small("projects".into(), n, bytes));
     }
     out
+}
+
+/// The projects a row stands for: one, or every project in a folder.
+fn proj_row_members(r: &ProjRow) -> Vec<usize> {
+    match r {
+        ProjRow::Folder(_, v) => v.clone(),
+        ProjRow::Project(i, _) => vec![*i],
+        ProjRow::Small(..) => Vec::new(),
+    }
+}
+
+/// "[x]" all picked, "[-]" some, "[ ]" none.
+fn pick_box(app: &App, members: &[usize]) -> &'static str {
+    let n = members
+        .iter()
+        .filter(|&&i| app.v.proj_picks.contains(&app.data.projects[i].path))
+        .count();
+    if n == 0 {
+        "[ ]"
+    } else if n == members.len() {
+        "[x]"
+    } else {
+        "[-]"
+    }
+}
+
+/// Space on a row: pick its project(s), or unpick when all are picked.
+fn proj_toggle(app: &mut App, members: &[usize]) {
+    let paths: Vec<String> = members
+        .iter()
+        .map(|&i| app.data.projects[i].path.clone())
+        .collect();
+    if paths.iter().all(|p| app.v.proj_picks.contains(p)) {
+        for p in &paths {
+            app.v.proj_picks.remove(p);
+        }
+    } else {
+        app.v.proj_picks.extend(paths);
+    }
+}
+
+/// The build output of every picked project, as remove actions: the same
+/// items the project page builds, never a never-touch folder.
+pub(super) fn picked_project_items(app: &App) -> Vec<Item> {
+    app.data
+        .projects
+        .iter()
+        .filter(|p| app.v.proj_picks.contains(&p.path))
+        .flat_map(|p| p.artifact_dirs.iter())
+        .filter(|(d, _)| !crate::protect::covered(&app.protected, d))
+        .map(|(d, b)| Item {
+            level: 4,
+            what: format!("remove {d}"),
+            action: Action::RemoveTree { path: d.into() },
+            frees: *b,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
+        })
+        .collect()
+}
+
+/// Picked projects and the build output they hold.
+fn picked_summary(app: &App) -> (usize, u64) {
+    app.data
+        .projects
+        .iter()
+        .filter(|p| app.v.proj_picks.contains(&p.path))
+        .fold((0, 0), |(n, b), p| (n + 1, b + p.artifacts))
+}
+
+/// A project's parts, "ui (node) · backend (go)", relative to its root.
+pub(crate) fn components_text(p: &Project, max: usize) -> String {
+    let mut v: Vec<String> = p
+        .components
+        .iter()
+        .take(max)
+        .map(|c| {
+            format!(
+                "{} ({})",
+                c.path
+                    .strip_prefix(&p.path)
+                    .unwrap_or(&c.path)
+                    .trim_start_matches('/'),
+                c.kinds.join(", ")
+            )
+        })
+        .collect();
+    if p.components.len() > max {
+        v.push(format!("+{} more", p.components.len() - max));
+    }
+    if v.is_empty() {
+        "-".into()
+    } else {
+        v.join(" · ")
+    }
 }
 
 /// A column as wide as its widest cell, between `min` and `max`.
@@ -2132,17 +2252,12 @@ pub(crate) fn small_cells(n: usize, bytes: u64, what: &str) -> Vec<Cx> {
 pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
     let now = crate::util::now_secs();
     let rows = proj_rows(app);
+    let folders = proj_folders(app);
     let (list, detail) = super::layout::split_detail(area, app.cls.get(), 8, 60);
     let reclaim: u64 = app.data.projects.iter().map(|p| p.artifacts).sum();
-    let places: BTreeSet<String> = app
-        .data
-        .projects
-        .iter()
-        .map(|p| proj_location(&p.path))
-        .collect();
     let shown = || {
         rows.iter().filter_map(|r| match r {
-            ProjRow::Project(i) => Some(&app.data.projects[*i]),
+            ProjRow::Project(i, _) => Some(&app.data.projects[*i]),
             _ => None,
         })
     };
@@ -2151,12 +2266,14 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
             "project",
             fit(
                 rows.iter().map(|r| match r {
-                    ProjRow::Group(k, _) => k.chars().count() + 2,
-                    ProjRow::Project(i) => app.data.projects[*i].name.chars().count() + 4,
+                    ProjRow::Folder(k, _) => k.chars().count() + 13,
+                    ProjRow::Project(i, inside) => {
+                        app.data.projects[*i].name.chars().count() + if *inside { 8 } else { 6 }
+                    }
                     ProjRow::Small(..) => 20,
                 }),
                 12,
-                40,
+                48,
             ),
         ),
         col(
@@ -2170,21 +2287,24 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
         col("idle", 6).r().p(2),
         col("path", 16).flex().mid().p(0),
     ];
+    let (picked, picked_bytes) = picked_summary(app);
+    let mut sub = format!(
+        "{} in {} folders · {} rebuildable",
+        app.data.projects.len(),
+        folders.len(),
+        human(reclaim as i64)
+    );
+    if picked > 0 {
+        sub.push_str(&format!(
+            " · {picked} picked ({}) · A cleans",
+            human(picked_bytes as i64)
+        ));
+    }
     render_list(
         f,
         app,
         list,
-        panel(
-            "Projects",
-            &format!(
-                "{} in {} places · {} rebuildable",
-                app.data.projects.len(),
-                places.len(),
-                human(reclaim as i64)
-            ),
-            list.width,
-            true,
-        ),
+        panel("Projects", &sub, list.width, true),
         ListView {
             list: Some(List::Screen(PROJECTS)),
             cols: &cols,
@@ -2193,23 +2313,20 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
             empty: "No projects found.",
         },
         |k| match &rows[k] {
-            ProjRow::Group(key, v) => {
+            ProjRow::Folder(key, v) => {
                 let ps = || v.iter().map(|&i| &app.data.projects[i]);
                 (
                     vec![
                         tx(format!(
-                            "{} {key}",
+                            "{} {} folder {key}",
+                            pick_box(app, v),
                             if app.v.proj_open.contains(key) {
                                 "▾"
                             } else {
                                 "▸"
                             }
                         )),
-                        tx(if v.len() == 1 {
-                            "1 project".to_string()
-                        } else {
-                            format!("{} projects", v.len())
-                        }),
+                        tx(format!("{} projects", v.len())),
                         tx(human(ps().map(|p| p.total).sum::<u64>() as i64)),
                         tx(human(ps().map(|p| p.artifacts).sum::<u64>() as i64)),
                         tx(human(ps().map(|p| p.git).sum::<u64>() as i64)),
@@ -2219,22 +2336,33 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
                     t().strong(),
                 )
             }
-            ProjRow::Project(i) => {
+            ProjRow::Project(i, inside) => {
                 let p = &app.data.projects[*i];
                 let idle = (now - p.last_activity).max(0) / 86_400;
+                let b = pick_box(app, &[*i]);
                 (
                     vec![
-                        tx(format!("    {}", p.name)),
+                        tx(if *inside {
+                            format!("    {b} {}", p.name)
+                        } else {
+                            format!("{b}   {}", p.name)
+                        }),
                         tx(p.type_label()),
                         tx(human(p.total as i64)),
                         tx(human(p.artifacts as i64)),
                         tx(human(p.git as i64)),
                         tx(format!("{idle}d")),
-                        // The place is on its group row: show the rest.
-                        tx(match p.path.strip_prefix(&proj_location(&p.path)) {
-                            Some(r) if !r.is_empty() => format!("…{r}"),
-                            _ => p.path.clone(),
-                        }),
+                        // Inside a folder row the folder is shown there.
+                        tx(
+                            match folders
+                                .iter()
+                                .find(|(_, v)| v.contains(i))
+                                .and_then(|(k, _)| p.path.strip_prefix(k.as_str()))
+                            {
+                                Some(r) if *inside && !r.is_empty() => format!("…{r}"),
+                                _ => p.path.clone(),
+                            },
+                        ),
                     ],
                     if p.artifacts > 100 << 20 && idle > 30 {
                         t().warn()
@@ -2243,26 +2371,16 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
                     },
                 )
             }
-            ProjRow::Small(key, n, b) => (
-                small_cells(
-                    *n,
-                    *b,
-                    if key == "places" {
-                        "places"
-                    } else {
-                        "projects"
-                    },
-                ),
-                t().muted(),
-            ),
+            ProjRow::Small(_, n, b) => (small_cells(*n, *b, "projects"), t().muted()),
         },
     );
     let Some(detail) = detail else { return };
     let lines: Vec<Line> = match rows.get(app.sel[PROJECTS]) {
-        Some(ProjRow::Project(i)) => {
+        Some(ProjRow::Project(i, _)) => {
             let p = &app.data.projects[*i];
             let mut v = vec![
                 kv("project", format!("{} · {}", p.name, p.type_label())),
+                kv("path", p.path.clone()),
                 kv(
                     "about",
                     if p.description.is_empty() {
@@ -2279,6 +2397,7 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
                         p.remote.as_deref().unwrap_or("-")
                     ),
                 ),
+                kv("parts", components_text(p, 8)),
                 kv(
                     "size",
                     format!(
@@ -2311,18 +2430,35 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
             ));
             v
         }
-        Some(ProjRow::Group(k, v)) => vec![
-            kv("place", k.clone()),
+        Some(ProjRow::Folder(k, v)) => vec![
+            kv("folder", k.clone()),
+            kv(
+                "holds",
+                format!(
+                    "{} projects · build output {}",
+                    v.len(),
+                    human(
+                        v.iter()
+                            .map(|&i| app.data.projects[i].artifacts)
+                            .sum::<u64>() as i64
+                    )
+                ),
+            ),
             kv(
                 "projects",
                 v.iter()
+                    .take(12)
                     .map(|&i| app.data.projects[i].name.clone())
                     .collect::<Vec<_>>()
                     .join(", "),
             ),
+            Line::styled(
+                "A folder, not a project. Enter opens it; Space picks every project in it.",
+                t().muted(),
+            ),
         ],
         Some(ProjRow::Small(..)) => vec![Line::from(
-            "Places and projects under 1 MiB are folded into this row. Enter shows them.",
+            "Folders and projects under 1 MiB are folded into this row. Enter shows them.",
         )],
         None => vec![Line::styled("No projects found.", t().muted())],
     };
@@ -2383,22 +2519,26 @@ pub(super) fn overview_rows(app: &App) -> Vec<GroupRow> {
             note: "Docker or Podman not found".into(),
         }),
     }
-    let mut places: BTreeMap<String, u64> = BTreeMap::new();
-    for p in &app.data.projects {
-        *places.entry(proj_location(&p.path)).or_default() += p.total;
-    }
+    let folders = proj_folders(app).len();
     let build: u64 = app.data.projects.iter().map(|p| p.artifacts).sum();
     v.push(GroupRow {
         screen: PROJECTS,
         name: "Projects",
         bytes: app.data.projects.iter().map(|p| p.total).sum(),
         note: format!(
-            "{} projects in {} places · {} rebuildable",
+            "{} projects in {} folders · {} rebuildable",
             app.data.projects.len(),
-            places.len(),
+            folders,
             human(build as i64)
         ),
-        top: top3(places.into_iter().collect()),
+        // The biggest projects themselves, never the folders they sit in.
+        top: top3(
+            app.data
+                .projects
+                .iter()
+                .map(|p| (p.name_or_dir(), p.total))
+                .collect(),
+        ),
     });
     v.push(GroupRow {
         screen: SERVICES,
@@ -2930,9 +3070,9 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
             _ => false,
         },
         PROJECTS => match code {
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => {
+            KeyCode::Enter | KeyCode::Right => {
                 match proj_rows(app).get(app.sel[PROJECTS]) {
-                    Some(ProjRow::Group(k, _)) => {
+                    Some(ProjRow::Folder(k, _)) => {
                         let k = k.clone();
                         if !app.v.proj_open.remove(&k) {
                             app.v.proj_open.insert(k);
@@ -2942,11 +3082,59 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
                         let k = k.clone();
                         app.v.small_open.insert(k);
                     }
-                    Some(ProjRow::Project(i)) if code != KeyCode::Char(' ') => {
+                    Some(ProjRow::Project(i, _)) => {
                         let i = *i;
                         app.open_project(i);
                     }
-                    _ => {}
+                    None => {}
+                }
+                true
+            }
+            KeyCode::Char(' ') => {
+                let rows = proj_rows(app);
+                match rows.get(app.sel[PROJECTS]) {
+                    Some(ProjRow::Small(k, ..)) => {
+                        let k = k.clone();
+                        app.v.small_open.insert(k);
+                    }
+                    Some(r) => {
+                        let m = proj_row_members(r);
+                        proj_toggle(app, &m);
+                        app.sel[PROJECTS] = (app.sel[PROJECTS] + 1).min(rows.len() - 1);
+                    }
+                    None => {}
+                }
+                true
+            }
+            KeyCode::Char('a') => {
+                let all: Vec<usize> = proj_rows(app).iter().flat_map(proj_row_members).collect();
+                for i in all {
+                    let p = app.data.projects[i].path.clone();
+                    app.v.proj_picks.insert(p);
+                }
+                let (n, b) = picked_summary(app);
+                app.message = format!(
+                    "Picked {n} projects ({} build output). A cleans them (asks first), c clears.",
+                    human(b as i64)
+                );
+                true
+            }
+            KeyCode::Char('c') => {
+                app.v.proj_picks.clear();
+                app.message = "Project picks cleared.".into();
+                true
+            }
+            KeyCode::Char('A') => {
+                let items = picked_project_items(app);
+                if items.is_empty() {
+                    app.message = if app.v.proj_picks.is_empty() {
+                        "Pick projects with Space (a picks all) first.".into()
+                    } else {
+                        "The picked projects have no build output to clean.".into()
+                    };
+                } else {
+                    let bytes = items.iter().map(|i| i.frees).sum();
+                    app.overlay = Overlay::ApplyProject { items, bytes };
                 }
                 true
             }
@@ -3327,5 +3515,146 @@ mod tests {
         assert!(text.contains("remove ALL unused"), "{text}");
         assert!(text.contains("[x]"), "picked row checkbox shown: {text}");
         assert!(text.contains("apply picked"), "{text}");
+    }
+
+    fn proj(path: &str, total: u64, arts: &[(&str, u64)]) -> Project {
+        Project {
+            path: path.into(),
+            kinds: vec!["node"],
+            total,
+            artifacts: arts.iter().map(|(_, b)| *b).sum(),
+            artifact_dirs: arts.iter().map(|(d, b)| (d.to_string(), *b)).collect(),
+            git: 0,
+            last_activity: 0,
+            name: path.rsplit('/').next().unwrap().into(),
+            description: String::new(),
+            branch: None,
+            remote: None,
+            components: vec![],
+        }
+    }
+
+    #[test]
+    fn projects_group_by_folder_and_multi_select_builds_confirmed_items() {
+        let press = |app: &mut App, c: KeyCode| {
+            crate::ui::key(app, c, crossterm::event::KeyModifiers::NONE);
+        };
+        let mut app = App::new("/");
+        app.loading = false;
+        app.tab = PROJECTS;
+        app.protected = vec!["/root/w/c-2/target/keep".into()];
+        app.data.projects = vec![
+            proj(
+                "/root/w/c-1",
+                5 << 20,
+                &[("/root/w/c-1/node_modules", 3 << 20)],
+            ),
+            proj("/root/w/c-2", 4 << 20, &[("/root/w/c-2/target", 2 << 20)]),
+            proj("/srv/app", 3 << 20, &[("/srv/app/dist", 1 << 20)]),
+            proj("/opt/tiny", 10, &[]),
+        ];
+        // A folder row for the two copies, a lone project, the small row.
+        let rows = proj_rows(&app);
+        assert!(matches!(&rows[0], ProjRow::Folder(k, v) if k == "/root/w" && v.len() == 2));
+        assert!(matches!(rows[1], ProjRow::Project(2, false)));
+        assert!(matches!(rows[2], ProjRow::Small(_, 1, 10)));
+        assert_eq!(rows.len(), 3);
+        // Space on the folder picks both its projects and moves down.
+        app.sel[PROJECTS] = 0;
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.v.proj_picks.len(), 2);
+        assert_eq!(app.sel[PROJECTS], 1);
+        assert_eq!(pick_box(&app, &[0, 1]), "[x]");
+        assert!(app.project_open.is_none(), "Space never opens a project");
+        // A asks first, listing every folder and the total.
+        press(&mut app, KeyCode::Char('A'));
+        match &app.overlay {
+            Overlay::ApplyProject { items, bytes } => {
+                let what: Vec<&str> = items.iter().map(|i| i.what.as_str()).collect();
+                assert_eq!(
+                    what,
+                    vec![
+                        "remove /root/w/c-1/node_modules",
+                        "remove /root/w/c-2/target"
+                    ]
+                );
+                assert_eq!(*bytes, 5 << 20);
+            }
+            other => panic!("expected the project confirmation, got {other:?}"),
+        }
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.message, "Nothing removed.");
+        // c clears; a picks every visible project (not the folded small one).
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.v.proj_picks.is_empty());
+        press(&mut app, KeyCode::Char('A'));
+        assert!(matches!(app.overlay, Overlay::None), "nothing picked");
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.v.proj_picks.len(), 3);
+        assert!(!app.v.proj_picks.contains("/opt/tiny"));
+        // A long confirmation lists one line per project, biggest first.
+        let lines = crate::ui::project_apply_lines(&app, &picked_project_items(&app));
+        let firsts: Vec<&str> = lines
+            .iter()
+            .map(|(l, _)| l.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(firsts, vec!["c-1", "c-2", "app"]);
+        assert!(
+            lines[0].0.contains("1 folder  3 MiB  /root/w/c-1"),
+            "{lines:?}"
+        );
+        // Space on a picked project unpicks it.
+        app.sel[PROJECTS] = 1;
+        press(&mut app, KeyCode::Char(' '));
+        assert!(!app.v.proj_picks.contains("/srv/app"));
+        assert_eq!(pick_box(&app, &[0, 1, 2]), "[-]");
+        // A never-touch folder is never in the list.
+        app.protected = vec!["/root/w/c-2/target".into()];
+        let items = picked_project_items(&app);
+        assert_eq!(items.len(), 1);
+        // Enter opens the folder: its projects follow it.
+        app.sel[PROJECTS] = 0;
+        press(&mut app, KeyCode::Enter);
+        let rows = proj_rows(&app);
+        assert!(matches!(rows[1], ProjRow::Project(0, true)));
+        assert!(matches!(rows[2], ProjRow::Project(1, true)));
+        // The Overview names projects, never folders.
+        let card = overview_rows(&app)
+            .into_iter()
+            .find(|g| g.screen == PROJECTS)
+            .unwrap();
+        assert_eq!(card.top[0].0, "c-1");
+        assert!(
+            card.note.starts_with("4 projects in 3 folders"),
+            "{}",
+            card.note
+        );
+    }
+
+    #[test]
+    fn projects_screen_labels_folders_and_picks() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = App::new("/");
+        app.loading = false;
+        app.tab = PROJECTS;
+        app.data.projects = vec![
+            proj("/root/w/c-1", 5 << 20, &[]),
+            proj("/root/w/c-2", 4 << 20, &[]),
+        ];
+        app.v.proj_picks.insert("/root/w/c-1".into());
+        let mut term = Terminal::new(TestBackend::new(130, 20)).unwrap();
+        term.draw(|f| super::draw_projects(f, &app, f.area()))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut text = String::new();
+        for y in 0..20 {
+            for x in 0..130 {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("[-] ▸ folder /root/w"), "{text}");
+        assert!(text.contains("2 projects"), "{text}");
+        assert!(text.contains("1 picked"), "{text}");
     }
 }

@@ -506,7 +506,7 @@ fn save_cache_to(p: &std::path::Path, root: &str, g: &Gathered) {
     let v = json!({
         "root": root, "at": g.at, "journal_bytes": g.journal_bytes,
         "logs": g.logs.iter().map(|l| json!([l.path, l.bytes, l.mtime, l.kind.label(), l.rotated, l.protected, l.writer, l.service, l.container])).collect::<Vec<_>>(),
-        "projects": g.projects.iter().map(|p| json!({"path": p.path, "kinds": p.kinds, "total": p.total, "artifacts": p.artifacts, "dirs": p.artifact_dirs, "git": p.git, "last": p.last_activity, "name": p.name, "desc": p.description, "branch": p.branch, "remote": p.remote})).collect::<Vec<_>>(),
+        "projects": g.projects.iter().map(|p| json!({"path": p.path, "kinds": p.kinds, "total": p.total, "artifacts": p.artifacts, "dirs": p.artifact_dirs, "git": p.git, "last": p.last_activity, "name": p.name, "desc": p.description, "branch": p.branch, "remote": p.remote, "comps": p.components.iter().map(|c| json!([c.path, c.kinds])).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "apps": g.apps,
         "services": g.services.iter().map(|s| json!([s.name, s.folders, s.logs, s.total])).collect::<Vec<_>>(),
         "fixes": g.fixes.iter().map(|x| json!([x.safety.label(), x.title, x.why, x.undo, x.frees, x.manual, fix::group(x)])).collect::<Vec<_>>(),
@@ -584,6 +584,21 @@ fn load_cache_from(p: &std::path::Path, root: &str) -> Option<Gathered> {
             description: s(&p["desc"]),
             branch: os(&p["branch"]),
             remote: os(&p["remote"]),
+            components: p["comps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| insight::Component {
+                    path: s(&c[0]),
+                    kinds: c[1]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|k| k.as_str())
+                        .map(leak)
+                        .collect(),
+                })
+                .collect(),
         });
     }
     for a in v["apps"].as_array().into_iter().flatten() {
@@ -861,6 +876,10 @@ mod tests {
             description: String::new(),
             branch: None,
             remote: None,
+            components: vec![insight::Component {
+                path: "/srv/p/web".into(),
+                kinds: vec!["node"],
+            }],
         });
         save_cache_to(&p, "/srv", &g);
         use std::os::unix::fs::PermissionsExt;
@@ -875,6 +894,8 @@ mod tests {
         assert!(back.logs[0].rotated);
         assert_eq!(back.projects[0].kinds, vec!["rust"]);
         assert_eq!(back.projects[0].artifact_dirs[0].1, 50);
+        assert_eq!(back.projects[0].components[0].path, "/srv/p/web");
+        assert_eq!(back.projects[0].components[0].kinds, vec!["node"]);
         assert_eq!(back.apps, g.apps);
         assert_eq!(back.services[0].folders, g.services[0].folders);
         assert_eq!(back.biggest[0].uid, 14);
