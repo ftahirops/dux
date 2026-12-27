@@ -2407,4 +2407,128 @@ mod tests {
         assert_eq!(names, vec![std::ffi::CString::new("plain-file").unwrap()]);
         std::fs::remove_dir_all(&d).unwrap();
     }
+
+    #[test]
+    fn dry_run_checks_every_action_kind_without_changing_anything() {
+        let d = tmp("checkall");
+        set_test_audit_log(Some(d.join("audit.log")));
+        let it = |action: Action| Item {
+            level: 3,
+            what: "x".into(),
+            action,
+            frees: 1,
+            provenance: Provenance::Unprovenanced,
+        };
+        let run = |p: &str, a: &[&str]| {
+            it(Action::Run {
+                program: p.into(),
+                args: a.iter().map(|s| s.to_string()).collect(),
+            })
+        };
+        // Commands of unknown reach run only while the host's never-touch
+        // list is empty (read here, never written).
+        let unscoped_ok = crate::protect::policy_from(Path::new(crate::protect::FILE))
+            .is_ok_and(|l| l.is_empty());
+        if unscoped_ok {
+            assert!(check(&run("true", &[])).unwrap().contains("would run"));
+            assert!(check(&run("/bin/true", &[])).unwrap().contains("would run"));
+            // runuser: the tool is the first word after env that is no assignment.
+            assert!(check(&run(
+                "runuser",
+                &[
+                    "-u",
+                    "nobody",
+                    "--",
+                    "env",
+                    "HOME=/x",
+                    "dux-no-such-tool-xyz",
+                    "cache"
+                ]
+            ))
+            .is_err());
+        }
+        assert!(check(&run("dux-no-such-tool-xyz", &[])).is_err());
+        // A regular file, a log to truncate and a build folder.
+        let f = d.join("app.log.1");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(check(&it(Action::Remove { path: f.clone() }))
+            .unwrap()
+            .contains("would remove"));
+        assert!(check(&it(Action::Remove { path: d.clone() })).is_err());
+        let log = d.join("app.log");
+        std::fs::write(&log, b"line\n").unwrap();
+        let tail = it(Action::TailAndTruncate {
+            path: log.clone(),
+            keep: 1,
+        });
+        assert!(check(&tail).unwrap().contains("would empty"));
+        std::fs::hard_link(&log, d.join("second-name")).unwrap();
+        assert!(check(&tail).is_err(), "hard links refused");
+        assert!(check(&it(Action::TailAndTruncate {
+            path: d.join("x.journal"),
+            keep: 1
+        }))
+        .is_err());
+        assert!(check(&it(Action::TailAndTruncate {
+            path: d.clone(),
+            keep: 1
+        }))
+        .is_err());
+        let nm = d.join("proj/node_modules");
+        std::fs::create_dir_all(nm.join("a")).unwrap();
+        std::fs::write(nm.join("a/i.js"), b"x").unwrap();
+        assert!(check(&it(Action::RemoveTree { path: nm.clone() }))
+            .unwrap()
+            .contains("would remove folder"));
+        assert!(check(&files_item(Vec::new())).is_err(), "no files selected");
+        // Nothing was changed by any check.
+        assert!(f.exists() && nm.join("a/i.js").exists());
+        assert_eq!(std::fs::read(&log).unwrap(), b"line\n");
+        // Apply of a command that fails is audited as failed.
+        let log_path = d.join("audit.log");
+        if unscoped_ok {
+            assert!(apply(&run("false", &[])).is_err());
+            let recs = audit_lines(&log_path);
+            assert_eq!(recs.last().unwrap()["failed"], 1);
+            assert!(apply(&run("true", &[])).is_ok());
+            assert_eq!(audit_lines(&log_path).last().unwrap()["completed"], 1);
+        }
+        // Remove and tree removal through apply, audited.
+        apply(&it(Action::Remove { path: f.clone() })).unwrap();
+        apply(&it(Action::RemoveTree { path: nm.clone() })).unwrap();
+        assert!(!f.exists() && !nm.exists());
+        apply(&tail).unwrap_err();
+        set_test_audit_log(None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn targets_and_never_touch_scope_of_every_action() {
+        let f = PlannedFile {
+            path: "/srv/c/a.crate".into(),
+            dev: 1,
+            ino: 2,
+            mtime: 3,
+            size: 4,
+            single_link: true,
+        };
+        assert_eq!(&*f, Path::new("/srv/c/a.crate"));
+        let item = files_item(vec![f]);
+        assert_eq!(
+            targets(&item).unwrap(),
+            vec![PathBuf::from("/srv/c/a.crate")]
+        );
+        assert_eq!(action_audit_label(&item.action), "remove_files(1 files)");
+        let t = Item {
+            action: Action::TailAndTruncate {
+                path: "/var/log/x.log".into(),
+                keep: 1,
+            },
+            ..item.clone()
+        };
+        assert_eq!(targets(&t).unwrap().len(), 2, "log and its .dux-tail");
+        assert!(is_data_file("backup.tar.xz") && !is_data_file("syslog.2.gz"));
+        assert!(is_binary_log(Path::new("/var/log/sysstat/sa01")));
+        assert!(has_script("/var/log/x {\n postrotate\n x\n endscript\n}"));
+    }
 }

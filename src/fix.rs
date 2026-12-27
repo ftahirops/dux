@@ -973,4 +973,44 @@ mod tests {
         };
         assert!(offer("t", sample(), &bad).is_err());
     }
+
+    #[test]
+    fn offer_applies_only_the_picked_fixes_on_temp_files() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("dux-fix-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        crate::cleanup::set_test_audit_log(Some(d.join("audit.log")));
+        let (a, b, c) = (d.join("a.log.1"), d.join("b.log.1"), d.join("c.log.1"));
+        for f in [&a, &b, &c] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let rm =
+            |p: &std::path::Path, frees: u64| assess(it(Action::Remove { path: p.into() }, frees));
+        // Listed biggest first: b (20), a (10), missing (5).
+        let s = vec![rm(&a, 10), rm(&b, 20), rm(&d.join("missing.log.1"), 5)];
+        let args = FixArgs {
+            select: Some("2,3".into()),
+            details: true,
+            ..FixArgs::default()
+        };
+        assert_eq!(
+            offer("t", s, &args).unwrap(),
+            10,
+            "the missing one is skipped"
+        );
+        assert!(!a.exists() && b.exists());
+        let safe = FixArgs {
+            apply_safe: true,
+            details: true,
+            ..FixArgs::default()
+        };
+        assert_eq!(offer("t", vec![rm(&c, 7)], &safe).unwrap(), 7);
+        assert!(!c.exists());
+        crate::cleanup::set_test_audit_log(None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

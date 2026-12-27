@@ -558,3 +558,507 @@ fn native_execution_refuses_local_unconfigured_braked_or_unrechecked_plans() {
     let r = preview::execute_native(&ok, true, &brake, &mut || true, &mut failing);
     assert_eq!((r.status, r.failed), (ExecStatus::Failed, 1));
 }
+
+#[test]
+fn the_executor_refuses_every_ineligible_shape_without_callbacks() {
+    let t = Tmp::new("shapes");
+    let now = crate::util::now_secs();
+    write_at(&t.0.join("a.cache"), now - 20 * 86_400, 100);
+    let ok = plan_with(&t.0, vec![item_of(&t.0.join("a.cache"), now)]);
+    let calls = Cell::new(0);
+    let brake = t.0.join("brake");
+    let mut report_only = ok.clone();
+    report_only.report_only = true;
+    let mut blocked = ok.clone();
+    blocked.status = Status::Blocked;
+    blocked.reason = Some(Reason::Busy);
+    let mut empty = ok.clone();
+    empty.files[0].include = false;
+    for p in [&report_only, &blocked, &empty] {
+        let r = preview::execute_files(
+            p,
+            false,
+            true,
+            now,
+            &brake,
+            &mut || Ok(ProcessTable::default()),
+            &mut remover(&calls),
+        );
+        assert_eq!(r.status, ExecStatus::Skipped, "{r:?}");
+    }
+    // A failed /proc observation stops before anything is removed.
+    let r = preview::execute_files(
+        &ok,
+        false,
+        true,
+        now,
+        &brake,
+        &mut || Err("no /proc".into()),
+        &mut remover(&calls),
+    );
+    assert!(r.errors[0].contains("process observation"));
+    // The brake stops it too.
+    std::fs::write(&brake, b"").unwrap();
+    let r = preview::execute_files(
+        &ok,
+        false,
+        true,
+        now,
+        &brake,
+        &mut || Ok(ProcessTable::default()),
+        &mut remover(&calls),
+    );
+    assert!(r.errors[0].contains("brake"));
+    std::fs::remove_file(&brake).unwrap();
+    // Too young now (min age raised): identity check stops it.
+    let mut young = ok.clone();
+    young.min_age_days = 365;
+    let r = preview::execute_files(
+        &young,
+        false,
+        true,
+        now,
+        &brake,
+        &mut || Ok(ProcessTable::default()),
+        &mut remover(&calls),
+    );
+    assert!(r.errors[0].contains(Reason::ScopeChanged.as_str()));
+    assert_eq!(calls.get(), 0);
+    // A failing apply_one is counted as failed.
+    let mut failing = |_: &crate::cleanup::Item| -> anyhow::Result<()> { anyhow::bail!("no") };
+    let r = preview::execute_files(
+        &ok,
+        false,
+        true,
+        now,
+        &brake,
+        &mut || Ok(ProcessTable::default()),
+        &mut failing,
+    );
+    assert_eq!((r.status, r.failed), (ExecStatus::Failed, 1));
+    assert!(t.0.join("a.cache").exists());
+}
+
+#[test]
+fn explanations_metrics_and_reasons_render_every_state() {
+    let mut p = native_plan(&[("a", "1")]);
+    p.report_only = true;
+    p.packages = (0..15)
+        .map(|i| (format!("pkg{i}"), (i % 2 == 0).then(|| "1.0".to_string())))
+        .collect();
+    let txt = preview::cleaner_explanation_text(&p);
+    assert!(txt.contains("REPORT-ONLY") && txt.contains("15 total") && txt.contains("3 more"));
+    let j = p.to_explain_json(false, 0, 10);
+    assert_eq!(j["packages"].as_array().unwrap().len(), 15);
+    let mut weird = p.clone();
+    weird.category = "not-a-category".into();
+    weird.status = Status::Blocked;
+    weird.reason = Some(Reason::LockHeld);
+    let m = preview::prometheus_cleaner_metrics(&[p.clone(), weird]);
+    assert!(m.contains("category=\"other\",reason=\"lock_held\""));
+    assert!(!m.contains("pkg1"), "no package names in labels");
+    for (s, r) in [
+        (Status::Disabled, Some(Reason::PolicyDenied)),
+        (Status::Invalid, Some(Reason::InvalidRule)),
+        (Status::Blocked, Some(Reason::Retained)),
+        (Status::Blocked, Some(Reason::Busy)),
+        (Status::Blocked, Some(Reason::LockHeld)),
+        (Status::Blocked, Some(Reason::Protected)),
+        (Status::Blocked, Some(Reason::Conflict)),
+        (Status::Blocked, Some(Reason::PolicyDenied)),
+        (Status::Blocked, Some(Reason::VisibilityUnknown)),
+        (Status::Blocked, Some(Reason::ScopeChanged)),
+        (Status::Unavailable, Some(Reason::MissingTool)),
+        (Status::Unavailable, Some(Reason::MissingMarker)),
+        (Status::Eligible, None),
+        (Status::Blocked, None),
+    ] {
+        assert!(!registry::reason_explanation(s, r).is_empty());
+    }
+}
+
+#[test]
+fn snapshots_without_cleaners_and_gitlab_build_dirs() {
+    let local = super::local::LocalLoadOutcome {
+        defs: vec![local_def("")],
+        errors: vec!["bad file".into()],
+        rejected: true,
+    };
+    let snap = registry::disabled_snapshot(local, Some("roots broken".into()));
+    assert!(snap.plans.iter().all(|p| p.status == Status::Disabled));
+    assert!(snap.plans.iter().any(|p| p.origin == OriginKind::Local));
+    let rows = snap.summary_values();
+    assert!(rows
+        .iter()
+        .any(|r| r["id"] == "local" && r["status"] == "invalid"));
+    assert_eq!(snap.summary_document()["schema"], "dux.cleaners/1");
+    let (ok, errs) = registry::validation_report(
+        &registry::builtin_defs(),
+        &snap.local,
+        snap.roots_error.as_deref(),
+    );
+    assert!(!ok && errs.iter().any(|e| e.contains("roots broken")));
+
+    let cfg = "[[runners]]\nbuilds_dir = \"/srv/builds\"\n[[runners]]\nbuilds_dir = \"relative\"\n[[runners]]\nname = \"x\"\n";
+    assert_eq!(
+        registry::gitlab_config_builds_dirs(cfg),
+        vec![PathBuf::from("/srv/builds")]
+    );
+    assert!(registry::gitlab_config_builds_dirs("not toml [").is_empty());
+}
+
+fn builtin(provider: &str) -> CleanerDef {
+    registry::builtin_defs()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.provider == provider)
+        .unwrap()
+}
+
+#[test]
+fn pacman_preview_matrix_is_report_only_and_fails_closed() {
+    let t = Tmp::new("pacman");
+    let now = crate::util::now_secs();
+    let d = builtin("pacman_cache_preview");
+    let f = |n: &str| t.0.join(n);
+    for v in 1..=3 {
+        write_at(
+            &f(&format!("a-{v}-1-any.pkg.tar.zst")),
+            now - 90 * 86_400,
+            4096,
+        );
+    }
+    let files = providers::top_level_package_files(&t.0);
+    assert_eq!(files.len(), 3);
+    let idle = ProcessTable::default();
+    let plan =
+        |cands: Result<Vec<PathBuf>, String>, tool: bool, busy: bool, table: &ProcessTable| {
+            providers::plan_pacman_cache_with(&d, table, &t.0, &files, cands, tool, busy, now)
+        };
+    let one = vec![f("a-1-1-any.pkg.tar.zst")];
+    let p = plan(Ok(one.clone()), true, false, &idle);
+    assert_eq!(p.status, Status::Eligible, "{:?}", p.reason);
+    assert!(p.report_only && p.native_program.is_none());
+    assert_eq!(p.native_items, 1);
+    assert_eq!(p.packages.len(), 1);
+    type Case = (Result<Vec<PathBuf>, String>, bool, bool, Status, Reason);
+    let cases: Vec<Case> = vec![
+        (
+            Ok(one.clone()),
+            false,
+            false,
+            Status::Unavailable,
+            Reason::MissingTool,
+        ),
+        (
+            Err("db lock held".into()),
+            true,
+            false,
+            Status::Blocked,
+            Reason::LockHeld,
+        ),
+        (
+            Err("exit 1\u{7}".into()),
+            true,
+            false,
+            Status::Blocked,
+            Reason::VisibilityUnknown,
+        ),
+        (Ok(vec![]), true, false, Status::Blocked, Reason::Retained),
+        (
+            Ok(vec![f("a-1-1-any.pkg.tar.zst"), f("a-2-1-any.pkg.tar.zst")]),
+            true,
+            false,
+            Status::Blocked,
+            Reason::PolicyDenied,
+        ),
+        (
+            Ok(one.clone()),
+            true,
+            true,
+            Status::Blocked,
+            Reason::LockHeld,
+        ),
+    ];
+    for (c, tool, busy, s, r) in cases {
+        let p = plan(c, tool, busy, &idle);
+        assert_eq!((p.status, p.reason), (s, Some(r)));
+    }
+    let busy = ProcessTable {
+        rows: vec![ProcessRow::test_row(1, 0, "pacman")],
+        ..Default::default()
+    };
+    let p = plan(Ok(one.clone()), true, false, &busy);
+    assert_eq!((p.status, p.reason), (Status::Blocked, Some(Reason::Busy)));
+    let partial = ProcessTable {
+        partial_any: true,
+        ..Default::default()
+    };
+    let p = plan(Ok(one), true, false, &partial);
+    assert_eq!(p.reason, Some(Reason::VisibilityUnknown));
+}
+
+#[test]
+fn rpm_and_apt_list_previews_cover_lock_size_and_activity_states() {
+    let t = Tmp::new("rpmlists");
+    let now = crate::util::now_secs();
+    let old = now - 90 * 86_400;
+    let idle = ProcessTable::default();
+    // DNF cache folder.
+    let mut dnf = builtin("dnf_cache_preview");
+    dnf.retention.minimum_bytes = 1;
+    let cache = t.0.join("dnf");
+    write_at(&cache.join("repo/packages/a.rpm"), old, 4096);
+    let p = providers::plan_dnf_cache_dir_with(&dnf, &idle, &cache, now, true);
+    assert_eq!(p.reason, Some(Reason::LockHeld));
+    let p = providers::plan_dnf_cache_dir_with(&dnf, &idle, &cache, now, false);
+    assert_eq!(p.status, Status::Eligible, "{:?}", p.reason);
+    let partial = ProcessTable {
+        partial_any: true,
+        ..Default::default()
+    };
+    let p = providers::plan_dnf_cache_dir_with(&dnf, &partial, &cache, now, false);
+    assert_eq!(p.reason, Some(Reason::VisibilityUnknown));
+    let busy = ProcessTable {
+        rows: vec![ProcessRow::test_row(1, 0, "dnf")],
+        ..Default::default()
+    };
+    let p = providers::plan_dnf_cache_dir_with(&dnf, &busy, &cache, now, false);
+    assert_eq!(p.reason, Some(Reason::Busy));
+    let empty = t.0.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let p = providers::plan_dnf_cache_dir_with(&dnf, &idle, &empty, now, false);
+    assert_eq!(p.reason, Some(Reason::Retained));
+
+    // DNF obsoletes.
+    let dob = builtin("dnf_obsolete_preview");
+    let pk = |n: &str| super::pkg::PackageChange {
+        name: n.into(),
+        version: Some("1".into()),
+    };
+    let sizes: std::collections::BTreeMap<String, u64> =
+        [("leaf.noarch".to_string(), 10u64)].into();
+    let none = Default::default();
+    let p = providers::plan_dnf_obsolete_with(
+        &dob,
+        &idle,
+        Err("rpmdb lock".into()),
+        &sizes,
+        &none,
+        false,
+    );
+    assert_eq!(p.reason, Some(Reason::LockHeld));
+    let p = providers::plan_dnf_obsolete_with(&dob, &idle, Err("x".into()), &sizes, &none, false);
+    assert_eq!(p.reason, Some(Reason::VisibilityUnknown));
+    let p = providers::plan_dnf_obsolete_with(&dob, &idle, Ok(vec![]), &sizes, &none, false);
+    assert_eq!(p.reason, Some(Reason::Retained));
+    let p = providers::plan_dnf_obsolete_with(
+        &dob,
+        &idle,
+        Ok(vec![pk("leaf.noarch")]),
+        &sizes,
+        &none,
+        true,
+    );
+    assert_eq!(p.reason, Some(Reason::LockHeld));
+    let p = providers::plan_dnf_obsolete_with(
+        &dob,
+        &idle,
+        Ok(vec![pk("glibc.x86_64")]),
+        &sizes,
+        &none,
+        false,
+    );
+    assert_eq!(p.reason, Some(Reason::PolicyDenied));
+    let p = providers::plan_dnf_obsolete_with(
+        &dob,
+        &idle,
+        Ok(vec![pk("nosize.noarch")]),
+        &sizes,
+        &none,
+        false,
+    );
+    assert_eq!(p.reason, Some(Reason::VisibilityUnknown));
+    let p = providers::plan_dnf_obsolete_with(
+        &dob,
+        &idle,
+        Ok(vec![pk("leaf.noarch")]),
+        &sizes,
+        &none,
+        false,
+    );
+    assert_eq!(p.status, Status::Eligible, "{:?}", p.reason);
+
+    // Zypper archives.
+    let mut zy = builtin("zypper_cache_preview");
+    zy.retention.minimum_bytes = 1;
+    let zroot = t.0.join("zypp");
+    write_at(&zroot.join("repo/x.rpm"), old, 4096);
+    let p = providers::plan_zypper_cache_with(&zy, &idle, &zroot, now, true);
+    assert_eq!(p.reason, Some(Reason::LockHeld));
+    let p = providers::plan_zypper_cache_with(&zy, &idle, &zroot, now, false);
+    assert_eq!(p.status, Status::Eligible, "{:?}", p.reason);
+    let p = providers::plan_zypper_cache_with(&zy, &idle, &empty, now, false);
+    assert_eq!(p.reason, Some(Reason::Retained));
+    assert!(!providers::verify_archive_only_scope(
+        &zroot,
+        &[item_of(&zroot.join("repo/x.rpm"), now)].map(|mut f| {
+            f.path = t.0.join("elsewhere.rpm");
+            f
+        })
+    ));
+
+    // APT lists.
+    let mut al = builtin("apt_lists_preview");
+    al.retention.minimum_bytes = 1;
+    let lists = t.0.join("lists");
+    write_at(&lists.join("deb_dists_main_Packages"), old, 4096);
+    let p = providers::plan_apt_lists_with(&al, &idle, &lists, now, true);
+    assert_eq!(p.reason, Some(Reason::LockHeld));
+    let p = providers::plan_apt_lists_with(&al, &idle, &empty, now, false);
+    assert_eq!(p.reason, Some(Reason::Retained));
+}
+
+#[test]
+fn the_list_text_shows_every_section_with_and_without_colour() {
+    let t = Tmp::new("listtext");
+    let now = crate::util::now_secs();
+    write_at(&t.0.join("a.cache"), now - 20 * 86_400, 100);
+    let local = plan_with(&t.0, vec![item_of(&t.0.join("a.cache"), now)]);
+    let mut builtin_ok = local.clone();
+    builtin_ok.origin = OriginKind::Builtin;
+    builtin_ok.id = "builtin.x".into();
+    let mut ro = builtin_ok.clone();
+    ro.id = "builtin.ro".into();
+    ro.report_only = true;
+    let mut blocked = builtin_ok.clone();
+    blocked.id = "builtin.blocked".into();
+    blocked.status = Status::Blocked;
+    blocked.reason = Some(Reason::Busy);
+    let mut disabled = blocked.clone();
+    disabled.id = "builtin.disabled".into();
+    disabled.status = Status::Disabled;
+    disabled.reason = Some(Reason::PolicyDenied);
+    let mut invalid = blocked.clone();
+    invalid.id = "local.invalid".into();
+    invalid.status = Status::Invalid;
+    invalid.reason = Some(Reason::InvalidRule);
+    let mut unavailable = blocked.clone();
+    unavailable.id = "builtin.gone".into();
+    unavailable.status = Status::Unavailable;
+    unavailable.reason = Some(Reason::MissingTool);
+    let snap = registry::SnapshotOut {
+        plans: vec![
+            local,
+            builtin_ok,
+            ro,
+            blocked,
+            disabled,
+            invalid,
+            unavailable,
+        ],
+        local: super::local::LocalLoadOutcome {
+            defs: Vec::new(),
+            errors: vec!["10-x.toml: bad \u{1b}[31m".into()],
+            rejected: true,
+        },
+        roots_error: None,
+    };
+    let plain = crate::util::Colors {
+        bold: "",
+        dim: "",
+        red: "",
+        yellow: "",
+        green: "",
+        blue: "",
+        cyan: "",
+        reset: "",
+    };
+    let colour = crate::util::Colors {
+        bold: "<b>",
+        dim: "<d>",
+        red: "<r>",
+        yellow: "<y>",
+        green: "<g>",
+        blue: "<bl>",
+        cyan: "<c>",
+        reset: "</>",
+    };
+    for c in [&plain, &colour] {
+        for all in [false, true] {
+            let txt = registry::format_list_text(&snap, all, c);
+            for want in [
+                "READY",
+                "BLOCKED",
+                "REPORT-ONLY",
+                "typed confirm",
+                "DISABLED",
+                "INVALID",
+            ] {
+                assert!(txt.contains(want), "{want} missing in:\n{txt}");
+            }
+            assert!(!txt.contains('\u{1b}'), "control characters are escaped");
+        }
+    }
+    let empty = registry::SnapshotOut {
+        plans: Vec::new(),
+        local: Default::default(),
+        roots_error: None,
+    };
+    let txt = registry::format_list_text(&empty, false, &plain);
+    assert!(txt.contains("none eligible") && txt.contains("nothing blocked"));
+}
+
+#[test]
+fn approved_roots_are_real_private_folders_named_in_the_config() {
+    let t = Tmp::new("roots");
+    let real = t.0.join("cache");
+    std::fs::create_dir_all(&real).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    assert!(super::local::validate_root_fs(&real, uid).is_ok());
+    assert!(super::local::validate_root_fs(&t.0.join("absent"), uid).is_err());
+    std::fs::write(t.0.join("file"), b"").unwrap();
+    assert!(super::local::validate_root_fs(&t.0.join("file"), uid).is_err());
+    std::os::unix::fs::symlink(&real, t.0.join("link")).unwrap();
+    assert!(super::local::validate_root_fs(&t.0.join("link"), uid).is_err());
+    std::fs::create_dir_all(real.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&real, t.0.join("via")).unwrap();
+    assert!(
+        super::local::validate_root_fs(&t.0.join("via/sub"), uid).is_err(),
+        "a symlink on the way"
+    );
+    assert!(
+        super::local::validate_root_fs(&real, uid + 1).is_err(),
+        "owner"
+    );
+    // Config file: missing is no roots; bad TOML and bad shapes are errors.
+    let cfg = t.0.join("dux.toml");
+    assert!(super::local::load_approved_roots(&cfg).unwrap().is_empty());
+    std::fs::write(&cfg, "[cleaners\n").unwrap();
+    assert!(super::local::load_approved_roots(&cfg).is_err());
+    assert!(
+        super::local::load_approved_roots(&t.0).is_err(),
+        "unreadable"
+    );
+    let v: toml::Value = toml::from_str("roots = \"x\"\nbad = [1]\n").unwrap();
+    assert!(super::local::load_roots_value(v.get("roots"), uid).is_err());
+    assert!(super::local::load_roots_value(v.get("bad"), uid).is_err());
+    assert!(super::local::load_roots_value(None, uid)
+        .unwrap()
+        .is_empty());
+    // A local rules folder whose parent is writable by others is refused.
+    let parent = t.0.join("open");
+    std::fs::create_dir_all(parent.join("cleaners.d")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let opts = super::local::LocalLoadOpts {
+        expect_uid: uid,
+        ..Default::default()
+    };
+    let r = super::local::load_local_rules(&parent.join("cleaners.d"), &[], &opts);
+    assert!(r.rejected);
+    // A file where the folder should be is refused too.
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(parent.join("notdir"), b"").unwrap();
+    assert!(super::local::load_local_rules(&parent.join("notdir"), &[], &opts).rejected);
+}
