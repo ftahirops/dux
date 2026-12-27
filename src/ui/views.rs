@@ -2470,6 +2470,27 @@ pub(crate) fn small_cells(n: usize, bytes: u64, what: &str) -> Vec<Cx> {
     ]
 }
 
+/// A project's name, with its folder when another project has the same
+/// name (seven worktrees of one repo all read "dux" otherwise).
+pub(super) fn proj_label(app: &App, i: usize) -> String {
+    let p = &app.data.projects[i];
+    let folder = p.path.rsplit('/').next().unwrap_or(&p.path);
+    if p.name.is_empty() {
+        return folder.to_string();
+    }
+    let same = app
+        .data
+        .projects
+        .iter()
+        .filter(|q| q.name == p.name)
+        .count();
+    if same > 1 && folder != p.name {
+        format!("{} · {folder}", p.name)
+    } else {
+        p.name.clone()
+    }
+}
+
 pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
     let now = crate::util::now_secs();
     let rows = proj_rows(app);
@@ -2489,7 +2510,7 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
                 rows.iter().map(|r| match r {
                     ProjRow::Folder(k, _) => k.chars().count() + 13,
                     ProjRow::Project(i, inside) => {
-                        app.data.projects[*i].name.chars().count() + if *inside { 8 } else { 6 }
+                        proj_label(app, *i).chars().count() + if *inside { 8 } else { 6 }
                     }
                     ProjRow::Small(..) => 20,
                 }),
@@ -2564,9 +2585,9 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
                 (
                     vec![
                         tx(if *inside {
-                            format!("    {b} {}", p.name)
+                            format!("    {b} {}", proj_label(app, *i))
                         } else {
-                            format!("{b}   {}", p.name)
+                            format!("{b}   {}", proj_label(app, *i))
                         }),
                         tx(p.type_label()),
                         tx(human(p.total as i64)),
@@ -3881,6 +3902,23 @@ mod tests {
             remote: None,
             components: vec![],
         }
+    }
+
+    #[test]
+    fn same_named_projects_show_their_folder() {
+        let mut app = App::new("/");
+        let mut a = proj("/home/dux-123", 1, &[]);
+        let mut b = proj("/home/dux-123-cli", 1, &[]);
+        a.name = "dux".into();
+        b.name = "dux".into();
+        let c = proj("/srv/app", 1, &[]);
+        let mut d = proj("/srv/x", 1, &[]);
+        d.name = String::new();
+        app.data.projects = vec![a, b, c, d];
+        assert_eq!(proj_label(&app, 0), "dux · dux-123");
+        assert_eq!(proj_label(&app, 1), "dux · dux-123-cli");
+        assert_eq!(proj_label(&app, 2), "app");
+        assert_eq!(proj_label(&app, 3), "x");
     }
 
     #[test]
