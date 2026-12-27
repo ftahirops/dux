@@ -42,6 +42,18 @@ pub enum Hit {
     },
     Card(usize),
     Banner,
+    /// The pick column of a list's data rows (laid out as `Rows`).
+    Pick {
+        list: List,
+        offset: usize,
+        count: usize,
+    },
+    /// Block `k` of the Disk map on the last frame (`App::map_tiles`).
+    MapTile(usize),
+    /// The Disk map outside every block: goes up.
+    MapOut,
+    /// A folder of the Disk map's breadcrumb.
+    Crumb(String),
 }
 
 /// The item a click at `row` hits in a list drawn at `area`.

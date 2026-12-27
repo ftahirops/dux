@@ -1,14 +1,21 @@
 //! `dux` / `dux ui`: the terminal UI (spec UI-1..6, A11).
 //!
-//! Five views, chosen with 1-5, Tab or a click on the top bar:
+//! Six views, chosen with 1-6, Tab or a click on the top bar:
 //! 1 Disk usage: folder browser, biggest first, a disk selector on top
-//!   (d); read-only: nothing here changes a file.
-//! 2 Activity: disk I/O now and who is writing.
-//! 3 Usage by group: an Overview of every group's size, then Docker,
+//!   (d); Space picks files and folders, x deletes the picked ones after a
+//!   typed confirmation (RISKY, `picks`).
+//! 2 Disk map: the same folder as a treemap, each child a block sized by
+//!   its bytes, the hovered block's breakdown under it (`map`).
+//! 3 Activity: disk I/O now and who is writing.
+//! 4 Usage by group: an Overview of every group's size, then Docker,
 //!   Projects, Services and Logs in detail (o d p s l).
-//! 4 Cleanup: everything that can be cleaned, summed per group; pick and
+//! 5 Cleanup: everything that can be cleaned, summed per group; pick and
 //!   apply with a confirmation (RISKY ones typed).
-//! 5 History: every action dux took.
+//! 6 History: every action dux took.
+//!
+//! After an action the data shown is updated at once (sizes subtracted up
+//! the tree, removed entries dropped) and only the folders it touched are
+//! walked again in the background (`refresh`); nothing waits for a scan.
 //!
 //! A key bar (letters with names, clickable) sits at the bottom. No F-keys:
 //! terminals and multiplexers take many of them (spec UI-2). Lists fit one
@@ -46,6 +53,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod layout;
+mod map;
+mod picks;
+mod refresh;
 mod theme;
 pub(crate) mod views;
 mod widgets;
@@ -57,17 +67,32 @@ use widgets::{
     KeyItem, List,
 };
 
-/// The five views (spec UI-1).
-const VIEWS: [&str; 5] = [
+/// The six views (spec UI-1, owner 2026-12: the Disk map is view 2).
+const VIEWS: [&str; 6] = [
     "1 Disk usage",
-    "2 Activity",
-    "3 Usage by group",
-    "4 Cleanup",
-    "5 History",
+    "2 Disk map",
+    "3 Activity",
+    "4 Usage by group",
+    "5 Cleanup",
+    "6 History",
 ];
 /// The same, short, for narrow terminals.
-const VIEWS_SHORT: [&str; 5] = ["1 Disk", "2 Activity", "3 Groups", "4 Cleanup", "5 History"];
-/// The screens of view 3, in order, with the letter that opens each.
+const VIEWS_SHORT: [&str; 6] = [
+    "1 Disk",
+    "2 Map",
+    "3 Activity",
+    "4 Groups",
+    "5 Cleanup",
+    "6 History",
+];
+/// The views by number (0-based: key `1` is `V_DISK`).
+const V_DISK: usize = 0;
+const V_MAP: usize = 1;
+const V_ACTIVITY: usize = 2;
+const V_GROUPS: usize = 3;
+const V_CLEANUP: usize = 4;
+const V_HISTORY: usize = 5;
+/// The screens of view 4, in order, with the letter that opens each.
 const GROUPS: [(usize, &str, char); 5] = [
     (OVERVIEW, "Overview", 'o'),
     (DOCKER, "Docker", 'd'),
@@ -85,9 +110,12 @@ const FIXES: usize = 6;
 const HISTORY: usize = 7;
 const SERVICES: usize = 8;
 const OVERVIEW: usize = 9;
-const SCREENS: usize = 10;
+const MAP: usize = 10;
+const SCREENS: usize = 11;
+/// The heading of a list's pick column: a click on that column of a row
+/// picks or unpicks it (`render_list` records the zone).
+const PICK: &str = "✓";
 
-/// Which of the five views a screen belongs to.
 /// The Activity refresh interval: [ui] refresh in dux.toml (default 5 s).
 fn ui_refresh() -> Duration {
     crate::notify::NotifyConfig::load(std::path::Path::new(crate::config::DEFAULT_FILE))
@@ -98,13 +126,15 @@ fn ui_refresh() -> Duration {
         .unwrap_or(Duration::from_secs(5))
 }
 
+/// Which of the six views a screen belongs to.
 fn view_of(screen: usize) -> usize {
     match screen {
-        BROWSE | DISKS => 0,
-        ACTIVITY => 1,
-        DOCKER | LOGS | PROJECTS | SERVICES | OVERVIEW => 2,
-        FIXES => 3,
-        _ => 4,
+        BROWSE | DISKS => V_DISK,
+        MAP => V_MAP,
+        ACTIVITY => V_ACTIVITY,
+        DOCKER | LOGS | PROJECTS | SERVICES | OVERVIEW => V_GROUPS,
+        FIXES => V_CLEANUP,
+        _ => V_HISTORY,
     }
 }
 
@@ -144,6 +174,8 @@ enum Overlay {
         items: Vec<Item>,
         bytes: u64,
     },
+    /// Deleting the files and folders picked in Disk usage (RISKY, typed).
+    Delete(picks::Delete),
     /// Taking a path off the never-touch list: asks first.
     Unprotect(String),
     Info(Entry),
@@ -158,7 +190,7 @@ struct App {
     progress: Arc<AtomicU64>,
     rx: Option<Receiver<Gathered>>,
     sel: [usize; SCREENS],
-    /// The group screen view 3 shows.
+    /// The group screen view 4 shows.
     group: usize,
     cwd: String,
     entries: Vec<Entry>,
@@ -185,8 +217,21 @@ struct App {
     samples: u32,
     /// Docker report fetched apart from the walk, so its view is ready fast.
     rx_docker: Option<Receiver<Option<crate::docker::Report>>>,
-    /// A manual rescan (this folder, or the whole filesystem) is running.
-    rescan_rx: Option<Receiver<anyhow::Result<String>>>,
+    /// Docker is being collected again after an action (its result
+    /// replaces the report shown).
+    docker_again: bool,
+    /// Folders walked again in the background: (folder, result, report
+    /// the result in the status line).
+    folder_rx: Vec<(String, Receiver<Option<DirNode>>, bool)>,
+    /// Edits made in memory since the running full walk started: its
+    /// result is older than them for the folders they touched.
+    walk_edits: Vec<refresh::Edit>,
+    /// Files and folders picked in Disk usage (views 1 and 2), by path.
+    disk_picks: std::collections::BTreeMap<std::path::PathBuf, picks::DiskPick>,
+    /// The Disk map's blocks on the last frame, for moving between them.
+    map_tiles: RefCell<Vec<(map::Tile, Rect)>>,
+    /// The screen the disk selector returns to (Disk usage or the map).
+    disks_back: usize,
     /// The data shown is the sentinel's snapshot from this time, until the
     /// fresh walk finishes.
     snapshot_at: Option<i64>,
@@ -238,7 +283,12 @@ impl App {
             frozen: false,
             samples: 0,
             rx_docker: None,
-            rescan_rx: None,
+            docker_again: false,
+            folder_rx: Vec::new(),
+            walk_edits: Vec::new(),
+            disk_picks: Default::default(),
+            map_tiles: RefCell::new(Vec::new()),
+            disks_back: BROWSE,
             snapshot_at: None,
             cached_at: None,
             page: Cell::new(20),
@@ -286,6 +336,8 @@ impl App {
         });
         self.rx = Some(rx);
         self.loading = true;
+        // Edits made from now on are newer than this walk's result.
+        self.walk_edits.clear();
         self.data.disks = gather::disks();
         // Instant start: the sentinel's last snapshot of this disk shows
         // folder sizes at once, until the fresh walk replaces it.
@@ -319,42 +371,48 @@ impl App {
         self.list_dir();
     }
 
-    /// Rescan one folder (patch it into the snapshot) or, with `None`, the
-    /// whole filesystem at the current root (rewrite its snapshot).
-    fn start_rescan(&mut self, folder: Option<String>) {
-        if self.rescan_rx.is_some() {
-            self.message = "A rescan is already running.".into();
-            return;
-        }
-        let dir = crate::sentinel::configured_snapshot_dir();
-        let root = self.root.clone();
-        let p = self.progress.clone();
-        p.store(0, Ordering::Relaxed);
-        self.message = match &folder {
-            Some(f) => format!("Rescanning {f}..."),
-            None => format!("Rescanning {root} (whole filesystem)..."),
-        };
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let r = match folder {
-                Some(f) => crate::rescan::rescan_folder_in(&root, &f, &dir).map(|o| match o {
-                    Some((b, a)) => {
-                        format!("Rescanned {f}: {} -> {}", human(b as i64), human(a as i64))
-                    }
-                    None => format!("{f}: nothing to patch; try R for a full rescan"),
-                }),
-                None => crate::rescan::rescan_all(&root, &dir, 4, Some(p))
-                    .map(|(e, b)| format!("Rescanned {root}: {e} entries, {}", human(b as i64))),
-            };
-            let _ = tx.send(r);
-        });
-        self.rescan_rx = Some(rx);
-        self.loading = true;
-    }
-
+    /// `u`: walk the folder shown again in the background and merge it.
     fn rescan_here(&mut self) {
         let cwd = self.cwd.clone();
-        self.start_rescan(Some(cwd));
+        self.message = format!("Updating {cwd} in the background...");
+        self.rescan_folder(cwd, true);
+    }
+
+    /// Open a folder of Disk usage (views 1 and 2).
+    fn enter_dir(&mut self, path: &str) {
+        self.cwd = path.to_string();
+        self.sel[BROWSE] = 0;
+        self.list_dir();
+    }
+
+    /// Go to a folder above the current one (not above the scanned root),
+    /// the cursor on the folder we came from.
+    fn go_to_ancestor(&mut self, dir: &str) {
+        let base = self.root.trim_end_matches('/');
+        let inside = dir == self.root || dir.starts_with(&format!("{base}/")) || base.is_empty();
+        if !inside || dir == self.cwd || !self.cwd.starts_with(dir) {
+            return;
+        }
+        let rest = self.cwd[dir.len()..].trim_start_matches('/');
+        let child = rest.split('/').next().unwrap_or("").to_string();
+        self.cwd = dir.to_string();
+        self.list_dir();
+        self.sel[BROWSE] = self
+            .entries
+            .iter()
+            .position(|e| e.name == child)
+            .unwrap_or(0);
+    }
+
+    /// One folder up (Esc, Backspace, Left).
+    fn go_up(&mut self) {
+        if self.cwd != self.root && self.cwd != "/" {
+            let up = match self.cwd.rsplit_once('/') {
+                Some(("", _)) | None => "/".to_string(),
+                Some((p, _)) => p.to_string(),
+            };
+            self.go_to_ancestor(&up);
+        }
     }
 
     fn poll(&mut self) {
@@ -365,25 +423,15 @@ impl App {
                 self.rx_cleaners = None;
             }
         }
-        if let Some(rx) = &self.rescan_rx {
-            if let Ok(r) = rx.try_recv() {
-                self.rescan_rx = None;
-                self.loading = false;
-                match r {
-                    Ok(m) => {
-                        self.message = m;
-                        self.reload();
-                    }
-                    Err(e) => self.message = format!("Rescan failed: {e:#}"),
-                }
-            }
-        }
+        self.poll_folders();
         if let Some(Ok(d)) = self.rx_docker.as_ref().map(|r| r.try_recv()) {
-            if self.data.docker.is_none() {
+            if self.data.docker.is_none() || (self.docker_again && d.is_some()) {
                 self.data.docker = d;
+                self.v.prune_picks(self.data.docker.as_ref());
                 self.clamp_all();
             }
             self.rx_docker = None;
+            self.docker_again = false;
         }
         let Some(rx) = &self.rx else { return };
         let Ok(mut g) = rx.try_recv() else { return };
@@ -413,6 +461,17 @@ impl App {
             self.project_marks.clear();
             self.message = "Scan finished; reopen the project to mark folders.".into();
         }
+        // Actions taken while this walk ran are newer than its result:
+        // take them out again and measure their folders once more.
+        let edits = std::mem::take(&mut self.walk_edits);
+        if !edits.is_empty() {
+            self.replay_edits(&edits);
+            for f in refresh::folders_of(&edits) {
+                self.rescan_folder(f, false);
+            }
+            self.walk_edits.clear();
+        }
+        self.v.prune_picks(self.data.docker.as_ref());
         // Follow the item the user moved to; an untouched cursor stays on top.
         let keep = (self.sel[BROWSE] > 0)
             .then(|| self.selected_entry().map(|e| e.name.clone()))
@@ -485,7 +544,7 @@ impl App {
 
     fn rows_of(&self, screen: usize) -> usize {
         match screen {
-            BROWSE => self.entries.len(),
+            BROWSE | MAP => self.entries.len(),
             DISKS => self.data.disks.len(),
             ACTIVITY => self.live.writing.len(),
             SERVICES => self.data.services.len(),
@@ -725,6 +784,20 @@ fn render_list(
                 count: lv.n,
             },
         ));
+        // A click on the pick column picks the row (found before `Rows`).
+        if let Some(&(0, w)) = fitted.first().filter(|_| lv.cols[0].head == PICK) {
+            app.hits.borrow_mut().push((
+                Rect {
+                    width: w.min(data.width),
+                    ..data
+                },
+                Hit::Pick {
+                    list,
+                    offset: start,
+                    count: lv.n,
+                },
+            ));
+        }
     }
 }
 
@@ -777,7 +850,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let keys = keybar(app);
     let klines = layout_keys(&keys, area.width, if area.height >= 20 { 2 } else { 1 });
     let view = view_of(app.tab);
-    let groups_h = u16::from(view == 2 && !app.cleaners_open);
+    let groups_h = u16::from(view == V_GROUPS && !app.cleaners_open);
     let ch = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -824,6 +897,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     } else {
         match app.tab {
             BROWSE => draw_browse(f, app, body),
+            MAP => map::draw(f, app, body),
             DISKS => draw_disks(f, app, body),
             ACTIVITY => draw_activity(f, app, body),
             DOCKER => views::draw_docker(f, app, body),
@@ -892,7 +966,15 @@ fn scan_text(app: &App) -> String {
             None => format!("scanning {n} entries…"),
         }
     } else if app.data.at > 0 {
-        format!("scanned {} ago", crate::insight::age_text(app.data.at, now))
+        format!(
+            "scanned {} ago{}",
+            crate::insight::age_text(app.data.at, now),
+            if app.updating() {
+                " · updating…"
+            } else {
+                ""
+            }
+        )
     } else {
         "not scanned yet".into()
     }
@@ -929,7 +1011,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         sep(),
         Span::styled(
             scan_text(app),
-            if app.loading { t().warn() } else { t().text() },
+            if app.loading || app.updating() {
+                t().warn()
+            } else {
+                t().text()
+            },
         ),
     ];
     let left_w: usize = left.iter().map(|s| s.width()).sum();
@@ -1170,7 +1256,7 @@ fn page_text(app: &App) -> String {
         (app.cleaners.len(), app.cleaners_sel)
     } else if app.tab == PROJECTS && app.project_open.is_some() {
         (app.project_marks.len(), app.project_sel)
-    } else if app.tab == DOCKER && app.v.ddetail.is_some() {
+    } else if (app.tab == DOCKER && app.v.ddetail.is_some()) || app.tab == MAP {
         return String::new();
     } else {
         (app.rows(), app.sel[app.tab])
@@ -1224,9 +1310,24 @@ fn keybar(app: &App) -> Vec<KeyItem> {
     match app.tab {
         BROWSE => v.extend([
             main("Enter", "Open"),
+            main("x", "Delete"),
+            k("Space", "Pick"),
+            k("a", "Pick page"),
+            k("c", "Clear"),
             k("d", "Disk"),
             k("i", "Info"),
             k("n", "Never-touch"),
+            k("u", "Update folder"),
+        ]),
+        MAP => v.extend([
+            main("Enter", "Open"),
+            main("Esc", "Up"),
+            k("Space", "Pick"),
+            k("x", "Delete"),
+            k("a", "Pick all"),
+            k("c", "Clear"),
+            k("d", "Disk"),
+            k("i", "Info"),
             k("u", "Update folder"),
         ]),
         DISKS => v.extend([main("Enter", "Browse"), main("Esc", "Back")]),
@@ -1259,6 +1360,16 @@ fn keybar(app: &App) -> Vec<KeyItem> {
             k("u", "Remove unused"),
             k("←→", "Pages"),
         ]),
+        DOCKER if matches!(app.v.dsub, views::D_CONTAINERS | views::D_VOLUMES) => v.extend([
+            main("Enter", "Details"),
+            main("A", "Remove picked"),
+            k("Space", "Pick"),
+            k("a", "All"),
+            k("c", "Clear"),
+            k("←→", "Pages"),
+            k("x", "Remove"),
+            k("t", "Truncate log"),
+        ]),
         DOCKER => v.extend([
             main("Enter", "Details"),
             k("←→", "Pages"),
@@ -1268,6 +1379,11 @@ fn keybar(app: &App) -> Vec<KeyItem> {
         ]),
         LOGS => v.extend([
             main("Enter", "Open"),
+            main("A", "Clean picked"),
+            k("Space", "Pick"),
+            k("a", "All"),
+            k("r", "All rotated"),
+            k("c", "Clear"),
             k("t", "Truncate"),
             k("x", "Remove rotated"),
             k("v", "Vacuum journal"),
@@ -1428,9 +1544,12 @@ fn draw_browse(f: &mut Frame, app: &App, body: Rect) {
         app.entries.len(),
         if app.loading { " · scanning" } else { "" }
     );
-    let room = usize::from(list.width).saturating_sub(widgets::width(&right) + 10);
-    let title = widgets::trunc_mid(&app.cwd, room.max(12));
+    let picked = picks::title(app, "");
+    let room = usize::from(list.width)
+        .saturating_sub(widgets::width(&right) + widgets::width(&picked) + 10);
+    let title = format!("{}{picked}", widgets::trunc_mid(&app.cwd, room.max(12)));
     let cols = [
+        col(PICK, 3),
         col("size", 11).r(),
         col("share", 18).p(3),
         col("items", 9).r().p(1),
@@ -1460,7 +1579,10 @@ fn draw_browse(f: &mut Frame, app: &App, body: Rect) {
             } else {
                 human(e.bytes as i64)
             };
-            let style = if never {
+            let mark = picks::mark(app, &e.path);
+            let style = if mark == "[x]" {
+                t().crit().add_modifier(Modifier::BOLD)
+            } else if never {
                 t().never()
             } else if e.is_dir {
                 t().strong()
@@ -1469,6 +1591,7 @@ fn draw_browse(f: &mut Frame, app: &App, body: Rect) {
             };
             (
                 vec![
+                    tx(mark),
                     tx(size),
                     Cx::Bar {
                         pct: pct_of(e.bytes, total),
@@ -2442,6 +2565,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
             );
         }
         Overlay::Help => modal(f, area, "Help", help_lines(app), t().border_focus()),
+        Overlay::Delete(d) => picks::draw(f, area, d),
         Overlay::Info(e) => {
             let path = e.path.to_string_lossy();
             let users = crate::insight::users();
@@ -2481,7 +2605,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                     kv("never-touch", safety),
                     Line::from(""),
                     Line::styled(
-                        "This view is read-only; cleanup is in view 4. Any key closes.",
+                        "Space picks it; x deletes what is picked (typed confirmation). Cleanup is view 5. Any key closes.",
                         t().muted(),
                     ),
                 ],
@@ -2538,10 +2662,19 @@ fn overlay_key(app: &mut App, code: KeyCode) -> bool {
     match std::mem::replace(&mut app.overlay, Overlay::None) {
         Overlay::None => return false,
         Overlay::Info(_) => {}
+        Overlay::Delete(d) => {
+            if let Some(d) = picks::key(app, d, code) {
+                app.overlay = Overlay::Delete(d);
+            }
+        }
         Overlay::ApplyFixes { items, risky, .. } => {
             let go = (code == KeyCode::Char('D') && risky)
                 || (matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) && !risky);
             if go {
+                // The picks of Logs and Docker were for this.
+                app.v.log_picks.clear();
+                app.v.ctr_picks.clear();
+                app.v.vol_picks.clear();
                 app.apply_items(items);
             } else {
                 app.message = "Nothing applied.".into();
@@ -2688,20 +2821,21 @@ fn go(app: &mut App, screen: usize) {
     app.v.ddetail = None;
     app.project_open = None;
     app.tab = screen;
-    if view_of(screen) == 2 {
+    if view_of(screen) == V_GROUPS {
         app.group = screen;
     }
 }
 
 fn switch_view(app: &mut App, v: usize) {
-    if view_of(app.tab) == 2 {
+    if view_of(app.tab) == V_GROUPS {
         app.group = app.tab;
     }
     let to = match v {
-        0 => BROWSE,
-        1 => ACTIVITY,
-        2 => app.group,
-        3 => FIXES,
+        V_DISK => BROWSE,
+        V_MAP => MAP,
+        V_ACTIVITY => ACTIVITY,
+        V_GROUPS => app.group,
+        V_CLEANUP => FIXES,
         _ => HISTORY,
     };
     go(app, to);
@@ -2737,15 +2871,17 @@ fn free_space_now(app: &mut App) {
 fn help_lines(app: &App) -> Vec<Line<'static>> {
     let this = match app.tab {
         _ if app.cleaners_open => "Cleaner explanations (read-only): ↑↓ move · Esc back",
-        BROWSE => "Disk usage (read-only): Enter/→ open a folder · ←/Backspace/Esc up · d choose a disk · i info · n never-touch on/off · u update this folder's sizes",
+        BROWSE => "Disk usage: Enter/→ open a folder · ←/Backspace/Esc up · Space pick a file or folder ([x]; a click on [ ] too) · a pick this page · c clear · x delete what is picked (RISKY: lists everything, type delete) · d choose a disk · i info · n never-touch on/off · u update this folder's sizes",
+        MAP => "Disk map: each block is a file or folder, its area its size · arrows or h j k l move between blocks · Enter or a click opens a folder (a file shows its details) · Esc/Backspace, a click beside the blocks or on the path goes up · Space pick (right click too) · a pick all blocks · c clear · x delete picked (typed) · d disk · i info · u update sizes · the box under the map shows what the block holds",
         DISKS => "Choose a disk: Enter browses it · Esc or d back",
         OVERVIEW => "Usage by group: a card per group · Enter or a letter opens one: d Docker · p Projects · s Services · l Logs · g next · ←→↑↓ move",
         DOCKER if app.v.ddetail.is_some() => "Docker detail: t truncate log · x remove · Esc back",
         DOCKER if app.v.dsub == views::D_IMAGES => {
             "Docker Images: u remove ALL unused (asks) · Space pick/unpick an image · a pick all unused · c clear picks · A apply picked (asks) · x remove one · Enter details · ←→ pages · Esc overview"
         }
+        DOCKER if matches!(app.v.dsub, views::D_CONTAINERS | views::D_VOLUMES) => "Docker Containers/Volumes: Space pick a stopped container or an unused volume · a pick all · c clear · A remove picked (RISKY: asks, D) · x remove one · Enter details · ←→ pages · Esc overview",
         DOCKER => "Docker: ←→ Overview/Stacks/Containers/Images/Volumes/Logs/Storage · Enter details · t truncate log · x remove · b prune build cache · Esc overview",
-        LOGS => "Logs: Enter opens a group · t truncate · x remove rotated copies · v vacuum journal · Esc overview",
+        LOGS => "Logs: Enter opens a group · Space picks a log or a whole group · a pick all · r pick all rotated copies · c clear · A clean picked (rotated copies removed, active logs truncated; asks) · t truncate · x remove rotated copies · v vacuum journal · Esc overview",
         PROJECTS if app.project_open.is_some() => "Project page: x mark remove · u keep · Space toggle · a all · n never-touch on/off · A or Enter apply (asks) · Esc back",
         PROJECTS => "Projects: rows marked folder hold several projects; Enter opens a folder or a project page · Space picks a project (or every project in a folder) · a pick all · c clear · A clean build output of the picked (asks first) · items under 1 MiB are folded · Esc overview",
         SERVICES => "Services: disk use of each running service (data folders and logs) · Esc overview",
@@ -2767,11 +2903,14 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         Line::styled(this.to_string(), t().text()),
         Line::from(""),
         Line::styled("Everywhere", t().strong()),
-        row("1-5 Tab", "views (Shift-Tab back)"),
+        row("1-6 Tab", "views (Shift-Tab back)"),
         row("↑↓ j k", "move · PgUp/PgDn pages · Home/End"),
         row("Esc", "back from a sub-page"),
         row("F", "Free space now: Cleanup with every SAFE item picked"),
-        row("R", "rescan everything"),
+        row(
+            "R",
+            "rescan everything in the background (nothing waits for it)",
+        ),
         row("? q", "help · quit"),
         row(
             "mouse",
@@ -2790,9 +2929,9 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     // A running or finished job owns the screen until it is closed.
     if let Some(job) = &app.v.job {
         if job.done() && matches!(code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
-            app.v.job = None;
-            app.message = "Rescanning after the cleanup...".into();
-            app.reload_opts(true);
+            if let Some(job) = app.v.job.take() {
+                app.after_job(&job);
+            }
         }
         return false;
     }
@@ -2810,7 +2949,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
             return false;
         }
         KeyCode::Char('R') => {
-            app.message = "Rescanning...".into();
+            app.message = "Rescanning everything in the background; all views keep working.".into();
             app.reload_opts(true);
             return false;
         }
@@ -2824,8 +2963,8 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     if on_project && project_key(app, code).is_some() {
         return false;
     }
-    // View 3: one letter opens a group; g goes to the next one.
-    if view_of(app.tab) == 2 && !on_project {
+    // View 4: one letter opens a group; g goes to the next one.
+    if view_of(app.tab) == V_GROUPS && !on_project {
         let to = match code {
             KeyCode::Char('g') => {
                 let i = GROUPS.iter().position(|g| g.0 == app.tab).unwrap_or(0);
@@ -2844,6 +2983,12 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         }
     }
     if !on_project && views::key(app, code) {
+        return false;
+    }
+    if app.tab == MAP && map::key(app, code) {
+        return false;
+    }
+    if picks::on_disk(app.tab) && disk_key(app, code) {
         return false;
     }
     let rows = app.rows();
@@ -2869,7 +3014,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
             app.every = Duration::from_secs(s);
             app.message = format!("Activity refreshes every {s} s.");
         }
-        KeyCode::Char(c @ '1'..='5') => switch_view(app, (c as usize) - ('1' as usize)),
+        KeyCode::Char(c @ '1'..='6') => switch_view(app, (c as usize) - ('1' as usize)),
         KeyCode::Tab => switch_view(app, (view_of(app.tab) + 1) % VIEWS.len()),
         KeyCode::BackTab => switch_view(app, (view_of(app.tab) + VIEWS.len() - 1) % VIEWS.len()),
         KeyCode::Right if t == OVERVIEW => {
@@ -2886,56 +3031,28 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         KeyCode::PageUp => app.sel[t] = (app.sel[t] - app.sel[t] % page).saturating_sub(page),
         KeyCode::Home => app.sel[t] = 0,
         KeyCode::End => app.sel[t] = rows.saturating_sub(1),
-        KeyCode::Char('u') if t == BROWSE => app.rescan_here(),
-        KeyCode::Char('d') if t == BROWSE => {
-            app.sel[DISKS] = app
-                .data
-                .disks
-                .iter()
-                .position(|d| d.path == app.root)
-                .unwrap_or(0);
-            app.tab = DISKS;
-        }
         KeyCode::Esc | KeyCode::Left | KeyCode::Backspace | KeyCode::Char('d') if t == DISKS => {
-            app.tab = BROWSE
+            app.tab = app.disks_back
         }
         KeyCode::Enter if t == DISKS => {
             if let Some(d) = app.data.disks.get(app.sel[DISKS]).cloned() {
                 app.root = d.path.clone();
                 app.cwd = d.path;
                 app.sel[BROWSE] = 0;
-                app.tab = BROWSE;
+                app.tab = app.disks_back;
+                app.disk_picks.clear();
                 app.reload();
             }
         }
         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') if t == BROWSE => {
             if let Some(e) = app.selected_entry().filter(|e| e.is_dir).cloned() {
-                app.cwd = e.path.to_string_lossy().into_owned();
-                app.sel[BROWSE] = 0;
-                app.list_dir();
+                app.enter_dir(&e.path.to_string_lossy());
             }
         }
         KeyCode::Left | KeyCode::Backspace | KeyCode::Esc | KeyCode::Char('h') if t == BROWSE => {
-            if app.cwd != app.root && app.cwd != "/" {
-                let child = app.cwd.rsplit('/').next().unwrap_or("").to_string();
-                app.cwd = match app.cwd.rsplit_once('/') {
-                    Some(("", _)) | None => "/".to_string(),
-                    Some((p, _)) => p.to_string(),
-                };
-                app.list_dir();
-                app.sel[BROWSE] = app
-                    .entries
-                    .iter()
-                    .position(|e| e.name == child)
-                    .unwrap_or(0);
-            }
+            app.go_up()
         }
-        KeyCode::Char('i') if t == BROWSE => {
-            if let Some(e) = app.selected_entry().cloned() {
-                app.overlay = Overlay::Info(e);
-            }
-        }
-        KeyCode::Char('N' | 'n') if t == BROWSE => {
+        KeyCode::Char('N' | 'n') if picks::on_disk(t) => {
             if let Some(e) = app.selected_entry().cloned() {
                 match e.path.to_str() {
                     Some(p) => app.toggle_never_touch(p),
@@ -3013,9 +3130,6 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
                 None => app.message = "This fix has no single path to protect.".into(),
             }
         }
-        KeyCode::Char('!' | 'A') if t == FIXES && app.loading => {
-            app.message = "Scanning; apply fixes when the scan finishes.".into();
-        }
         KeyCode::Char('!' | 'A') if t == FIXES => {
             let (n, bytes, risky) = app.picked_total();
             if n == 0 {
@@ -3054,6 +3168,75 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     false
 }
 
+/// Keys both Disk usage views share: picks, delete, info, disks, update.
+/// Returns true when the key was handled.
+fn disk_key(app: &mut App, code: KeyCode) -> bool {
+    let n = app.entries.len();
+    match code {
+        KeyCode::Char(' ') => {
+            let i = app.sel[BROWSE];
+            app.toggle_disk_pick(i);
+            if app.tab == BROWSE {
+                app.sel[BROWSE] = (i + 1).min(n.saturating_sub(1));
+            }
+        }
+        KeyCode::Char('a') => {
+            if app.tab == MAP {
+                let idx: Vec<usize> = app
+                    .map_tiles
+                    .borrow()
+                    .iter()
+                    .filter_map(|(t, _)| match t {
+                        map::Tile::Entry(i) => Some(*i),
+                        map::Tile::Rest { .. } => None,
+                    })
+                    .collect();
+                for i in idx {
+                    if !app
+                        .entries
+                        .get(i)
+                        .is_some_and(|e| app.disk_picks.contains_key(&e.path))
+                    {
+                        app.toggle_disk_pick(i);
+                    }
+                }
+            } else {
+                let page = app.page.get().max(1);
+                let start = app.sel[BROWSE] - app.sel[BROWSE] % page;
+                app.pick_disk_range(start..(start + page).min(n));
+            }
+            let (k, b) = app.disk_picked();
+            app.message = format!(
+                "{k} picked, {}. x deletes them (lists them all and asks you to type delete).",
+                human(b as i64)
+            );
+        }
+        KeyCode::Char('c') => {
+            app.disk_picks.clear();
+            app.message = "Picks cleared.".into();
+        }
+        KeyCode::Char('x') => picks::ask_delete(app),
+        KeyCode::Char('i') => {
+            if let Some(e) = app.selected_entry().cloned() {
+                app.overlay = Overlay::Info(e);
+            }
+        }
+        KeyCode::Char('u') => app.rescan_here(),
+        KeyCode::Char('d') => {
+            app.disks_back = app.tab;
+            app.sel[DISKS] = app
+                .data
+                .disks
+                .iter()
+                .position(|d| d.path == app.root)
+                .unwrap_or(0);
+            app.tab = DISKS;
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// The selection a list's clicks move.
 fn list_sel(app: &mut App, list: List) -> &mut usize {
     match list {
@@ -3069,6 +3252,16 @@ fn list_sel(app: &mut App, list: List) -> &mut usize {
 /// what is shown. Returns true to quit.
 fn mouse(app: &mut App, m: crossterm::event::MouseEvent) -> bool {
     use crossterm::event::{MouseButton, MouseEventKind};
+    let (col, row) = (m.column, m.row);
+    let modal = !matches!(app.overlay, Overlay::None) || app.v.job.is_some();
+    // The map's block under the pointer, if any.
+    let tile_at = |app: &App| -> Option<map::Tile> {
+        let k = app.hits.borrow().iter().rev().find_map(|(r, h)| match h {
+            Hit::MapTile(k) if widgets::contains(*r, col, row) => Some(*k),
+            _ => None,
+        })?;
+        app.map_tiles.borrow().get(k).map(|t| t.0)
+    };
     match m.kind {
         MouseEventKind::ScrollDown if !app.cleaners_open => {
             return key(app, KeyCode::Down, KeyModifiers::NONE);
@@ -3076,10 +3269,27 @@ fn mouse(app: &mut App, m: crossterm::event::MouseEvent) -> bool {
         MouseEventKind::ScrollUp if !app.cleaners_open => {
             return key(app, KeyCode::Up, KeyModifiers::NONE);
         }
+        // Hovering a block of the map shows its breakdown.
+        MouseEventKind::Moved if app.tab == MAP && !modal => {
+            if let Some(t) = tile_at(app) {
+                app.sel[BROWSE] = match t {
+                    map::Tile::Entry(i) => i,
+                    map::Tile::Rest { first, .. } => first,
+                };
+            }
+            return false;
+        }
+        // A right click on a block picks it.
+        MouseEventKind::Down(MouseButton::Right) if app.tab == MAP && !modal => {
+            if let Some(map::Tile::Entry(i)) = tile_at(app) {
+                app.sel[BROWSE] = i;
+                app.toggle_disk_pick(i);
+            }
+            return false;
+        }
         MouseEventKind::Down(MouseButton::Left) => {}
         _ => return false,
     }
-    let (col, row) = (m.column, m.row);
     let Some((area, hit)) = app
         .hits
         .borrow()
@@ -3090,7 +3300,6 @@ fn mouse(app: &mut App, m: crossterm::event::MouseEvent) -> bool {
     else {
         return false;
     };
-    let modal = !matches!(app.overlay, Overlay::None) || app.v.job.is_some();
     if let Hit::Key(c) = hit {
         return key(app, c, KeyModifiers::NONE);
     }
@@ -3121,6 +3330,31 @@ fn mouse(app: &mut App, m: crossterm::event::MouseEvent) -> bool {
                 return key(app, KeyCode::Enter, KeyModifiers::NONE);
             }
             app.sel[OVERVIEW] = i;
+        }
+        Hit::MapTile(k) => {
+            let t = app.map_tiles.borrow().get(k).map(|t| t.0);
+            if let Some(t) = t {
+                map::open_tile(app, t);
+            }
+        }
+        Hit::MapOut => app.go_up(),
+        Hit::Crumb(dir) => app.go_to_ancestor(&dir),
+        Hit::Pick {
+            list,
+            offset,
+            count,
+        } => {
+            if let Some(i) = widgets::row_index(area, offset, count, row) {
+                *list_sel(app, list) = i;
+                match list {
+                    List::Screen(BROWSE) => app.toggle_disk_pick(i),
+                    List::Screen(LOGS | DOCKER) => {
+                        views::key(app, KeyCode::Char(' '));
+                        *list_sel(app, list) = i;
+                    }
+                    _ => {}
+                }
+            }
         }
         Hit::Rows {
             list,
@@ -3497,6 +3731,56 @@ mod tests {
                 app.overlay = Overlay::Info(app.entries[0].clone());
                 "info"
             }
+            28 => {
+                app.tab = MAP;
+                "disk map"
+            }
+            29 => {
+                app.tab = MAP;
+                app.sel[BROWSE] = app.entries.iter().position(|e| e.is_dir).unwrap_or(0);
+                "disk map folder"
+            }
+            30 => {
+                app.tab = BROWSE;
+                app.overlay = Overlay::Delete(picks::Delete {
+                    items: app
+                        .entries
+                        .iter()
+                        .take(14)
+                        .map(|e| Item {
+                            level: 4,
+                            what: format!("delete file {}", e.path.display()),
+                            action: Action::RemovePicked {
+                                path: e.path.clone(),
+                                dev: 0,
+                                ino: 0,
+                            },
+                            frees: e.bytes,
+                            provenance: crate::cleanup::Provenance::Unprovenanced,
+                        })
+                        .collect(),
+                    bytes: 1 << 30,
+                    refused: vec![("/etc".into(), "a system or top-level folder".into())],
+                    typed: "del".into(),
+                });
+                "delete confirm"
+            }
+            31 => {
+                app.tab = LOGS;
+                app.v.log_picks = app.data.logs.iter().map(|l| l.path.clone()).collect();
+                "logs picked"
+            }
+            32 => {
+                app.tab = DOCKER;
+                app.v.dsub = views::D_CONTAINERS;
+                app.v.ctr_picks = app
+                    .data
+                    .docker
+                    .as_ref()
+                    .map(|r| r.containers.iter().map(views::ctr_pick_key).collect())
+                    .unwrap_or_default();
+                "containers picked"
+            }
             _ => return None,
         };
         Some(name)
@@ -3838,7 +4122,7 @@ mod tests {
         assert!(app.v.ddetail.is_some(), "j does not close it");
         press(&mut app, KeyCode::Char('1'));
         assert_eq!(app.tab, BROWSE);
-        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('4'));
         assert_eq!(app.tab, DOCKER);
         assert!(
             app.v.ddetail.is_none(),
@@ -3876,7 +4160,7 @@ mod tests {
         press(&mut app, KeyCode::Char('r'));
         assert!(!app.message.starts_with("Rescanning"), "r is not rescan");
         term.draw(|f| draw(f, &mut app)).unwrap();
-        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('3'));
         assert_eq!(app.tab, ACTIVITY);
         assert!(app.project_open.is_none());
         // Disks: Esc back to Disk usage.
@@ -3885,11 +4169,12 @@ mod tests {
         assert_eq!(app.tab, DISKS);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.tab, BROWSE);
-        // Logs: x removes rotated copies (asks), r does nothing.
+        // Logs: x removes rotated copies (asks); r only picks (asks nothing).
         app.tab = LOGS;
         app.sel[LOGS] = 0;
         press(&mut app, KeyCode::Char('r'));
         assert!(matches!(app.overlay, Overlay::None));
+        press(&mut app, KeyCode::Char('c'));
         let rotated = app.data.logs.iter().position(|l| l.rotated);
         if rotated.is_some() {
             for i in 0..app.rows() {
@@ -4065,13 +4350,11 @@ mod tests {
         assert!(matches!(app.overlay, Overlay::ApplyFixes { .. }));
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(app.message, "Nothing applied.");
-        // View 1 is read-only: no delete key any more.
+        // d in Disk usage chooses a disk; it never deletes.
         app.tab = BROWSE;
         key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
-        assert!(
-            matches!(app.overlay, Overlay::None),
-            "no delete in Disk usage"
-        );
+        assert!(matches!(app.overlay, Overlay::None), "d does not delete");
+        assert_eq!(app.tab, DISKS);
         assert!(key(&mut app, KeyCode::Char('q'), KeyModifiers::NONE));
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -4091,18 +4374,19 @@ mod tests {
         app.list_dir();
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| draw(f, &mut app)).unwrap();
-        // Digits pick the five views; 3 remembers the group.
+        // Digits pick the six views; 4 remembers the group.
         for (k, want) in [
-            ('2', ACTIVITY),
-            ('3', OVERVIEW),
-            ('4', FIXES),
-            ('5', HISTORY),
+            ('2', MAP),
+            ('3', ACTIVITY),
+            ('4', OVERVIEW),
+            ('5', FIXES),
+            ('6', HISTORY),
             ('1', BROWSE),
         ] {
             key(&mut app, KeyCode::Char(k), KeyModifiers::NONE);
             assert_eq!(app.tab, want, "key {k}");
         }
-        // View 3: a letter opens each group, g goes to the next one.
+        // View 4: a letter opens each group, g goes to the next one.
         app.tab = OVERVIEW;
         for (k, want) in [
             ('d', DOCKER),
@@ -4118,8 +4402,16 @@ mod tests {
         key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
         assert_eq!(app.tab, SERVICES, "g goes to the next group");
         key(&mut app, KeyCode::Char('1'), KeyModifiers::NONE);
-        key(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
-        assert_eq!(app.tab, SERVICES, "view 3 remembers the group");
+        key(&mut app, KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(app.tab, SERVICES, "view 4 remembers the group");
+        // Tab walks all six views and comes back.
+        app.tab = BROWSE;
+        for want in [MAP, ACTIVITY, SERVICES, FIXES, HISTORY, BROWSE] {
+            key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(app.tab, want);
+        }
+        key(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(app.tab, HISTORY);
         // Enter on the Overview opens the group of that row.
         app.tab = OVERVIEW;
         app.sel[OVERVIEW] = 0;
@@ -4174,9 +4466,13 @@ mod tests {
         term.draw(|f| draw(f, &mut app)).unwrap();
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         term.draw(|f| draw(f, &mut app)).unwrap();
-        let v4 = hit_rect(&app, &Hit::View(3));
-        mouse(&mut app, click(v4.x + 1, v4.y));
-        assert_eq!(app.tab, FIXES, "click on view 4");
+        let v5 = hit_rect(&app, &Hit::View(V_CLEANUP));
+        mouse(&mut app, click(v5.x + 1, v5.y));
+        assert_eq!(app.tab, FIXES, "click on view 5");
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let v2 = hit_rect(&app, &Hit::View(V_MAP));
+        mouse(&mut app, click(v2.x + 1, v2.y));
+        assert_eq!(app.tab, MAP, "click on view 2");
         term.draw(|f| draw(f, &mut app)).unwrap();
         let v1 = hit_rect(&app, &Hit::View(0));
         mouse(&mut app, click(v1.x, v1.y));
@@ -4616,5 +4912,710 @@ mod tests {
             got_top, expected_top,
             "dux.analyze/1 top-level keys unchanged"
         );
+    }
+
+    /// Wait (bounded) for a job to finish.
+    fn wait_job(app: &mut App) {
+        for _ in 0..400 {
+            if let Some(j) = app.v.job.as_mut() {
+                j.poll();
+                if j.done() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("job did not finish");
+    }
+
+    /// Wait (bounded) for the background folder walks to be merged.
+    fn wait_folders(app: &mut App) {
+        for _ in 0..400 {
+            app.poll();
+            if app.folder_rx.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("folder walks did not finish");
+    }
+
+    fn entry_index(app: &App, name: &str) -> usize {
+        app.entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap_or_else(|| panic!("{name} not listed"))
+    }
+
+    #[test]
+    fn disk_map_moves_opens_and_goes_up() {
+        let (mut app, d) = fixture("map");
+        std::fs::create_dir_all(d.join("empty")).unwrap();
+        app.list_dir();
+        let root = app.root.clone();
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.tab, MAP);
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = screen(&term);
+        assert!(
+            text.contains("2 Disk map") && text.contains("Disk map"),
+            "{text}"
+        );
+        assert!(
+            text.contains("logs/") && text.contains("folder"),
+            "labels and legend: {text}"
+        );
+        assert!(
+            text.contains("Inside logs/"),
+            "the breakdown of the biggest: {text}"
+        );
+        let tiles = app.map_tiles.borrow().clone();
+        assert!(tiles.len() >= 3, "{tiles:?}");
+        assert!(matches!(tiles.last().unwrap().0, map::Tile::Rest { .. }) || tiles.len() >= 60);
+        // Arrows move to another block, and back.
+        let start = app.sel[BROWSE];
+        press(&mut app, KeyCode::Right);
+        let moved = app.sel[BROWSE];
+        assert_ne!(moved, start, "Right moves");
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.sel[BROWSE], start, "h comes back");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.sel[BROWSE], 0);
+        // Enter opens the folder; the map shows what is in it.
+        app.sel[BROWSE] = entry_index(&app, "logs");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.cwd.ends_with("/logs"), "{}", app.cwd);
+        assert_eq!(app.tab, MAP);
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&term).contains("a.log.1"));
+        // Enter on a file shows its details.
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.overlay, Overlay::Info(_)));
+        press(&mut app, KeyCode::Esc);
+        // The breadcrumb goes up, the cursor on the folder we came from.
+        let crumb = hit_rect(&app, &Hit::Crumb(root.clone()));
+        mouse(&mut app, click(crumb.x, crumb.y));
+        assert_eq!(app.cwd, root);
+        assert_eq!(app.entries[app.sel[BROWSE]].name, "logs");
+        // A click on a block opens it; hovering one selects it.
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let k = app
+            .map_tiles
+            .borrow()
+            .iter()
+            .position(|(t, _)| *t == map::Tile::Entry(entry_index(&app, "shop")))
+            .unwrap();
+        let r = hit_rect(&app, &Hit::MapTile(k));
+        mouse(
+            &mut app,
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Moved,
+                column: r.x + 1,
+                row: r.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.entries[app.sel[BROWSE]].name, "shop", "hover selects");
+        mouse(&mut app, click(r.x + 1, r.y + 1));
+        assert!(app.cwd.ends_with("/shop"));
+        // Esc and Backspace go up; a click on the map's frame too.
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.cwd, root);
+        app.enter_dir(&d.join("shop").to_string_lossy());
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.cwd, root);
+        app.enter_dir(&d.join("empty").to_string_lossy());
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&term).contains("This folder is empty"));
+        let out = hit_rect(&app, &Hit::MapOut);
+        mouse(&mut app, click(out.x, out.y + 1));
+        assert_eq!(app.cwd, root, "a click beside the blocks goes up");
+        // Not above the scanned root.
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.cwd, root);
+        // View 1 and 2 share the folder and the cursor.
+        app.enter_dir(&d.join("logs").to_string_lossy());
+        press(&mut app, KeyCode::Char('1'));
+        assert!(app.cwd.ends_with("/logs"));
+        press(&mut app, KeyCode::Char('2'));
+        assert!(app.cwd.ends_with("/logs"));
+        // The "+N smaller" block opens the list at its first item.
+        app.go_up();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let rest = app
+            .map_tiles
+            .borrow()
+            .iter()
+            .find(|(t, _)| matches!(t, map::Tile::Rest { .. }))
+            .map(|t| t.0);
+        if let Some(t) = rest {
+            map::open_tile(&mut app, t);
+            assert_eq!(app.tab, BROWSE);
+            assert!(app.message.contains("smaller"));
+        }
+        // d from the map chooses a disk and comes back to the map.
+        app.tab = MAP;
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.tab, DISKS);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.tab, MAP);
+        // Every size: never a panic, small terminals show fewer blocks.
+        let mut counts = Vec::new();
+        for (w, h) in [(60u16, 15u16), (80, 24), (120, 40), (200, 55), (300, 100)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            counts.push(app.map_tiles.borrow().len());
+        }
+        assert!(counts[0] <= counts[4], "{counts:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn disk_picks_need_typed_confirmation_and_refuse_risky_paths() {
+        let (mut app, d) = fixture("dpick");
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        app.tab = BROWSE;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        // Space picks and moves down; the title says how many and how big.
+        let i = entry_index(&app, "f059");
+        app.sel[BROWSE] = i;
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.disk_picks.contains_key(&d.join("f059")));
+        assert_eq!(app.sel[BROWSE], i + 1);
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = screen(&term);
+        assert!(text.contains("1 picked") && text.contains("[x]"), "{text}");
+        // A click on the [ ] column picks that row; a click on the name selects.
+        let r = hit_rect(
+            &app,
+            &Hit::Pick {
+                list: List::Screen(BROWSE),
+                offset: 0,
+                count: app.entries.len(),
+            },
+        );
+        mouse(&mut app, click(r.x, r.y));
+        assert!(app.disk_picks.contains_key(&app.entries[0].path));
+        assert_eq!(app.disk_picks.len(), 2);
+        let rows = rows_rect(&app, List::Screen(BROWSE));
+        mouse(&mut app, click(rows.x + 30, rows.y + 2));
+        assert_eq!(app.sel[BROWSE], 2);
+        assert_eq!(app.disk_picks.len(), 2, "a click on the row only selects");
+        // c clears; a picks the page shown.
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.disk_picks.is_empty());
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(
+            app.disk_picks.len(),
+            app.page.get().min(app.entries.len()),
+            "a picks the visible page"
+        );
+        press(&mut app, KeyCode::Char('c'));
+        // On the map, a picks the blocks shown and Space the one selected.
+        app.tab = MAP;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        press(&mut app, KeyCode::Char('a'));
+        let blocks = app
+            .map_tiles
+            .borrow()
+            .iter()
+            .filter(|(t, _)| matches!(t, map::Tile::Entry(_)))
+            .count();
+        assert_eq!(app.disk_picks.len(), blocks);
+        press(&mut app, KeyCode::Char('c'));
+        app.sel[BROWSE] = entry_index(&app, "f000");
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.disk_picks.len(), 1);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.disk_picks.is_empty(), "Space again unpicks");
+        // Two files picked: x opens a RISKY box that needs typing.
+        app.tab = BROWSE;
+        for n in ["f000", "f001"] {
+            app.sel[BROWSE] = entry_index(&app, n);
+            press(&mut app, KeyCode::Char(' '));
+        }
+        press(&mut app, KeyCode::Char('x'));
+        let Overlay::Delete(del) = &app.overlay else {
+            panic!("no confirmation: {}", app.message);
+        };
+        assert_eq!(del.items.len(), 2);
+        assert_eq!(
+            del.bytes,
+            app.entries[entry_index(&app, "f000")].bytes
+                + app.entries[entry_index(&app, "f001")].bytes
+        );
+        assert!(del
+            .items
+            .iter()
+            .all(|i| matches!(i.action, Action::RemovePicked { .. })
+                && crate::fix::assess(i.clone()).safety == Safety::Risky));
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = screen(&term);
+        assert!(
+            text.contains("Delete: RISKY") && text.contains("Type delete"),
+            "{text}"
+        );
+        assert!(
+            text.contains("f000") && text.contains("f001"),
+            "every item listed"
+        );
+        // y, D and Enter without the word do nothing.
+        for k in [KeyCode::Char('y'), KeyCode::Char('D'), KeyCode::Enter] {
+            press(&mut app, k);
+            assert!(matches!(app.overlay, Overlay::Delete(_)), "{k:?}");
+        }
+        assert!(d.join("f000").exists());
+        // Esc cancels; nothing deleted, the picks stay.
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.message, "Nothing deleted.");
+        assert_eq!(app.disk_picks.len(), 2);
+        // Typing: Backspace corrects; "delete" then Enter confirms.
+        press(&mut app, KeyCode::Char('x'));
+        for c in "deletx".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(app.overlay, Overlay::Delete(_)),
+            "a typo does not confirm"
+        );
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Char('e'));
+        let Overlay::Delete(del) = &app.overlay else {
+            unreachable!()
+        };
+        assert!(picks::confirmed(del));
+        let before_root = app.data.tree.as_ref().unwrap().root.total_bytes;
+        press(&mut app, KeyCode::Enter);
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(app.v.job.is_some(), "{}", app.message);
+            assert!(app.disk_picks.is_empty());
+            wait_job(&mut app);
+            press(&mut app, KeyCode::Enter);
+            assert!(!d.join("f000").exists() && !d.join("f001").exists());
+            assert!(app.entries.iter().all(|e| e.name != "f000"));
+            let after_root = app.data.tree.as_ref().unwrap().root.total_bytes;
+            assert!(after_root < before_root, "{after_root} < {before_root}");
+            wait_folders(&mut app);
+        } else {
+            assert!(app.message.contains("root"));
+        }
+        // The count works as the word too.
+        app.disk_picks.clear();
+        app.sel[BROWSE] = entry_index(&app, "f002");
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char('1'));
+        let Overlay::Delete(del) = &app.overlay else {
+            unreachable!()
+        };
+        assert!(picks::confirmed(del), "typing the count confirms");
+        press(&mut app, KeyCode::Esc);
+        // Refused: outside the scanned folder, the folder itself, system,
+        // never-listed, never-touch, symlinks.
+        let root = app.root.clone();
+        let refuse = |p: &std::path::Path, protected: &[String]| {
+            picks::refusal(&root, protected, p).unwrap_or_default()
+        };
+        assert!(refuse(std::path::Path::new("/etc/hostname"), &[]).contains("outside"));
+        assert!(refuse(&d, &[]).contains("scanned folder itself"));
+        std::fs::write(d.join("shop.sqlite"), b"x").unwrap();
+        assert!(refuse(&d.join("shop.sqlite"), &[]).contains("never deleted"));
+        let shop = d.join("shop").to_string_lossy().into_owned();
+        assert!(refuse(&d.join("shop"), std::slice::from_ref(&shop)).contains("never-touch"));
+        assert!(refuse(&d.join("shop/web"), std::slice::from_ref(&shop)).contains("never-touch"));
+        assert!(refuse(&d, &[shop]).contains("scanned"));
+        std::os::unix::fs::symlink(d.join("shop"), d.join("link")).unwrap();
+        assert!(refuse(&d.join("link"), &[]).contains("symlink"));
+        assert!(refuse(&d.join("missing"), &[]).contains("cannot be read"));
+        assert!(picks::refusal(&root, &[], &d.join("f003")).is_none());
+        for sys in ["/usr", "/etc", "/var/lib/docker", "/boot"] {
+            assert!(
+                picks::refusal("/", &[], std::path::Path::new(sys))
+                    .unwrap_or_default()
+                    .contains("system"),
+                "{sys}"
+            );
+        }
+        // A mount point (any one here that is not a system path).
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        if let Some(mp) = mounts
+            .lines()
+            .filter_map(|l| l.split(' ').nth(4))
+            .map(crate::sentinel::unescape_mount)
+            .find(|m| {
+                !crate::cleanup::system_path(m)
+                    && !crate::catalog::never(m)
+                    && std::path::Path::new(m).is_dir()
+            })
+        {
+            assert!(
+                picks::refusal("/", &[], std::path::Path::new(&mp)).is_some(),
+                "mount point {mp}"
+            );
+        }
+        // Only refused items picked: no box, the reason said.
+        app.disk_picks.clear();
+        app.disk_picks.insert(
+            d.join("shop.sqlite"),
+            picks::DiskPick {
+                bytes: 1,
+                is_dir: false,
+            },
+        );
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(app.message.contains("cannot be deleted"), "{}", app.message);
+        // A pick inside a picked folder goes with the folder.
+        app.disk_picks.clear();
+        for (p, dir) in [("shop", true), ("shop/web/package.json", false)] {
+            app.disk_picks.insert(
+                d.join(p),
+                picks::DiskPick {
+                    bytes: 1,
+                    is_dir: dir,
+                },
+            );
+        }
+        let (items, refused) = picks::plan(&app);
+        assert_eq!(items.len() + refused.len(), 1, "{items:?} {refused:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn logfile(path: &str, bytes: u64, rotated: bool) -> crate::insight::LogFile {
+        crate::insight::LogFile {
+            path: path.into(),
+            bytes,
+            mtime: 0,
+            kind: crate::insight::classify_log(path),
+            rotated,
+            protected: false,
+            per_min: None,
+            writer: None,
+            service: None,
+            container: None,
+        }
+    }
+
+    #[test]
+    fn logs_and_docker_picks_build_their_actions() {
+        let (mut app, d) = fixture("lpick");
+        let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        app.data.logs = vec![
+            logfile("/var/log/app/a.log", 50 << 20, false),
+            logfile("/var/log/app/a.log.1", 30 << 20, true),
+            logfile("/var/log/app/a.log.2.gz", 20 << 20, true),
+            logfile("/var/log/web/b.log", 40 << 20, false),
+            logfile("/var/log/web/b.log.1", 5 << 20, true),
+        ];
+        let mut prot = logfile("/var/log/auth.log", 60 << 20, false);
+        prot.protected = true;
+        app.data.logs.push(prot);
+        let mut open = logfile("/var/log/web/b.log.2", 1 << 20, true);
+        open.writer = Some("nginx".into());
+        app.data.logs.push(open);
+        app.tab = LOGS;
+        // r picks every rotated copy that can go (not the open one).
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(app.v.log_picks.len(), 3, "{:?}", app.v.log_picks);
+        assert!(!app.v.log_picks.contains("/var/log/web/b.log.2"));
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = screen(&term);
+        assert!(text.contains("3 picked"), "{text}");
+        // c clears; a picks everything that can be picked.
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.v.log_picks.is_empty());
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(
+            app.v.log_picks.len(),
+            5,
+            "not the protected, not the open one"
+        );
+        press(&mut app, KeyCode::Char('c'));
+        // Space on a group row picks its files; again unpicks them.
+        app.sel[LOGS] = 0;
+        press(&mut app, KeyCode::Char(' '));
+        let one_group = app.v.log_picks.len();
+        assert!(one_group >= 1);
+        app.sel[LOGS] = 0;
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.v.log_picks.is_empty());
+        // Open a group; Space on a file row picks only that file, and a
+        // click on its [ ] cell too.
+        app.sel[LOGS] = 0;
+        press(&mut app, KeyCode::Enter);
+        app.sel[LOGS] = 1;
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.v.log_picks.len(), 1);
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let pick = app
+            .hits
+            .borrow()
+            .iter()
+            .find(|(_, h)| {
+                matches!(
+                    h,
+                    Hit::Pick {
+                        list: List::Screen(LOGS),
+                        ..
+                    }
+                )
+            })
+            .map(|(r, _)| *r)
+            .unwrap();
+        mouse(&mut app, click(pick.x + 1, pick.y + 2));
+        assert_eq!(app.sel[LOGS], 2);
+        assert_eq!(app.v.log_picks.len(), 2, "{:?}", app.v.log_picks);
+        // A: rotated copies are removed, active logs truncated, one box.
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('A'));
+        let Overlay::ApplyFixes { items, risky, .. } = &app.overlay else {
+            panic!("no confirmation: {}", app.message);
+        };
+        assert!(!risky);
+        let removes = items
+            .iter()
+            .filter(|i| matches!(i.action, Action::Remove { .. }))
+            .count();
+        let truncs = items
+            .iter()
+            .filter(|i| matches!(i.action, Action::TailAndTruncate { .. }))
+            .count();
+        assert_eq!((removes, truncs), (3, 2));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.v.log_picks.len(), 5, "cancel keeps the picks");
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('A'));
+        assert!(app.message.contains("Nothing picked"));
+        // Docker containers: only stopped ones; A removes them, RISKY.
+        app.tab = DOCKER;
+        views::set_dsub(&mut app, views::D_CONTAINERS);
+        app.sel[DOCKER] = 0;
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.v.ctr_picks.is_empty(), "c0 is running");
+        assert!(app.message.contains("running"));
+        app.sel[DOCKER] = 1;
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.v.ctr_picks.len(), 1);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.v.ctr_picks.len(), 15, "every stopped container");
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&term).contains("15 picked"));
+        press(&mut app, KeyCode::Char('A'));
+        let Overlay::ApplyFixes { items, risky, .. } = &app.overlay else {
+            panic!("no confirmation: {}", app.message);
+        };
+        assert!(*risky, "containers are RISKY");
+        assert_eq!(items.len(), 15);
+        assert!(items
+            .iter()
+            .all(|i| matches!(&i.action, Action::Run { args, .. } if args[0] == "rm")));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.v.job.is_none(), "RISKY needs D, not y");
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.v.ctr_picks.is_empty());
+        // Volumes: only unused ones.
+        views::set_dsub(&mut app, views::D_VOLUMES);
+        if let Some(r) = app.data.docker.as_mut() {
+            r.volumes[0].links = 1;
+        }
+        press(&mut app, KeyCode::Char('a'));
+        let unused = {
+            let r = app.data.docker.as_ref().unwrap();
+            (0..r.volumes.len())
+                .filter(|&i| views::volume_unused(r, i))
+                .count()
+        };
+        assert_eq!(app.v.vol_picks.len(), unused);
+        assert!(unused < 10);
+        press(&mut app, KeyCode::Char('A'));
+        assert!(matches!(
+            app.overlay,
+            Overlay::ApplyFixes { risky: true, .. }
+        ));
+        press(&mut app, KeyCode::Esc);
+        // A click on the pick column of a container row picks it.
+        views::set_dsub(&mut app, views::D_CONTAINERS);
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let pick = app
+            .hits
+            .borrow()
+            .iter()
+            .find(|(_, h)| {
+                matches!(
+                    h,
+                    Hit::Pick {
+                        list: List::Screen(DOCKER),
+                        ..
+                    }
+                )
+            })
+            .map(|(r, _)| *r)
+            .unwrap();
+        mouse(&mut app, click(pick.x, pick.y + 3));
+        assert_eq!(app.v.ctr_picks.len(), 1);
+        assert_eq!(app.sel[DOCKER], 3);
+        // Gone containers drop out of the picks.
+        if let Some(r) = app.data.docker.as_mut() {
+            r.containers.truncate(2);
+        }
+        app.v.prune_picks(app.data.docker.as_ref());
+        assert!(app.v.ctr_picks.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn actions_work_while_scanning_and_the_data_follows_at_once() {
+        let (mut app, d) = fixture("live");
+        app.data.logs = vec![logfile(
+            &d.join("logs/a.log.1").to_string_lossy(),
+            11 << 20,
+            true,
+        )];
+        // A scan running in the background blocks nothing.
+        let (_tx, rx) = channel();
+        app.rx = Some(rx);
+        app.loading = true;
+        app.tab = LOGS;
+        app.sel[LOGS] = 0;
+        press(&mut app, KeyCode::Char('x'));
+        assert!(
+            matches!(app.overlay, Overlay::ApplyFixes { .. }),
+            "Logs act while scanning: {}",
+            app.message
+        );
+        press(&mut app, KeyCode::Esc);
+        app.tab = FIXES;
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('A'));
+        assert!(
+            matches!(app.overlay, Overlay::ApplyFixes { .. }),
+            "Cleanup too"
+        );
+        press(&mut app, KeyCode::Esc);
+        app.tab = DOCKER;
+        views::set_dsub(&mut app, views::D_VOLUMES);
+        app.sel[DOCKER] = 9;
+        press(&mut app, KeyCode::Char('x'));
+        assert!(
+            matches!(app.overlay, Overlay::ApplyFixes { .. }),
+            "Docker too"
+        );
+        press(&mut app, KeyCode::Esc);
+        // The header says a scan runs; the views still draw.
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        app.rx = None;
+        app.loading = false;
+        // After a job: the removed log leaves the folder, its parents and
+        // the Logs list at once; its folder is walked again behind.
+        let log = d.join("logs/a.log.1");
+        let size = |app: &App, p: &str| app.node(p).map(|n| n.total_bytes).unwrap_or(0);
+        let logs_dir = d.join("logs").to_string_lossy().into_owned();
+        let (root_before, logs_before) = (size(&app, &app.root), size(&app, &logs_dir));
+        let item = Item {
+            level: 2,
+            what: "remove".into(),
+            action: Action::Remove { path: log.clone() },
+            frees: 11 << 20,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
+        };
+        let failed = Item {
+            action: Action::Remove {
+                path: d.join("logs/b.log"),
+            },
+            ..item.clone()
+        };
+        app.after_job(&views::Job::finished(
+            vec![item, failed],
+            vec![
+                views::Step::Done(11 << 20),
+                views::Step::Failed("no".into()),
+            ],
+        ));
+        assert_eq!(size(&app, &logs_dir), logs_before - (11 << 20));
+        assert_eq!(size(&app, &app.root), root_before - (11 << 20));
+        assert!(app.data.logs.is_empty(), "the log is gone from Logs");
+        assert_eq!(app.folder_rx.len(), 1, "only its folder is walked again");
+        assert!(app.updating());
+        app.data.at = crate::util::now_secs();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&term).lines().next().unwrap().contains("updating"));
+        // The walk finds the file still there (it was never deleted here):
+        // the merge puts the real size back.
+        wait_folders(&mut app);
+        assert_eq!(size(&app, &logs_dir), logs_before);
+        assert!(!app.updating());
+        // A truncated log is looked at again; Docker removals leave the
+        // report at once.
+        app.data.logs = vec![logfile(
+            &d.join("logs/b.log").to_string_lossy(),
+            99 << 20,
+            false,
+        )];
+        let r = app.data.docker.as_ref().unwrap();
+        let (cid, vol) = (r.containers[1].name.clone(), r.volumes[3].name.clone());
+        let run = |args: &[&str]| Item {
+            level: 3,
+            what: "x".into(),
+            action: Action::Run {
+                program: "docker".into(),
+                args: args.iter().map(|s| s.to_string()).collect(),
+            },
+            frees: 1,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
+        };
+        let n_ctr = r.containers.len();
+        let job = views::Job::finished(
+            vec![
+                Item {
+                    level: 2,
+                    what: "t".into(),
+                    action: Action::TailAndTruncate {
+                        path: d.join("logs/b.log"),
+                        keep: 1,
+                    },
+                    frees: 1 << 20,
+                    provenance: crate::cleanup::Provenance::Unprovenanced,
+                },
+                run(&["rm", &cid]),
+                run(&["volume", "rm", &vol]),
+                run(&["image", "rm", "img2"]),
+            ],
+            vec![views::Step::Done(0); 4],
+        );
+        let (edits, docker) = refresh::edits_of(&job);
+        assert!(docker);
+        assert_eq!(edits.len(), 1);
+        app.after_job(&job);
+        assert_eq!(app.data.logs[0].bytes, 11 << 20, "re-measured on disk");
+        let r = app.data.docker.as_ref().unwrap();
+        assert_eq!(r.containers.len(), n_ctr - 1);
+        assert!(r.volumes.iter().all(|v| v.name != vol));
+        assert!(r.images.iter().all(|i| i.name != "img2"));
+        assert!(app.rx_docker.is_some(), "Docker is collected again");
+        wait_folders(&mut app);
+        // Edits made while a full walk ran are taken out of its result.
+        app.walk_edits = vec![refresh::Edit::Removed(d.join("shop"), 0)];
+        let (tx, rx) = channel();
+        tx.send(gather::gather_fresh(&app.root, 2, None)).unwrap();
+        app.rx = Some(rx);
+        app.poll();
+        assert!(app.node(&d.join("shop").to_string_lossy()).is_none());
+        assert!(app.walk_edits.is_empty());
+        wait_folders(&mut app);
+        // R rescans in the background; nothing is blocked.
+        press(&mut app, KeyCode::Char('R'));
+        assert!(app.loading && app.rx.is_some());
+        app.tab = LOGS;
+        press(&mut app, KeyCode::Char('t'));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

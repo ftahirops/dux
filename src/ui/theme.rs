@@ -51,6 +51,60 @@ const PAL: Pal = Pal {
     dark: (0x0e1012, 232),
 };
 
+/// What a block of the Disk map holds; each kind has its own colour,
+/// all warm or neutral (no blue, no cyan).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Folder,
+    Archive,
+    Log,
+    Media,
+    Data,
+    Code,
+    Other,
+    /// The "+N smaller" block.
+    Rest,
+}
+
+impl Kind {
+    #[cfg(test)]
+    pub const ALL: [Kind; 8] = [
+        Kind::Folder,
+        Kind::Archive,
+        Kind::Log,
+        Kind::Media,
+        Kind::Data,
+        Kind::Code,
+        Kind::Other,
+        Kind::Rest,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Folder => "folder",
+            Kind::Archive => "archive/backup",
+            Kind::Log => "log",
+            Kind::Media => "media",
+            Kind::Data => "database/system",
+            Kind::Code => "text/code",
+            Kind::Other => "other file",
+            Kind::Rest => "smaller items",
+        }
+    }
+}
+
+/// The colour of each `Kind`, in `Kind::ALL` order.
+const KINDS: [(u32, u8); 8] = [
+    (0x8fb573, 108),
+    (0xa87fc9, 140),
+    (0xd9a441, 179),
+    (0xd9708f, 168),
+    (0xb5654a, 131),
+    (0xc4b86a, 143),
+    (0x9a948a, 246),
+    (0x5d6166, 241),
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub depth: Depth,
@@ -202,6 +256,20 @@ impl Theme {
     pub fn track(&self) -> Style {
         Style::new().fg(self.c(PAL.border))
     }
+    /// A Disk map kind as text colour (borders, labels, legend).
+    pub fn kind(&self, k: Kind) -> Style {
+        Style::new().fg(self.c(KINDS[k as usize]))
+    }
+    /// A Disk map block too small for a border: filled with its colour.
+    pub fn kind_fill(&self, k: Kind) -> Style {
+        if self.mono() {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+                .bg(self.c(KINDS[k as usize]))
+                .fg(self.c(PAL.dark))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -223,6 +291,17 @@ mod tests {
         assert!(m.selected().add_modifier.contains(Modifier::REVERSED));
         let tc = Theme::detect(None, Some("truecolor"));
         assert_eq!(tc.base().bg, Some(Color::Rgb(0x12, 0x14, 0x16)));
+        // Every map kind has a colour of its own and a fill.
+        let kinds: std::collections::BTreeSet<_> = Kind::ALL
+            .iter()
+            .map(|k| format!("{:?}", tc.kind(*k).fg))
+            .collect();
+        assert_eq!(kinds.len(), Kind::ALL.len());
+        assert!(m
+            .kind_fill(Kind::Log)
+            .add_modifier
+            .contains(Modifier::REVERSED));
+        assert!(Kind::ALL.iter().all(|k| !k.label().is_empty()));
     }
 
     /// The accent and every role are warm or neutral: no blue or cyan hue
@@ -233,7 +312,7 @@ mod tests {
             PAL.base, PAL.panel, PAL.zebra, PAL.bar, PAL.border, PAL.text, PAL.muted, PAL.accent,
             PAL.ok, PAL.warn, PAL.crit, PAL.never, PAL.dark,
         ];
-        for (rgb, idx) in roles {
+        for (rgb, idx) in roles.into_iter().chain(KINDS) {
             let (r, g, b) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
             assert!(
                 !(b > r + 40 && b > g + 20),
@@ -260,6 +339,9 @@ mod tests {
             ("views.rs", include_str!("views.rs")),
             ("widgets.rs", include_str!("widgets.rs")),
             ("layout.rs", include_str!("layout.rs")),
+            ("map.rs", include_str!("map.rs")),
+            ("picks.rs", include_str!("picks.rs")),
+            ("refresh.rs", include_str!("refresh.rs")),
         ] {
             for f in forbidden {
                 assert!(!src.contains(f), "{name} uses {f}");

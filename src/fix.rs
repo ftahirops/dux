@@ -204,6 +204,7 @@ pub fn assess(item: Item) -> Suggestion {
         Action::TailAndTruncate { .. } => (Safety::Caution, "Empties a big active log in place; its last 10 MiB are saved as .dux-tail and the app keeps writing.", "Older lines are gone; the saved tail and rotated copies remain."),
         Action::RemoveTree { .. } => (Safety::Caution, "Deletes build output (node_modules, target, .venv...). Source code and git history are untouched.", "Rebuild with the project's tools: npm install, cargo build..."),
         Action::RemoveFiles { .. } => (Safety::Caution, "Deletes only the selected single-link cache files; other files in the folder stay.", "Downloaded again or rebuilt by the tool when needed."),
+        Action::RemovePicked { .. } => (Safety::Risky, "Deletes a file or folder you picked by hand in Disk usage; dux knows nothing about what it holds.", "Only from your own backup."),
     };
     Suggestion {
         safety,
@@ -303,7 +304,8 @@ pub fn target_path(s: &Suggestion) -> Option<String> {
     match &s.item.as_ref()?.action {
         Action::Remove { path }
         | Action::TailAndTruncate { path, .. }
-        | Action::RemoveTree { path } => Some(path.to_string_lossy().into_owned()),
+        | Action::RemoveTree { path }
+        | Action::RemovePicked { path, .. } => Some(path.to_string_lossy().into_owned()),
         Action::RemoveFiles { paths } => {
             let mut it = paths.iter().filter_map(|f| f.path.parent());
             let mut common = it.next()?.to_path_buf();
@@ -630,6 +632,7 @@ pub fn group(x: &Suggestion) -> &'static str {
         }
         Action::RemoveTree { .. } => "Projects",
         Action::RemoveFiles { .. } => "Tool caches",
+        Action::RemovePicked { .. } => "Disk usage",
     }
 }
 
