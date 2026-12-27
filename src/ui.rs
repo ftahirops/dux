@@ -3886,6 +3886,30 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Text captures of every screen, dialog and the Free space banner on
+    /// fixture data, for looking at the layout: `cargo test -- --ignored
+    /// write_ui_captures` writes them under target/ui-captures/testbackend.
+    #[test]
+    #[ignore]
+    fn write_ui_captures() {
+        let (mut app, d) = fixture("captures");
+        let out =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ui-captures/testbackend");
+        std::fs::create_dir_all(&out).unwrap();
+        for (w, h) in [(80u16, 24u16), (120, 40), (200, 55)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for i in 0.. {
+                let Some(name) = every_screen(&mut app, i) else {
+                    break;
+                };
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let file = out.join(format!("{w}x{h}-{i:02}-{}.txt", name.replace(' ', "-")));
+                std::fs::write(file, screen(&term)).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn browse_projects_and_fixes_work_end_to_end() {
         let d = std::env::temp_dir().join(format!("dux-ui-{}", std::process::id()));

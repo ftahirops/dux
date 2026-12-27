@@ -2474,7 +2474,26 @@ pub(super) fn draw_overview(f: &mut Frame, app: &App, area: Rect) {
         .map(|d| d.usage.used)
         .unwrap_or(0);
     let both = docker_in_services(app);
-    let note_h: u16 = if both > 0 { 5 } else { 4 };
+    let mut note = vec![Line::from(
+        "Groups overlap, so they do not add up to the disk: a project's logs are also under Logs, a service's data folders may hold Docker's data.",
+    )];
+    if both > 0 {
+        note.push(Line::from(format!(
+            "{} of the Services total is Docker's and containerd's data, which Docker counts too.",
+            human(both as i64)
+        )));
+    }
+    note.push(Line::styled(
+        "Everything else on the disk: 1 Disk usage. What can be cleaned: 4 Cleanup.",
+        t().muted(),
+    ));
+    // The note box is as tall as its wrapped text.
+    let text_w = usize::from(area.width.saturating_sub(4)).max(1);
+    let note_h = note
+        .iter()
+        .map(|l| l.width().div_ceil(text_w).max(1))
+        .sum::<usize>() as u16
+        + 2;
     let mut ncol: usize = match app.cls.get() {
         Class::Wide => 3,
         Class::Medium => 2,
@@ -2486,7 +2505,7 @@ pub(super) fn draw_overview(f: &mut Frame, app: &App, area: Rect) {
     let nrow = rows.len().div_ceil(ncol).max(1) as u16;
     let show_note = area.height >= nrow * 4 + note_h;
     let cards_h = area.height - if show_note { note_h } else { 0 };
-    let card_h = (cards_h / nrow).clamp(3, 8);
+    let card_h = (cards_h / nrow).clamp(3, 7);
     let sel = app.sel[OVERVIEW].min(rows.len().saturating_sub(1));
     for (r, chunk) in rows.chunks(ncol).enumerate() {
         let y = area.y + r as u16 * card_h;
@@ -2497,31 +2516,18 @@ pub(super) fn draw_overview(f: &mut Frame, app: &App, area: Rect) {
         let cells = Layout::horizontal(vec![Constraint::Ratio(1, ncol as u32); ncol]).split(line);
         for (c, g) in chunk.iter().enumerate() {
             let i = r * ncol + c;
-            draw_card(f, app, cells[c], g, used, i == sel);
+            draw_card(f, cells[c], g, used, i == sel);
             app.hits.borrow_mut().push((cells[c], Hit::Card(i)));
         }
     }
     if show_note {
         let y = area.y + nrow * card_h;
         let r = Rect::new(area.x, y, area.width, note_h.min(area.y + area.height - y));
-        let mut lines = vec![Line::from(
-            "Groups overlap, so they do not add up to the disk: a project's logs are also under Logs, a service's data folders may hold Docker's data.",
-        )];
-        if both > 0 {
-            lines.push(Line::from(format!(
-                "{} of the Services total is Docker's and containerd's data, which Docker counts too.",
-                human(both as i64)
-            )));
-        }
-        lines.push(Line::styled(
-            "Everything else on the disk: 1 Disk usage. What can be cleaned: 4 Cleanup.",
-            t().muted(),
-        ));
-        detail_panel(f, r, "About these numbers", lines);
+        detail_panel(f, r, "About these numbers", note);
     }
 }
 
-fn draw_card(f: &mut Frame, app: &App, area: Rect, g: &GroupRow, used: u64, focus: bool) {
+fn draw_card(f: &mut Frame, area: Rect, g: &GroupRow, used: u64, focus: bool) {
     let title = format!("{} {}", group_key(g.screen), g.name);
     let block = panel(&title, &human(g.bytes as i64), area.width, focus);
     let block = if focus {
@@ -2563,7 +2569,6 @@ fn draw_card(f: &mut Frame, app: &App, area: Rect, g: &GroupRow, used: u64, focu
             lines.push(Line::styled(widgets::trunc_end(&g.note, w), t().muted()));
         }
     }
-    let _ = app;
     f.render_widget(Paragraph::new(lines), inner);
 }
 
