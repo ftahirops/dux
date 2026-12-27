@@ -1,6 +1,6 @@
 [package]
 name = "dux"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 # Oldest toolchain the locked dependencies build with (ratatui 0.30 needs 1.88).
 rust-version = "1.88"

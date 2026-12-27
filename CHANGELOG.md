@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.1 (unreleased)
+
+- The installer no longer creates quarantine folders on temporary or loop mounts (under /tmp, /var/tmp, /run, or on /dev/loop devices), such as other tools' test images.
+
 ## 1.4.0 (2026-12-27)
 
 - Undo: CAUTION/RISKY deletes, duplicates and hand-picked files go to a per-disk quarantine for 7 days (`[quarantine] days`); `dux undo` lists, restores and purges; History `u` restores; `--no-quarantine` and TUI `p`/`P` delete at once; automatic cleanup purges the oldest quarantine first.

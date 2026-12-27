@@ -30,6 +30,14 @@ pub fn local_disks(mountinfo: &str) -> Vec<String> {
                     | "bcachefs"
             )
         })
+        // Temporary and loop mounts (test images, other tools' scratch
+        // space) get no quarantine folder from the installer.
+        .filter(|m| {
+            !["/tmp", "/var/tmp", "/run", "/dev"]
+                .iter()
+                .any(|t| m.path == *t || m.path.starts_with(&format!("{t}/")))
+                && !m.device.starts_with("/dev/loop")
+        })
         .filter(|m| seen.insert(m.dev_id.clone()))
         .map(|m| m.path)
         .collect()
@@ -100,6 +108,9 @@ mod tests {
 27 22 0:40 / /mnt/nfs rw - nfs4 srv:/x rw
 28 22 0:41 / /data rw - xfs /dev/sdb1 rw
 29 22 0:42 / /var/lib/docker/overlay2/x/merged rw - overlay overlay rw
+30 22 7:3 / /tmp/xtop-quota/mnt rw - ext4 /dev/loop3 rw
+31 22 7:4 / /srv/image rw - ext4 /dev/loop4 rw
+32 22 0:43 / /run/media/x rw - ext4 /dev/sdc1 rw
 ";
         assert_eq!(local_disks(mi), ["/", "/boot", "/data"]);
     }
