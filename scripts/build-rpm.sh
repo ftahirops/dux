@@ -2,6 +2,7 @@
 # Build the dux .rpm from the static binary. Usage: ARCH=x86_64|aarch64 scripts/build-rpm.sh
 set -eu
 cd "$(dirname "$0")/.."
+# Locked, path-remapped build; refuses a +modified tree unless ALLOW_DIRTY=1.
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 REL=${RPM_RELEASE:-1}
 TARGET=${CARGO_TARGET_DIR:-target}
@@ -12,7 +13,8 @@ case "$ARCH" in
              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld ;;
     *) echo "ARCH must be x86_64 or aarch64" >&2; exit 2 ;;
 esac
-cargo build --release --target "$TRIPLE" ${CARGO_FLAGS:-}
+. scripts/build-common.sh
+release_build "$TRIPLE"
 SRC="$TARGET/rpm-src"
 rm -rf "$SRC" && mkdir -p "$SRC"
 cp "$TARGET/$TRIPLE/release/dux" "$SRC/dux"
