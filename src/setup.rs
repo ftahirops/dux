@@ -125,7 +125,7 @@ fn check(st: &Setting, v: &str) -> std::result::Result<(), String> {
             Ok(x) if (0.0..=100.0).contains(&x) => Ok(()),
             _ => Err("a number from 0 to 100".into()),
         },
-        Kind::Number => v.parse::<f64>().map(|_| ()).map_err(|_| "a number".into()),
+        Kind::Number => crate::config::check_number(st.env, v).map(|_| ()),
         Kind::Bool => match v.to_ascii_lowercase().as_str() {
             "y" | "yes" | "n" | "no" | "true" | "false" | "on" | "off" | "1" | "0" => Ok(()),
             _ => Err("yes or no".into()),
@@ -566,5 +566,24 @@ mod tests {
         assert!(c.1.join("\n").contains("automatic cleanup stays off"));
         assert_eq!(config::load(&d2).unwrap().raw["DUX_AUTO"], "false");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn typed_values_are_checked_for_their_kind_and_range() {
+        let ok = |sec: &str, key: &str, v: &str| check(find(sec, key), v).is_ok();
+        assert!(ok("disk", "warn_pct", "85%"));
+        assert!(!ok("disk", "warn_pct", "120"));
+        assert!(ok("alerts", "timeout", "30"));
+        assert!(!ok("alerts", "timeout", "0"), "0 would mean no limit");
+        assert!(!ok("alerts", "max_per_hour", "-1"));
+        assert!(!ok("alerts", "max_per_hour", "NaN"));
+        assert!(ok("disk", "check_every", "30s"));
+        assert!(!ok("disk", "check_every", "soon"));
+        assert!(ok("growth", "burst_size", "2G"));
+        assert!(!ok("growth", "burst_size", "lots"));
+        assert!(ok("alerts", "smtp_url", "smtps://mail:465"));
+        assert!(!ok("alerts", "smtp_url", "http://mail"));
+        assert!(!ok("alerts", "ntfy_url", "ntfy.sh/x"));
+        assert!(yes("Y") && !yes("nope"));
     }
 }

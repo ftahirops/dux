@@ -156,7 +156,7 @@ pub const SETTINGS: &[Setting] = &[
         "DUX_NOTIFY_TIMEOUT",
         Number,
         "10",
-        "Seconds to wait for each channel",
+        "Seconds to wait for each channel (1-120)",
     ),
     s(
         "alerts",
@@ -795,13 +795,21 @@ fn to_text(st: &Setting, v: &toml::Value) -> std::result::Result<String, String>
         (List, _) => want("a list like [\"a\", \"b\"]"),
         (Bool, V::Boolean(b)) => Ok(b.to_string()),
         (Bool, _) => want("true or false"),
-        (Number | Percent, V::Integer(i)) => Ok(i.to_string()),
-        (Number | Percent, V::Float(f)) => Ok(f.to_string()),
+        (Number, V::Integer(i)) => check_number(st.env, &i.to_string()).map(|_| i.to_string()),
+        (Number, V::Float(f)) => check_number(st.env, &f.to_string()).map(|_| f.to_string()),
+        (Percent, V::Integer(i)) if (0..=100).contains(i) => Ok(i.to_string()),
+        (Percent, V::Float(f)) if (0.0..=100.0).contains(f) => Ok(f.to_string()),
+        (Percent, V::Integer(_) | V::Float(_)) => Err("must be a number from 0 to 100".into()),
         (Number | Percent, _) => want("a number"),
-        (Duration, V::Integer(i)) => Ok(format!("{i}s")),
-        (Duration, V::String(s)) => crate::util::parse_duration(s)
-            .map(|_| s.clone())
-            .map_err(|_| format!("`{s}` is not a duration like 30s, 5m, 1h")),
+        (Duration, V::Integer(i)) if (0..=MAX_DURATION_SECS).contains(i) => Ok(format!("{i}s")),
+        (Duration, V::Integer(i)) => Err(format!(
+            "{i} is out of range (0-{MAX_DURATION_SECS} seconds)"
+        )),
+        (Duration, V::String(s)) => match crate::util::parse_duration(s) {
+            Ok(n) if n <= MAX_DURATION_SECS => Ok(s.clone()),
+            Ok(_) => Err(format!("`{s}` is longer than a year")),
+            Err(_) => Err(format!("`{s}` is not a duration like 30s, 5m, 1h")),
+        },
         (Duration, _) => want("a duration like \"5m\" or seconds"),
         (Size, V::Integer(i)) if *i >= 0 => Ok(i.to_string()),
         (Size, V::String(s)) => crate::sentinel::parse_bytes(s)
@@ -814,6 +822,44 @@ fn to_text(st: &Setting, v: &toml::Value) -> std::result::Result<String, String>
         (Text | Secret, _) => want("text in quotes"),
     }
 }
+
+/// The allowed range (inclusive) of each numeric setting, by `DUX_*` name.
+/// Values outside it (negative, NaN, infinite, absurdly large) are refused
+/// with an error instead of being cast into something surprising.
+pub fn number_range(env: &str) -> Option<(f64, f64)> {
+    Some(match env {
+        "DUX_NOTIFY_TIMEOUT" => (
+            crate::notify::MIN_TIMEOUT as f64,
+            crate::notify::MAX_TIMEOUT as f64,
+        ),
+        "DUX_MAX_ALERTS_PER_HOUR" => (1.0, 10_000.0),
+        "DUX_WORSEN_PCT" => (0.1, 100.0),
+        "DUX_FILL_WARN_HOURS" | "DUX_FILL_CRIT_HOURS" => (0.01, 8760.0),
+        "DUX_WALL_MAX_PER_HOUR" => (0.0, 60.0),
+        "DUX_WALK_THREADS" => (1.0, 16.0),
+        _ => return None,
+    })
+}
+
+/// Parse a numeric setting and check it against `number_range`.
+pub fn check_number(env: &str, v: &str) -> std::result::Result<f64, String> {
+    let x: f64 = v
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{v}` is not a number"))?;
+    if !x.is_finite() {
+        return Err(format!("`{v}` is not a finite number"));
+    }
+    if let Some((lo, hi)) = number_range(env) {
+        if x < lo || x > hi {
+            return Err(format!("{v} is out of range ({lo}-{hi})"));
+        }
+    }
+    Ok(x)
+}
+
+/// Durations longer than this are refused (a typo like 100000d).
+pub const MAX_DURATION_SECS: i64 = 366 * 86_400;
 
 pub fn sections() -> Vec<&'static str> {
     let mut out: Vec<&str> = Vec::new();
@@ -1077,5 +1123,35 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load(&p).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn numbers_durations_and_percents_are_range_checked_with_their_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("ranges");
+        let f = d.join("dux.toml");
+        for (text, why) in [
+            ("[alerts]\nmax_per_hour = -3\n", "out of range"),
+            ("[alerts]\ntimeout = 0\n", "out of range"),
+            ("[alerts]\ntimeout = 121\n", "out of range"),
+            ("[disk]\nworse_by_pct = nan\n", "not a finite number"),
+            ("[growth]\nfill_warn_hours = inf\n", "not a finite number"),
+            ("[attribution]\nthreads = 64\n", "out of range"),
+            ("[disk]\nwarn_pct = 101\n", "0 to 100"),
+            ("[disk]\nwarn_pct = -1.5\n", "0 to 100"),
+            ("[disk]\ncheck_every = -5\n", "out of range"),
+            ("[disk]\ncheck_every = \"400d\"\n", "longer than a year"),
+        ] {
+            std::fs::write(&f, format!("# x\n{text}")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let e = format!("{:#}", load(&f).unwrap_err());
+            assert!(e.contains(why) && e.contains(":3:"), "{text}: {e}");
+        }
+        std::fs::write(&f, "[alerts]\ntimeout = 120\nmax_per_hour = 1\n").unwrap();
+        assert_eq!(load(&f).unwrap().raw["DUX_NOTIFY_TIMEOUT"], "120");
+        assert_eq!(check_number("DUX_OTHER", "1e300"), Ok(1e300));
+        assert!(check_number("DUX_OTHER", "x").is_err());
+        assert_eq!(number_range("DUX_WALK_THREADS"), Some((1.0, 16.0)));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

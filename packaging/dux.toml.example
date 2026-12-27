@@ -29,7 +29,7 @@
 #min_push = "warning"
 # Lowest severity sent by email
 #min_email = "warning"
-# Seconds to wait for each channel
+# Seconds to wait for each channel (1-120)
 #timeout = 10
 # Alerts per hour at most; more are summarised
 #max_per_hour = 30
