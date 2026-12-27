@@ -209,6 +209,10 @@ pub fn assess(item: Item) -> Suggestion {
         Action::RemoveTree { .. } => (Safety::Caution, "Deletes build output (node_modules, target, .venv...). Source code and git history are untouched.", "Rebuild with the project's tools: npm install, cargo build..."),
         Action::RemoveFiles { .. } => (Safety::Caution, "Deletes only the selected single-link cache files; other files in the folder stay.", "Downloaded again or rebuilt by the tool when needed."),
         Action::RemovePicked { .. } => (Safety::Risky, "Deletes a file or folder you picked by hand in Disk usage; dux knows nothing about what it holds.", "Only from your own backup."),
+        Action::RemoveDuplicate { dup, .. } => match &**dup {
+            crate::dupes::Removal::File { .. } => (Safety::Risky, "Deletes one copy of a file that has an identical copy elsewhere; just before, the copy that stays is read again and must still have the same content. Programs that use this path lose it.", "Copy the file that stays back to this path."),
+            crate::dupes::Removal::Tag { .. } => (Safety::Risky, "Removes one tag of a Docker image that keeps other tags; the image itself stays. Anything that pulls or runs this name must use another tag.", "docker tag <image> <repo:tag> adds it back."),
+        },
     };
     Suggestion {
         safety,
@@ -309,7 +313,8 @@ pub fn target_path(s: &Suggestion) -> Option<String> {
         Action::Remove { path }
         | Action::TailAndTruncate { path, .. }
         | Action::RemoveTree { path }
-        | Action::RemovePicked { path, .. } => Some(path.to_string_lossy().into_owned()),
+        | Action::RemovePicked { path, .. }
+        | Action::RemoveDuplicate { path, .. } => Some(path.to_string_lossy().into_owned()),
         Action::RemoveFiles { paths } => {
             let mut it = paths.iter().filter_map(|f| f.path.parent());
             let mut common = it.next()?.to_path_buf();
@@ -707,6 +712,7 @@ pub fn group(x: &Suggestion) -> &'static str {
         Action::RemoveTree { .. } => "Projects",
         Action::RemoveFiles { .. } => "Tool caches",
         Action::RemovePicked { .. } => "Disk usage",
+        Action::RemoveDuplicate { .. } => "Duplicates",
     }
 }
 

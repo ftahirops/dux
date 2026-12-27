@@ -228,6 +228,7 @@ pub fn report_walk_options(progress: Option<Arc<AtomicU64>>) -> WalkOptions {
         })),
         max_found: 300_000,
         progress,
+        ..Default::default()
     }
 }
 

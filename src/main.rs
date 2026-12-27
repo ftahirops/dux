@@ -8,6 +8,7 @@ mod cleanup;
 mod config;
 mod deleted;
 mod docker;
+mod dupes;
 mod fix;
 mod gather;
 mod insight;
@@ -204,6 +205,33 @@ enum Cmd {
         min: String,
         #[arg(long, default_value_t = 4)]
         threads: usize,
+        #[command(flatten)]
+        fixes: fix::FixArgs,
+    },
+    /// Files with the same content, and Docker images under several tags
+    ///
+    /// Same-content files of 1 MiB or more (same size, then the same first
+    /// and last 64 KiB, then the same SHA-256), biggest waste first; hard
+    /// links are one file. For / also Docker volumes and container layers
+    /// (by name, never removed) and images under several tags. Copies to
+    /// remove are picked by number with --fix (RISKY; a copy always stays).
+    Dupes {
+        #[arg(default_value = "/")]
+        path: PathBuf,
+        /// Smallest file compared
+        #[arg(long, default_value = "1M")]
+        min_size: String,
+        /// Also search Docker volumes and container layers (on for /)
+        #[arg(long, conflicts_with = "no_docker")]
+        docker: bool,
+        /// Leave Docker out
+        #[arg(long)]
+        no_docker: bool,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// Files read at the same time
+        #[arg(long, default_value_t = 2)]
+        readers: usize,
         #[command(flatten)]
         fixes: fix::FixArgs,
     },
@@ -868,6 +896,7 @@ fn real_main() -> Result<()> {
         Some(
             Cmd::Doctor { .. }
                 | Cmd::Biggest { .. }
+                | Cmd::Dupes { .. }
                 | Cmd::Logs { .. }
                 | Cmd::Pp { .. }
                 | Cmd::Fix { .. }
@@ -1384,6 +1413,33 @@ fn real_main() -> Result<()> {
             if !fixes.fix && fixes.select.is_none() {
                 println!("More: -n 30 · --files · --folders · -l (owners, full paths) · dux where <folder>");
             }
+        }
+        Some(Cmd::Dupes {
+            path,
+            min_size,
+            docker,
+            no_docker,
+            threads,
+            readers,
+            fixes,
+        }) => {
+            let root = scan_root(&path)?;
+            let o = dupes::Options {
+                docker: !no_docker && (docker || root == "/"),
+                min_size: sentinel::parse_bytes(&min_size)?,
+                root,
+                threads,
+                readers,
+            };
+            let progress = std::sync::Arc::new(dupes::Progress::default());
+            dupes::show_progress(progress.clone());
+            let r = dupes::search(&o, &progress);
+            if json {
+                println!("{}", dupes::to_json(&r));
+                return Ok(());
+            }
+            dupes::print(&r, fixes.details, util::term_width().max(60));
+            fix::offer("duplicates", dupes::suggestions(&r), &fixes)?;
         }
         Some(Cmd::Logs {
             path,

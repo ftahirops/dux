@@ -72,6 +72,7 @@ pub fn biggest(root: &str, threads: usize, n: usize, min_bytes: u64) -> Result<B
         filter: Some(Box::new(move |f: &FileView| f.bytes >= min_bytes)),
         max_found: 500_000,
         progress: None,
+        ..Default::default()
     };
     // The snapshot holds every file of 50 MiB and more (spec CACHE-3).
     let now = crate::util::now_secs();
@@ -238,6 +239,7 @@ pub fn logs(root: &str, threads: usize, min_bytes: u64, sample_secs: u64) -> Res
         })),
         max_found: 200_000,
         progress: None,
+        ..Default::default()
     };
     // The snapshot holds every log of 10 MiB and more (spec CACHE-3).
     let now = crate::util::now_secs();

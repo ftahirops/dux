@@ -11,7 +11,7 @@ use super::{
     note_panel, pct_of, render_list,
     theme::t,
     widgets::{self, bar_spans, col, framed, kv, panel, tx, Cx, Hit, List},
-    App, ListView, Overlay, DOCKER, HISTORY, LOGS, OVERVIEW, PROJECTS, SERVICES,
+    App, ListView, Overlay, DOCKER, DUPES, HISTORY, LOGS, OVERVIEW, PROJECTS, SERVICES,
 };
 use crate::cleanup::{Action, Item};
 use crate::docker::{Report, Stack};
@@ -108,7 +108,8 @@ fn fs_of(item: &Item, docker_root: Option<&str>) -> String {
         Action::Remove { path }
         | Action::TailAndTruncate { path, .. }
         | Action::RemoveTree { path }
-        | Action::RemovePicked { path, .. } => {
+        | Action::RemovePicked { path, .. }
+        | Action::RemoveDuplicate { path, .. } => {
             // Measure on the folder: the path itself is gone afterwards.
             path.parent()
                 .map(|d| d.to_path_buf())
@@ -2857,6 +2858,7 @@ pub(super) fn overview_rows(app: &App) -> Vec<GroupRow> {
                 .unwrap_or_else(|| "-".into())
         ),
     });
+    v.push(super::dupes::overview_row(app));
     v.sort_by_key(|g| std::cmp::Reverse(g.bytes));
     v
 }
@@ -2885,6 +2887,7 @@ fn group_key(screen: usize) -> char {
         DOCKER => 'd',
         PROJECTS => 'p',
         SERVICES => 's',
+        DUPES => 'f',
         _ => 'l',
     }
 }
@@ -3206,7 +3209,7 @@ pub(super) fn clamp(app: &mut App) {
 }
 
 /// Open a confirmation for these items (RISKY ones need D).
-fn confirm(app: &mut App, items: Vec<Item>, force_risky: bool) {
+pub(super) fn confirm(app: &mut App, items: Vec<Item>, force_risky: bool) {
     let risky = force_risky
         || items
             .iter()

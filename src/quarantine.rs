@@ -49,7 +49,13 @@ pub enum Disposal {
 pub fn disposal(safety: Safety, action: &Action) -> Disposal {
     match action {
         Action::Run { .. } | Action::TailAndTruncate { .. } => Disposal::Delete,
-        Action::RemovePicked { .. } => Disposal::Quarantine,
+        // Untagging an image is a command: nothing to hold.
+        Action::RemoveDuplicate { dup, .. }
+            if matches!(**dup, crate::dupes::Removal::Tag { .. }) =>
+        {
+            Disposal::Delete
+        }
+        Action::RemovePicked { .. } | Action::RemoveDuplicate { .. } => Disposal::Quarantine,
         _ if safety == Safety::Safe => Disposal::Delete,
         _ => Disposal::Quarantine,
     }
@@ -61,7 +67,7 @@ pub fn disposal(safety: Safety, action: &Action) -> Disposal {
 pub fn default_rating(item: &Item) -> Safety {
     match &item.action {
         Action::Remove { .. } if item.level >= 4 => Safety::Risky,
-        Action::RemovePicked { .. } => Safety::Risky,
+        Action::RemovePicked { .. } | Action::RemoveDuplicate { .. } => Safety::Risky,
         _ => crate::fix::assess(item.clone()).safety,
     }
 }
@@ -1074,6 +1080,23 @@ fn quarantine_item(item: &Item, rating: Safety) -> Result<String, QErr> {
                         .push(move_file(path, Some(&f), &d, &name(0), 0)?);
                 }
                 Ok(())
+            })();
+        }
+        Action::RemoveDuplicate { path, dup } => {
+            result = (|| -> Result<(), QErr> {
+                // The copy that stays is checked again first (SAFE-5).
+                crate::dupes::verify(path, dup).map_err(QErr::Failed)?;
+                match &**dup {
+                    crate::dupes::Removal::File { file, .. } => {
+                        entry
+                            .files
+                            .push(move_file(path, Some(file), &d, &name(0), 0)?);
+                        Ok(())
+                    }
+                    crate::dupes::Removal::Tag { .. } => Err(QErr::Unavailable(
+                        "untagging an image is never quarantined".into(),
+                    )),
+                }
             })();
         }
         Action::Run { .. } | Action::TailAndTruncate { .. } => {

@@ -83,6 +83,15 @@ pub enum Action {
     /// never-touch or mount-point path, through a symlink, or across a
     /// filesystem (`check_picked`).
     RemovePicked { path: PathBuf, dev: u64, ino: u64 },
+    /// One duplicate the user picked in `dux dupes` (RISKY, never
+    /// automatic): a copy of a file whose identical copy elsewhere stays,
+    /// or an extra tag of a Docker image. `crate::dupes::verify` checks the
+    /// copy that stays (read again) or the image's other tags at the moment
+    /// of the action; `path` is the copy (for a tag, Docker's data root).
+    RemoveDuplicate {
+        path: PathBuf,
+        dup: Box<crate::dupes::Removal>,
+    },
 }
 
 /// One file of a selective plan with the identity it was planned with.
@@ -136,6 +145,8 @@ pub enum Provenance {
     ProjectBuildOutput,
     DockerImages,
     DockerVolumes,
+    /// Picked by hand in `dux dupes`; never automatic.
+    Duplicates,
     Unprovenanced,
 }
 
@@ -836,7 +847,8 @@ pub fn targets(item: &Item) -> Option<Vec<PathBuf>> {
     Some(match &item.action {
         Action::Remove { path }
         | Action::RemoveTree { path }
-        | Action::RemovePicked { path, .. } => {
+        | Action::RemovePicked { path, .. }
+        | Action::RemoveDuplicate { path, .. } => {
             vec![path.clone()]
         }
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
@@ -849,7 +861,8 @@ pub fn allowed(item: &Item) -> Result<()> {
     let targets: Vec<PathBuf> = match &item.action {
         Action::Remove { path }
         | Action::RemoveTree { path }
-        | Action::RemovePicked { path, .. } => {
+        | Action::RemovePicked { path, .. }
+        | Action::RemoveDuplicate { path, .. } => {
             vec![path.clone()]
         }
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
@@ -980,6 +993,16 @@ pub fn check(item: &Item) -> Result<String> {
                 path.display(),
                 crate::util::human(dir_bytes(path) as i64)
             ))
+        }
+        Action::RemoveDuplicate { path, dup } => {
+            crate::dupes::verify(path, dup)?;
+            match &**dup {
+                crate::dupes::Removal::File { file, .. } => {
+                    check_regular_file_not_open(path, Some(file))?;
+                    Ok(format!("would remove duplicate {}", path.display()))
+                }
+                crate::dupes::Removal::Tag { tag, .. } => Ok(format!("would untag {tag}")),
+            }
         }
         Action::RemovePicked { path, dev, ino } => {
             let dir = check_picked(path, *dev, *ino)?;
@@ -1117,6 +1140,16 @@ fn check_regular_file_not_open(path: &Path, expect: Option<&PlannedFile>) -> Res
 pub(crate) fn action_audit_label(a: &Action) -> String {
     match a {
         Action::RemoveFiles { paths } => format!("remove_files({} files)", paths.len()),
+        Action::RemoveDuplicate { path, dup } => match &**dup {
+            crate::dupes::Removal::File { keep, .. } => format!(
+                "remove_duplicate({}, kept {})",
+                path.display(),
+                keep.display()
+            ),
+            crate::dupes::Removal::Tag { runtime, tag, .. } => {
+                format!("untag({runtime} {tag})")
+            }
+        },
         other => format!("{other:?}"),
     }
 }
@@ -1239,6 +1272,17 @@ fn apply_single(action: &Action) -> Result<()> {
         }
         Action::RemoveTree { path } => remove_tree(path),
         Action::RemovePicked { path, dev, ino } => remove_picked(path, *dev, *ino),
+        Action::RemoveDuplicate { path, dup } => {
+            // Checked again here, at the moment of the action: the copy
+            // that stays still holds the same content (SAFE-5).
+            crate::dupes::verify(path, dup)?;
+            match &**dup {
+                crate::dupes::Removal::File { file, .. } => {
+                    remove_file_beneath_checked(path, Some(file))
+                }
+                crate::dupes::Removal::Tag { .. } => crate::dupes::untag(dup),
+            }
+        }
     }
 }
 
@@ -2206,6 +2250,7 @@ mod tests {
                     format!("remove_files:{}", paths.len())
                 }
                 Action::RemovePicked { path, .. } => format!("picked:{}", path.display()),
+                Action::RemoveDuplicate { path, .. } => format!("dup:{}", path.display()),
             })
             .collect();
         kinds.sort();

@@ -586,3 +586,80 @@ fn undo_lists_read_only_and_checks_its_arguments() {
         assert!(stdout(&o).contains("--no-quarantine"), "{cmd:?}");
     }
 }
+
+#[test]
+fn dupes_finds_copies_and_previews_removal_only() {
+    let t = Tmp::new("dupes");
+    let p = t.path();
+    let a: Vec<u8> = (0..(2u32 << 20)).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::create_dir_all(p.join("x/y")).unwrap();
+    std::fs::write(p.join("x/one.bin"), &a).unwrap();
+    std::fs::write(p.join("x/y/two.bin"), &a).unwrap();
+    // A hard link is the same file, not a third copy.
+    std::fs::hard_link(p.join("x/one.bin"), p.join("x/link.bin")).unwrap();
+    // Same size, other content.
+    let mut b = a.clone();
+    b[1 << 20] ^= 1;
+    std::fs::write(p.join("other.bin"), &b).unwrap();
+
+    let o = dux(&["dupes", t.s(), "--json"]);
+    ok(&o);
+    let j = json(&o);
+    assert_eq!(j["groups"].as_array().unwrap().len(), 1, "{j}");
+    let g = &j["groups"][0];
+    assert_eq!(g["copies"], 2);
+    assert_eq!(g["size"], 2u64 << 20);
+    assert!(g["wasted"].as_u64().unwrap() >= 2 << 20);
+    assert_eq!(
+        j["images"].as_array().unwrap().len(),
+        0,
+        "no Docker below /"
+    );
+    let files: Vec<&str> = g["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        files.iter().any(|f| f.ends_with("/x/y/two.bin")),
+        "{files:?}"
+    );
+
+    // Short by default, every copy with --details.
+    let o = dux(&["dupes", t.s(), "--no-docker"]);
+    ok(&o);
+    let out = stdout(&o);
+    assert!(out.contains("1 group of duplicate files"), "{out}");
+    assert!(
+        out.contains("2 copies, 2") && out.contains(" each, "),
+        "{out}"
+    );
+    assert!(out.contains("Review them with --fix"), "{out}");
+    let o = dux(&["dupes", t.s(), "--details"]);
+    ok(&o);
+    let out = stdout(&o);
+    assert!(
+        out.contains("two.bin") && out.contains("[kept: has other hard links]"),
+        "{out}"
+    );
+
+    // A dry run checks the removal and changes nothing.
+    let o = dux(&["dupes", t.s(), "--select", "1", "--dry-run"]);
+    ok(&o);
+    assert!(
+        stdout(&o).contains("would remove duplicate"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(p.join("x/one.bin").exists() && p.join("x/y/two.bin").exists());
+
+    // Nothing at or above the minimum: no groups.
+    let o = dux(&["dupes", t.s(), "--min-size", "3M", "--json"]);
+    ok(&o);
+    assert_eq!(json(&o)["groups"].as_array().unwrap().len(), 0);
+    let o = dux(&["dupes", t.s(), "--min-size", "lots"]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    let o = dux(&["dupes", t.s(), "--docker", "--no-docker"]);
+    assert_eq!(code(&o), 2);
+}
