@@ -617,9 +617,13 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream) {
                         .unwrap_or(10);
                     crate::api::biggest_json(t, &g.biggest, n)
                 }),
-                ("logs", Some(g)) => {
-                    Some(crate::api::logs_json(&g.logs, g.journal_bytes, &g.projects))
-                }
+                ("logs", Some(g)) => Some({
+                    let mut v = crate::api::logs_json(&g.logs, g.journal_bytes, &g.projects);
+                    if let Some(r) = &g.rotation {
+                        v["rotation"] = crate::logrotate::json(r);
+                    }
+                    v
+                }),
                 ("docker", Some(g)) => g.docker.as_ref().map(crate::api::docker_json),
                 ("projects", Some(g)) => Some(crate::api::projects_json(&g.projects, &g.apps)),
                 ("fixes", Some(g)) => Some(crate::api::fixes_json(&g.fixes)),

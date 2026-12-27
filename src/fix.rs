@@ -205,6 +205,7 @@ pub fn assess(item: Item) -> Suggestion {
         Action::RemoveTree { .. } => (Safety::Caution, "Deletes build output (node_modules, target, .venv...). Source code and git history are untouched.", "Rebuild with the project's tools: npm install, cargo build..."),
         Action::RemoveFiles { .. } => (Safety::Caution, "Deletes only the selected single-link cache files; other files in the folder stay.", "Downloaded again or rebuilt by the tool when needed."),
         Action::RemovePicked { .. } => (Safety::Risky, "Deletes a file or folder you picked by hand in Disk usage; dux knows nothing about what it holds.", "Only from your own backup."),
+        Action::Log(op) => op.rating(),
     };
     Suggestion {
         safety,
@@ -317,6 +318,7 @@ pub fn target_path(s: &Suggestion) -> Option<String> {
             Some(common.to_string_lossy().into_owned())
         }
         Action::Run { .. } => None,
+        Action::Log(op) => Some(op.path().to_string_lossy().into_owned()),
     }
 }
 
@@ -391,7 +393,10 @@ pub fn offer(title: &str, mut s: Vec<Suggestion>, args: &FixArgs) -> anyhow::Res
     let mut small = (0usize, 0u64);
     if !args.details {
         s.retain(|x| {
-            let keep = x.frees >= SMALL || x.title.starts_with("[never touch]");
+            // Rotation findings free nothing now but are listed anyway.
+            let keep = x.frees >= SMALL
+                || x.title.starts_with("[never touch]")
+                || x.category == Some(crate::logrotate::CATEGORY);
             if !keep {
                 small.0 += 1;
                 small.1 += x.frees;
@@ -495,6 +500,16 @@ pub fn offer(title: &str, mut s: Vec<Suggestion>, args: &FixArgs) -> anyhow::Res
         if x.item.is_none() {
             if let Some(m) = &x.manual {
                 println!("                          by hand: {m}");
+            }
+        }
+        // A rule dux would write is shown in full before anything is applied.
+        if let Some(p) = x
+            .item
+            .as_ref()
+            .and_then(|i| crate::logops::preview(&i.action))
+        {
+            for l in p.lines() {
+                println!("                          | {l}");
             }
         }
     }
@@ -652,6 +667,7 @@ pub fn group(x: &Suggestion) -> &'static str {
         Action::RemoveTree { .. } => "Projects",
         Action::RemoveFiles { .. } => "Tool caches",
         Action::RemovePicked { .. } => "Disk usage",
+        Action::Log(_) => "Logs",
     }
 }
 

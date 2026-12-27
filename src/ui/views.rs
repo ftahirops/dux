@@ -121,6 +121,11 @@ fn fs_of(item: &Item, docker_root: Option<&str>) -> String {
             "apt-get" | "apt" => "/var/cache/apt",
             _ => "/",
         }),
+        Action::Log(op) => op
+            .path()
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| "/".into()),
     };
     let mut p = p.as_path();
     while !p.exists() {
@@ -2077,7 +2082,7 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
                         tx(l.writer.clone().unwrap_or_default()),
                         tx(human(l.bytes as i64)),
                         tx(state),
-                        tx(""),
+                        tx(rotation_mark(app, l)),
                         tx(crate::insight::age_text(l.mtime, now)),
                     ],
                     if mark == "[x]" {
@@ -2175,6 +2180,9 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
                     "CAUTION: t truncates it in place and keeps the last 10 MiB aside".to_string()
                 },
             ));
+            if let Some(r) = rotation_detail(app, l) {
+                lines.push(kv("rotation", r));
+            }
             lines.push(heading("last lines"));
             for t_ in tail_lines(&l.path, 5) {
                 lines.push(Line::styled(format!("  {t_}"), t().muted()));
@@ -2199,6 +2207,106 @@ pub(crate) fn log_truncate_item(l: &LogFile) -> Result<Item, String> {
         frees: l.bytes.saturating_sub(10 << 20),
         provenance: crate::cleanup::Provenance::Unprovenanced,
     })
+}
+
+/// The rotation marker of a log: "no rule", "rule broken", "no compress",
+/// "no size limit" for an active log; "uncompressed" for a rotated copy
+/// that `z` can compress.
+pub(super) fn rotation_mark(app: &App, l: &LogFile) -> &'static str {
+    let Some(r) = &app.data.rotation else {
+        return "";
+    };
+    if l.rotated {
+        if r.uncompressed
+            .iter()
+            .any(|c| c.path.as_os_str() == l.path.as_str())
+        {
+            "uncompressed"
+        } else {
+            ""
+        }
+    } else {
+        r.marker(&l.path).unwrap_or("")
+    }
+}
+
+/// The rotation line of a log's details.
+fn rotation_detail(app: &App, l: &LogFile) -> Option<String> {
+    let r = app.data.rotation.as_ref()?;
+    if l.rotated {
+        return r
+            .uncompressed
+            .iter()
+            .find(|c| c.path.as_os_str() == l.path.as_str())
+            .map(|c| {
+                format!(
+                    "uncompressed: z compresses it (about {} freed)",
+                    human(c.frees() as i64)
+                )
+            });
+    }
+    let x = r.logs.iter().find(|x| x.path == l.path)?;
+    let rule = x
+        .rule
+        .as_deref()
+        .map_or("no logrotate rule".to_string(), |p| format!("rule {p}"));
+    let issues: Vec<String> = x
+        .issues
+        .iter()
+        .map(|i| match i {
+            crate::logrotate::Issue::Broken(e) => format!("broken: {e}"),
+            other => other.label().to_string(),
+        })
+        .collect();
+    Some(if issues.is_empty() {
+        rule
+    } else {
+        format!("{rule} · {} · Cleanup offers the fix", issues.join(" · "))
+    })
+}
+
+/// `z`: compress the picked rotated logs, or those of the selected row.
+fn log_compress(app: &App) -> Result<Option<(Vec<Item>, bool)>, String> {
+    let paths: Vec<&str> = if app.v.log_picks.is_empty() {
+        let groups = log_groups(app);
+        let rows = log_rows(app, &groups);
+        let files: Vec<usize> = match rows.get(app.sel[LOGS]) {
+            Some(LogRow::Group(gi)) => groups[*gi].files.clone(),
+            Some(LogRow::File(_, li)) => vec![*li],
+            None => Vec::new(),
+        };
+        files
+            .iter()
+            .map(|&i| app.data.logs[i].path.as_str())
+            .collect()
+    } else {
+        app.data
+            .logs
+            .iter()
+            .filter(|l| app.v.log_picks.contains(&l.path))
+            .map(|l| l.path.as_str())
+            .collect()
+    };
+    let now = crate::util::now_secs();
+    let mut items = Vec::new();
+    let mut why = None;
+    for p in paths {
+        let rotated = app.data.logs.iter().any(|l| l.path == p && l.rotated);
+        if !rotated {
+            continue;
+        }
+        match crate::compress::item_for_path(p, now) {
+            Ok(i) => items.push(i),
+            Err(e) => why = why.or(Some(e)),
+        }
+    }
+    if items.is_empty() {
+        return Err(why.unwrap_or_else(|| {
+            "No uncompressed rotated log here; Cleanup lists every one that can be compressed."
+                .into()
+        }));
+    }
+    Ok(Some((items, false)))
 }
 
 /// Remove the rotated, unprotected, unopened copies among `logs`.
@@ -3435,6 +3543,11 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
             }
             KeyCode::Char('t' | 'x' | 'v') => {
                 let a = log_action(app, code);
+                run_or_say(app, a);
+                true
+            }
+            KeyCode::Char('z') => {
+                let a = log_compress(app);
                 run_or_say(app, a);
                 true
             }

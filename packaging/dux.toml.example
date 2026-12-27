@@ -117,6 +117,8 @@
 #journal = false
 # Remove rotated log copies, keeping the newest 3
 #rotated_logs = false
+# gzip rotated logs left uncompressed (older than a day, open nowhere), before any are removed
+#compress_logs = false
 # Empty active logs over 50 MiB in place, keeping their last 10 MiB
 #truncate_logs = false
 # Remove build output of projects idle 10+ days (announced 24 h before)

@@ -5,6 +5,7 @@ mod cache;
 mod catalog;
 mod cleaners;
 mod cleanup;
+mod compress;
 mod config;
 mod deleted;
 mod docker;
@@ -13,6 +14,8 @@ mod gather;
 mod insight;
 mod journal;
 mod live;
+mod logops;
+mod logrotate;
 mod notify;
 mod probes;
 mod protect;
@@ -226,6 +229,9 @@ enum Cmd {
         long: bool,
         #[arg(long, default_value_t = 4)]
         threads: usize,
+        /// Remove a logrotate rule dux wrote (/etc/logrotate.d/dux-NAME)
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["fix", "select", "apply_safe", "apply_all", "dry_run"])]
+        remove_rule: Option<String>,
         #[command(flatten)]
         fixes: fix::FixArgs,
     },
@@ -502,6 +508,32 @@ fn opt_bytes_text(v: &serde_json::Value) -> String {
     v.as_u64()
         .map(|b| format!("{b} ({})", util::human(b as i64)))
         .unwrap_or_else(|| "unknown".into())
+}
+
+/// `dux logs --remove-rule NAME`: remove a logrotate rule dux wrote
+/// (only a `dux-*` file in /etc/logrotate.d that carries dux's header),
+/// through the audited cleanup path.
+fn remove_logrotate_rule(name: &str, json: bool) -> Result<()> {
+    let path = logrotate::rule_path_for(name);
+    // Checked before anything is recorded: nothing to remove, nothing to audit.
+    logrotate::check_remove(&path)?;
+    // SAFETY: geteuid has no preconditions.
+    anyhow::ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "removing {} needs root",
+        path.display()
+    );
+    cleanup::apply(&logrotate::remove_item(&path))?;
+    if json {
+        println!("{}", serde_json::json!({"removed": path}));
+    } else {
+        println!(
+            "Removed {}. Audit log: {}",
+            path.display(),
+            cleanup::AUDIT_LOG
+        );
+    }
+    Ok(())
 }
 
 fn run_fix_explain(fixes: &fix::FixArgs, json: bool) -> Result<()> {
@@ -1332,13 +1364,21 @@ fn real_main() -> Result<()> {
             sample,
             long,
             threads,
+            remove_rule,
             fixes,
         }) => {
+            if let Some(name) = remove_rule {
+                return remove_logrotate_rule(&name, json);
+            }
             let p = scan_root(&path)?;
             let r = insight::logs(&p, threads, sentinel::parse_bytes(&min)?, sample)?;
             let now = util::now_secs();
+            // Which rule rotates each big or growing log (A7 rotation check).
+            let rotation = logrotate::check_host(&p, &r.logs);
             if json {
-                println!("{}", api::logs_json(&r.logs, r.journal_bytes, &[]));
+                let mut v = api::logs_json(&r.logs, r.journal_bytes, &[]);
+                v["rotation"] = logrotate::json(&rotation);
+                println!("{v}");
                 return Ok(());
             }
             let h = |b: u64| human(b as i64);
@@ -1423,8 +1463,12 @@ fn real_main() -> Result<()> {
             if r.logs.len() > top {
                 println!("  ... {} more (-n {})", r.logs.len() - top, r.logs.len());
             }
+            println!();
+            for line in logrotate::text(&rotation, fixes.details || long) {
+                println!("{line}");
+            }
             if !long {
-                println!("More: -n 50 · -l (full paths, writers) · --min 1M · --fix");
+                println!("More: -n 50 · -l (full paths, writers) · --min 1M · --details · --fix");
             }
             let mut s: Vec<fix::Suggestion> = Vec::new();
             if let Some(j) = r.journal_bytes.filter(|j| *j > 1 << 30) {
@@ -1519,6 +1563,7 @@ fn real_main() -> Result<()> {
                     None,
                 ));
             }
+            s.extend(logrotate::suggestions(&rotation, now));
             fix::offer("logs", s, &fixes)?;
         }
         Some(Cmd::Pp {
@@ -1911,6 +1956,7 @@ fn real_main() -> Result<()> {
                     let now = util::now_secs();
                     let kinds = [
                         auto::Kind::Journal,
+                        auto::Kind::CompressLogs,
                         auto::Kind::RotatedLogs,
                         auto::Kind::TruncateLogs,
                         auto::Kind::BuildCaches,
@@ -1944,6 +1990,7 @@ fn real_main() -> Result<()> {
                         println!("Automatic cleanup: on, starts at {:.0}%{stop}", a.start_pct);
                         let kinds = [
                             auto::Kind::Journal,
+                            auto::Kind::CompressLogs,
                             auto::Kind::RotatedLogs,
                             auto::Kind::TruncateLogs,
                             auto::Kind::BuildCaches,

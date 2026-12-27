@@ -83,6 +83,9 @@ pub enum Action {
     /// never-touch or mount-point path, through a symlink, or across a
     /// filesystem (`check_picked`).
     RemovePicked { path: PathBuf, dev: u64, ino: u64 },
+    /// Log maintenance: compress a rotated log, write or remove a logrotate
+    /// rule dux wrote (`logops`).
+    Log(crate::logops::LogOp),
 }
 
 /// One file of a selective plan with the identity it was planned with.
@@ -107,7 +110,7 @@ impl std::ops::Deref for PlannedFile {
 
 impl PlannedFile {
     /// Is `st` (a no-follow stat of the name now) still the planned file?
-    fn matches(&self, st: &libc::stat) -> Result<()> {
+    pub(crate) fn matches(&self, st: &libc::stat) -> Result<()> {
         crate::refuse_unless!(
             st.st_dev == self.dev
                 && st.st_ino == self.ino
@@ -136,6 +139,10 @@ pub enum Provenance {
     ProjectBuildOutput,
     DockerImages,
     DockerVolumes,
+    /// A rotated log to compress (`compress`).
+    CompressRotated,
+    /// A logrotate rule dux writes or removes (`logrotate`).
+    LogrotateRule,
     Unprovenanced,
 }
 
@@ -313,7 +320,7 @@ fn scan_open_files(proc_root: &Path, strict: bool) -> Option<HashSet<(u64, u64)>
 }
 
 /// The strict scan destructive paths use.
-fn open_files() -> Option<HashSet<(u64, u64)>> {
+pub(crate) fn open_files() -> Option<HashSet<(u64, u64)>> {
     scan_open_files(Path::new("/proc"), true)
 }
 
@@ -842,6 +849,7 @@ pub fn targets(item: &Item) -> Option<Vec<PathBuf>> {
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
         Action::TailAndTruncate { path, .. } => vec![path.clone(), tail_path(path)],
         Action::Run { program, args } => crate::protect::command_scope(program, args)?,
+        Action::Log(op) => op.targets(),
     })
 }
 
@@ -854,6 +862,7 @@ pub fn allowed(item: &Item) -> Result<()> {
         }
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
         Action::TailAndTruncate { path, .. } => vec![path.clone(), tail_path(path)],
+        Action::Log(op) => op.targets(),
         Action::Run { program, args } => match crate::protect::command_scope(program, args) {
             Some(dirs) => dirs,
             None => {
@@ -974,6 +983,7 @@ pub fn check(item: &Item) -> Result<String> {
                 crate::util::human(dir_bytes(path) as i64)
             ))
         }
+        Action::Log(op) => op.check(),
         Action::RemovePicked { path, dev, ino } => {
             let dir = check_picked(path, *dev, *ino)?;
             Ok(format!(
@@ -1106,6 +1116,7 @@ fn check_regular_file_not_open(path: &Path, expect: Option<&PlannedFile>) -> Res
 fn action_audit_label(a: &Action) -> String {
     match a {
         Action::RemoveFiles { paths } => format!("remove_files({} files)", paths.len()),
+        Action::Log(op) => op.label(),
         other => format!("{other:?}"),
     }
 }
@@ -1228,6 +1239,7 @@ fn apply_single(action: &Action) -> Result<()> {
         }
         Action::RemoveTree { path } => remove_tree(path),
         Action::RemovePicked { path, dev, ino } => remove_picked(path, *dev, *ino),
+        Action::Log(op) => op.apply(),
     }
 }
 
@@ -1586,7 +1598,7 @@ pub fn open_dir_nofollow(dir: &Path) -> Result<std::os::fd::OwnedFd> {
     Ok(cur)
 }
 
-fn fstatat_nofollow(
+pub(crate) fn fstatat_nofollow(
     dir: &std::os::fd::OwnedFd,
     name: &std::ffi::CStr,
 ) -> std::io::Result<libc::stat> {
@@ -1608,7 +1620,7 @@ fn fstatat_nofollow(
     }
 }
 
-fn split_parent(path: &Path) -> Result<(PathBuf, std::ffi::CString)> {
+pub(crate) fn split_parent(path: &Path) -> Result<(PathBuf, std::ffi::CString)> {
     use std::os::unix::ffi::OsStrExt;
     let name = path
         .file_name()
@@ -2195,6 +2207,7 @@ mod tests {
                     format!("remove_files:{}", paths.len())
                 }
                 Action::RemovePicked { path, .. } => format!("picked:{}", path.display()),
+                Action::Log(op) => op.label(),
             })
             .collect();
         kinds.sort();

@@ -63,6 +63,11 @@ pub(super) fn edits_of(job: &Job) -> (Vec<Edit>, bool) {
                     .unwrap_or_default();
                 docker |= matches!(name.as_str(), "docker" | "podman");
             }
+            // The original goes; its .gz shows after the folder's re-walk.
+            Action::Log(crate::logops::LogOp::Compress { file }) => {
+                out.push(Edit::Removed(file.path.clone(), item.frees))
+            }
+            Action::Log(_) => {}
         }
     }
     (out, docker)
