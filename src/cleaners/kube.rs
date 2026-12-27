@@ -704,4 +704,104 @@ mod tests {
         let bad = r#"{"images":[{"id":"x;rm -rf /","repoTags":[],"size":"1"}]}"#;
         assert!(crate::cleaners::runtime::unused_cri_image_ids(bad, ps).is_err());
     }
+
+    #[test]
+    fn kubelet_processes_and_host_without_a_runtime() {
+        assert!(!kubelet_running(&ProcessTable::default()));
+        for comm in ["kubelet", "k3s-server", "rke2"] {
+            let t = ProcessTable {
+                rows: vec![ProcessRow::test_row(7, 0, comm)],
+                ..Default::default()
+            };
+            assert!(kubelet_running(&t), "{comm}");
+        }
+        let t = ProcessTable {
+            rows: vec![ProcessRow::test_row(7, 0, "kubectl")],
+            ..Default::default()
+        };
+        assert!(!kubelet_running(&t));
+        // The real prefix only depends on two paths existing.
+        assert!(matches!(crictl_prefix().len(), 0 | 2));
+        if crate::cleaners::pkg::trusted_tool("crictl").is_none() {
+            assert!(run_crictl(&["pods", "-o", "json"]).is_err());
+            assert!(!recheck_cri(&[("sha256:x".into(), None)]));
+        }
+        // Not a node: both collectors say so without asking crictl.
+        for provider in ["kubelet_pod_logs", "kubelet_emptydir_orphans"] {
+            let root = if provider == "kubelet_pod_logs" {
+                POD_LOG_ROOT
+            } else {
+                KUBELET_PODS
+            };
+            if real_dir(Path::new(root)).is_none() {
+                let plans = collect(&def_for(provider), &ProcessTable::default(), 0);
+                assert_eq!(plans.len(), 1);
+                assert_eq!(plans[0].status, Status::Unavailable);
+                assert_eq!(plans[0].reason, Some(Reason::MissingMarker));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_roots_and_only_live_pods_are_retained_rows() {
+        let def = def_for("kubelet_pod_logs");
+        let t = ProcessTable::default();
+        let gone = Path::new("/nonexistent-dux-kube");
+        let m = plan_dead_pod_logs_with(&def, &t, gone, Ok(BTreeSet::new()), 0);
+        assert_eq!(m[0].reason, Some(Reason::MissingMarker));
+        assert_eq!(m[0].status, Status::Unavailable);
+
+        let root = tmp("onlylive");
+        let live_uid = "11111111-2222-3333-4444-555555555555";
+        write_old(&root.join(format!("ns_p_{live_uid}/c/0.log")), 3, 10);
+        write_old(&root.join("not-a-pod-folder/0.log"), 3, 10);
+        let live: BTreeSet<String> = [live_uid.to_string()].into();
+        let now = crate::util::now_secs();
+        let r = plan_dead_pod_logs_with(&def, &t, &root, Ok(live.clone()), now);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].reason, Some(Reason::Retained));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let def = def_for("kubelet_emptydir_orphans");
+        let m = plan_orphan_emptydir_with(&def, &t, gone, Ok(BTreeSet::new()), 0);
+        assert_eq!(m[0].reason, Some(Reason::MissingMarker));
+        let pods = tmp("noed");
+        let dead_uid = "99999999-8888-7777-6666-555555555555";
+        // A dead pod without emptyDir volumes and a live one: nothing.
+        std::fs::create_dir_all(pods.join(dead_uid).join("volumes")).unwrap();
+        std::fs::create_dir_all(pods.join(live_uid).join("volumes/kubernetes.io~empty-dir"))
+            .unwrap();
+        std::fs::create_dir_all(pods.join("plugins")).unwrap();
+        let r = plan_orphan_emptydir_with(&def, &t, &pods, Ok(live), now);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].reason, Some(Reason::Retained));
+        assert!(r[0].manual_hint.contains("no emptyDir"));
+        std::fs::remove_dir_all(&pods).unwrap();
+    }
+
+    #[test]
+    fn gc_advice_edge_cases_and_blocked_cri_previews() {
+        let a = parse_kubelet_gc(
+            "# comment\nno colon here\n  imageGCHighThresholdPercent: 10\nimageGCHighThresholdPercent: 150\nimageMaximumGCAge: \"168h\"\nimageMinimumGCAge: 'bad value;'\n",
+        );
+        assert_eq!(a.high, None, "indented and >100 ignored");
+        assert_eq!(a.max_age.as_deref(), Some("168h"));
+        assert_eq!(a.min_age, None);
+        let t = gc_advice_text(&a);
+        assert!(
+            t.contains("not set") && t.contains("maximum image age 168h"),
+            "{t}"
+        );
+        let def = def_for("containerd_runtime_preview");
+        let mut p = registry::base_instance_from_def(&def, "/x".into(), "/x".into(), 0);
+        p.status = Status::Blocked;
+        p.manual_hint = "busy".into();
+        promote_cri(&mut p, &[], Some(&a));
+        assert!(p.native_program.is_none());
+        assert!(p.manual_hint.starts_with("busy ") && p.manual_hint.contains("168h"));
+        let before = p.manual_hint.clone();
+        promote_cri(&mut p, &[], None);
+        assert_eq!(p.manual_hint, before, "no advice: hint unchanged");
+        assert_eq!(short("a\nb"), "a b");
+    }
 }

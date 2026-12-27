@@ -60,3 +60,104 @@ pub fn recheck(plan: &InstancePlan) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cleaners::pkg::trusted_tool;
+
+    fn def_for(provider: &str) -> Option<CleanerDef> {
+        super::super::registry::builtin_defs()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.provider == provider)
+    }
+
+    fn missing(tool: &str) -> bool {
+        trusted_tool(tool).is_none()
+    }
+
+    /// Providers whose collector would query a tool present on this host
+    /// are skipped: tests never run package, database or CRI clients.
+    fn collect_runs_no_client(provider: &str) -> bool {
+        match provider {
+            "kubelet_pod_logs" | "kubelet_emptydir_orphans" => missing("crictl"),
+            "flatpak_unused" => missing("flatpak"),
+            "rpm_old_kernels" => missing("rpm") || (missing("dnf") && missing("yum")),
+            "mysql_binlogs" => missing("mysql"),
+            "pg_replication_slot" | "pg_wal_report" => missing("psql") || missing("runuser"),
+            _ => true,
+        }
+    }
+
+    #[test]
+    fn collect_dispatches_each_owned_provider_and_nothing_else() {
+        let table = ProcessTable::default();
+        let now = crate::util::now_secs();
+        for provider in [
+            "kubelet_pod_logs",
+            "kubelet_emptydir_orphans",
+            "yum_clean",
+            "flatpak_unused",
+            "rpm_old_kernels",
+            "browser_cache",
+            "firefox_cache2",
+            "ide_server_old",
+            "vscode_server_data",
+            "jetbrains_cache",
+            "mysql_binlogs",
+            "pg_replication_slot",
+            "pg_wal_report",
+        ] {
+            let Some(def) = def_for(provider) else {
+                continue;
+            };
+            if !collect_runs_no_client(provider) {
+                continue;
+            }
+            // No accounts: the browser/IDE providers plan nothing; the
+            // others always explain themselves with at least one row.
+            let plans = collect(&def, &[], &table, now);
+            for p in &plans {
+                assert_eq!(p.provider, provider);
+            }
+        }
+        let mut other = def_for("yum_clean").unwrap();
+        other.provider = "no_such_provider".into();
+        assert!(collect(&other, &[], &table, now).is_empty());
+    }
+
+    #[test]
+    fn recheck_refuses_unknown_and_empty_previews() {
+        let base = |provider: &str| {
+            let def = def_for(provider).or_else(|| def_for("yum_clean")).unwrap();
+            let mut p = super::super::registry::base_instance_from_def(
+                &def,
+                "/nonexistent-dux".into(),
+                "/nonexistent-dux".into(),
+                0,
+            );
+            p.provider = provider.into();
+            p
+        };
+        assert!(!recheck(&base("no_such_provider")));
+        // Answered from the plan alone: no kept count / no slot name.
+        assert!(!recheck(&base("rpm_old_kernels")));
+        assert!(!recheck(&base("pg_replication_slot")));
+        // Lock probes and the process table only.
+        let _ = recheck(&base("yum_clean"));
+        let _ = recheck(&base("zypper_cache_preview"));
+        // A missing tool refuses; a present one is never run from tests.
+        for (provider, tool) in [
+            ("pacman_cache_preview", "paccache"),
+            ("dnf_obsolete_preview", "dnf"),
+            ("flatpak_unused", "flatpak"),
+            ("containerd_runtime_preview", "crictl"),
+            ("mysql_binlogs", "mysql"),
+        ] {
+            if missing(tool) {
+                assert!(!recheck(&base(provider)), "{provider}");
+            }
+        }
+    }
+}

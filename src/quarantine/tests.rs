@@ -721,3 +721,329 @@ fn log_maintenance_and_image_tags_are_never_quarantined_but_file_duplicates_are(
     };
     assert_eq!(disposal(Safety::Risky, &tag), Disposal::Delete, "a command");
 }
+
+#[test]
+fn mountinfo_lines_without_fields_are_skipped() {
+    let text =
+        "garbage\n36 35 98:0 / - ext4 /dev/sda rw\n36 35 98:0 / /data rw - ext4 /dev/sdb rw\n";
+    assert_eq!(mount_points_in(text), vec![PathBuf::from("/data")]);
+    assert!(parse_manifest(
+        r#"{"schema":"other","files":[]}"#,
+        Path::new("/b"),
+        Path::new("/")
+    )
+    .is_none());
+    assert!(parse_manifest("not json", Path::new("/b"), Path::new("/")).is_none());
+}
+
+#[test]
+fn listing_skips_foreign_names_and_ids_need_a_unique_start() {
+    let fs = Fs::new("foreign");
+    assert!(
+        entries_in(&fs.root, &fs.base()).is_empty(),
+        "no quarantine yet"
+    );
+    let a = risky_file(&fs.put("a", 10));
+    let _b = risky_file(&fs.put("b", 10));
+    std::fs::write(fs.base().join("junk"), b"").unwrap();
+    std::fs::write(fs.base().join("20260101-000000-abcd"), b"").unwrap();
+    let ids: Vec<String> = entries_in(&fs.root, &fs.base())
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&a));
+    // Every id starts with its year: never unique with two entries.
+    let e = find("2").unwrap_err();
+    assert!(format!("{e:#}").contains("give more of the id"), "{e:#}");
+    assert!(find(&a[..19]).is_ok());
+}
+
+#[test]
+fn files_that_changed_are_open_or_are_folders_are_not_moved() {
+    let fs = Fs::new("refuse");
+    // A folder named as a file to remove.
+    fs.put("dir/x", 1);
+    let it = item(4, Action::Remove { path: fs.p("dir") });
+    assert!(apply(&it, &mut opts(Safety::Risky)).is_err());
+    assert!(fs.p("dir/x").exists());
+    // A planned file rewritten since: refused, nothing moved.
+    let a = fs.put("a", 100);
+    let plan = planned(&a);
+    std::fs::write(&a, vec![b'y'; 300]).unwrap();
+    let it = item(3, Action::RemoveFiles { paths: vec![plan] });
+    assert!(apply(&it, &mut opts(Safety::Caution)).is_err());
+    assert!(a.exists());
+    // A file this process holds open.
+    let held = fs.put("held", 10);
+    let _open = std::fs::File::open(&held).unwrap();
+    let e = apply(
+        &item(4, Action::Remove { path: held.clone() }),
+        &mut opts(Safety::Risky),
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("may be open"), "{e:#}");
+    assert!(held.exists());
+    // A picked folder with an open file inside.
+    let inner = fs.put("busy/inner", 10);
+    let _open2 = std::fs::File::open(&inner).unwrap();
+    let e = apply(&item(4, picked(&fs.p("busy"))), &mut opts(Safety::Risky)).unwrap_err();
+    assert!(format!("{e:#}").contains("is open in a process"), "{e:#}");
+    assert!(inner.exists());
+    // A duplicate whose kept copy is gone.
+    let copy = fs.put("copy.bin", 10);
+    let dup = Action::RemoveDuplicate {
+        path: copy.clone(),
+        dup: Box::new(crate::dupes::Removal::File {
+            file: planned(&copy),
+            keep: fs.p("kept-copy-gone.bin"),
+            hash: "00".into(),
+        }),
+    };
+    let e = apply(&item(4, dup), &mut opts(Safety::Risky)).unwrap_err();
+    assert!(format!("{e:#}").contains("is gone"), "{e:#}");
+    assert!(copy.exists());
+    assert!(fs.entries().is_empty(), "no empty entry is left behind");
+}
+
+#[test]
+fn a_picked_file_build_output_without_size_and_restored_metadata() {
+    let fs = Fs::new("pickfile");
+    let f = fs.put("p/file.bin", 3000);
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let before = std::fs::symlink_metadata(&f).unwrap();
+    let id = quarantined(apply(&item(4, picked(&f)), &mut opts(Safety::Risky)).unwrap());
+    assert!(!f.exists());
+    let e = find(&id).unwrap();
+    assert!(!e.files[0].dir);
+    assert!(e.size > 0, "sized from the file");
+    // The held copy's mode, time (and owner, as root) drift: restore puts
+    // back what was recorded.
+    let held = fs.base().join(&id).join("0");
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&held)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    if euid() == 0 {
+        std::os::unix::fs::chown(&held, Some(1), Some(1)).unwrap();
+    }
+    restore(&e).unwrap();
+    let after = std::fs::symlink_metadata(&f).unwrap();
+    assert_eq!(after.mode(), before.mode());
+    assert_eq!(after.mtime(), before.mtime());
+    assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+
+    // Build output with no size given is measured.
+    fs.put("app/package.json", 2);
+    fs.put("app/node_modules/x/i.js", 4000);
+    let mut it = item(
+        3,
+        Action::RemoveTree {
+            path: fs.p("app/node_modules"),
+        },
+    );
+    it.frees = 0;
+    let id = quarantined(apply(&it, &mut opts(Safety::Caution)).unwrap());
+    assert!(find(&id).unwrap().size >= 4000);
+}
+
+#[test]
+fn several_filesystems_a_kill_switch_or_no_audit_refuse_before_moving() {
+    let one = Fs::new("fs1");
+    let two = Fs::new("fs2");
+    let a = one.put("a", 10);
+    let b = two.put("b", 10);
+    let it = item(
+        3,
+        Action::RemoveFiles {
+            paths: vec![planned(&a), planned(&b)],
+        },
+    );
+    let e = apply(&it, &mut opts(Safety::Caution)).unwrap_err();
+    assert!(format!("{e:#}").contains("several filesystems"), "{e:#}");
+    assert!(a.exists() && b.exists());
+    // Kill switch on.
+    let risky = item(4, Action::Remove { path: a.clone() });
+    std::fs::write(one.p("kill"), b"").unwrap();
+    cleanup::set_test_kill_switch(Some(one.p("kill")));
+    let e = apply(&risky, &mut opts(Safety::Risky)).unwrap_err();
+    assert!(format!("{e:#}").contains("disabled"), "{e:#}");
+    cleanup::set_test_kill_switch(Some(one.p("no-kill")));
+    // An audit log that cannot be written (a folder): nothing changes.
+    cleanup::set_test_audit_log(Some(one.root.clone()));
+    let e = apply(&risky, &mut opts(Safety::Risky)).unwrap_err();
+    assert!(format!("{e:#}").contains("could not be recorded"), "{e:#}");
+    assert!(a.exists());
+    assert!(one.entries().is_empty());
+    cleanup::set_test_audit_log(Some(one.p("audit.log")));
+    // Nothing to move at all.
+    let none = item(3, Action::RemoveFiles { paths: vec![] });
+    assert!(matches!(
+        quarantine_item(&none, Safety::Caution),
+        Err(QErr::Unavailable(_))
+    ));
+    assert!(purge_for_space("/nonexistent-dux-mount", 0.0, &mut || Some((100.0, 0))).is_empty());
+    let _ = critical_warning(&a, "p");
+}
+
+#[test]
+fn restore_refuses_odd_paths_in_a_manifest() {
+    let fs = Fs::new("odd");
+    let id = risky_file(&fs.put("d/f", 10));
+    let e = find(&id).unwrap();
+    for (path, why) in [
+        (PathBuf::from("relative/f"), "not an absolute path"),
+        (fs.p("d/../d/f"), "contains .."),
+        (fs.base().join("x"), "inside a quarantine"),
+        (PathBuf::from("/etc/dux-test-f"), "system or top-level"),
+    ] {
+        let mut odd = e.clone();
+        odd.files[0].path = path.clone();
+        let err = restore(&odd).unwrap_err();
+        assert!(format!("{err:#}").contains(why), "{path:?}: {err:#}");
+    }
+    assert!(fs.base().join(&id).join("0").exists(), "still held");
+}
+
+#[test]
+fn two_quarantined_items_on_one_disk_are_checked_once() {
+    let fs = Fs::new("note2");
+    let a = fs.put("a", 1);
+    let b = fs.put("b", 1);
+    let items = vec![
+        (item(4, Action::Remove { path: a }), Safety::Risky),
+        (item(4, Action::Remove { path: b }), Safety::Risky),
+    ];
+    let n = note(&items, false);
+    assert_eq!(n.quarantined, 2);
+    assert!(n.lines("p")[0].starts_with("2 items"));
+}
+
+#[test]
+fn undo_command_lists_restores_and_purges() {
+    let fs = Fs::new("cli");
+    assert!(
+        cli(None, true, false, None, false).is_err(),
+        "--purge needs a target"
+    );
+    assert!(cli(Some("x".into()), true, true, None, false).is_err());
+    assert!(
+        cli(None, false, true, None, false).is_err(),
+        "--all needs --purge"
+    );
+    let a = risky_file(&fs.put("a", 10));
+    cli(None, false, false, None, false).unwrap();
+    cli(None, false, false, None, true).unwrap();
+    if euid() != 0 {
+        assert!(cli(Some(a), false, false, None, false).is_err());
+        return;
+    }
+    // Nothing is a century old.
+    cli(None, true, false, Some(36_500), false).unwrap();
+    cli(Some(a.clone()), false, false, None, false).unwrap();
+    assert!(fs.p("a").exists(), "restored");
+    let b = risky_file(&fs.put("b", 10));
+    std::fs::write(fs.p("kill"), b"").unwrap();
+    cleanup::set_test_kill_switch(Some(fs.p("kill")));
+    assert!(cli(Some(b.clone()), true, false, None, false).is_err());
+    cleanup::set_test_kill_switch(Some(fs.p("no-kill")));
+    cli(Some(b.clone()), true, false, None, false).unwrap();
+    assert!(find(&b).is_err(), "purged");
+    assert!(cli(Some("no-such-id".into()), false, false, None, false).is_err());
+}
+
+#[test]
+fn a_manifest_naming_one_path_twice_restores_once_and_keeps_the_rest() {
+    let fs = Fs::new("twice");
+    let a = fs.put("c/a", 10);
+    let b = fs.put("c/b", 20);
+    let it = item(
+        3,
+        Action::RemoveFiles {
+            paths: vec![planned(&a), planned(&b)],
+        },
+    );
+    let id = quarantined(apply(&it, &mut opts(Safety::Caution)).unwrap());
+    let mut e = find(&id).unwrap();
+    e.files[1].path = a.clone();
+    let err = restore(&e).unwrap_err();
+    assert!(format!("{err:#}").contains("restoring"), "{err:#}");
+    assert_eq!(std::fs::read(&a).unwrap().len(), 10, "never overwritten");
+    // What could not go back stays listed.
+    let left = find(&id).unwrap();
+    assert_eq!(left.files.len(), 1);
+    assert_eq!(left.files[0].n, 1);
+}
+
+#[test]
+fn sized_items_duplicates_and_commands_in_quarantine() {
+    use sha2::{Digest, Sha256};
+    let fs = Fs::new("sized");
+    // Build output and a picked folder with their size given.
+    fs.put("app/package.json", 2);
+    fs.put("app/node_modules/x/i.js", 4000);
+    let mut it = item(
+        3,
+        Action::RemoveTree {
+            path: fs.p("app/node_modules"),
+        },
+    );
+    it.frees = 12345;
+    let id = quarantined(apply(&it, &mut opts(Safety::Caution)).unwrap());
+    assert_eq!(find(&id).unwrap().size, 12345);
+    fs.put("pick/f", 10);
+    let mut it = item(4, picked(&fs.p("pick")));
+    it.frees = 777;
+    let id = quarantined(apply(&it, &mut opts(Safety::Risky)).unwrap());
+    assert_eq!(find(&id).unwrap().size, 777);
+    // A file duplicate whose kept copy still matches is quarantined.
+    let data = vec![b'd'; 5000];
+    let keep = fs.p("dup/keep.bin");
+    let copy = fs.p("dup/copy.bin");
+    std::fs::create_dir_all(fs.p("dup")).unwrap();
+    std::fs::write(&keep, &data).unwrap();
+    std::fs::write(&copy, &data).unwrap();
+    let hash: String = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dup = Action::RemoveDuplicate {
+        path: copy.clone(),
+        dup: Box::new(crate::dupes::Removal::File {
+            file: planned(&copy),
+            keep: keep.clone(),
+            hash,
+        }),
+    };
+    let id = quarantined(apply(&item(4, dup), &mut opts(Safety::Risky)).unwrap());
+    assert!(!copy.exists() && keep.exists());
+    assert_eq!(find(&id).unwrap().files[0].path, copy);
+    // A command is never quarantined.
+    let log = fs.put("big.log", 100);
+    let tail = item(
+        3,
+        Action::TailAndTruncate {
+            path: log.clone(),
+            keep: 10,
+        },
+    );
+    assert!(quarantine_item(&tail, Safety::Caution).is_err());
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 100);
+}
+
+#[test]
+fn a_file_where_the_quarantine_folder_goes_is_not_used() {
+    let fs = Fs::new("basefile");
+    std::fs::write(fs.base(), b"not a folder").unwrap();
+    let f = fs.put("a", 1);
+    let e = apply(
+        &item(4, Action::Remove { path: f.clone() }),
+        &mut opts(Safety::Risky),
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("could not quarantine"), "{e:#}");
+    assert!(f.exists());
+}

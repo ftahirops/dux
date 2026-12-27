@@ -841,4 +841,219 @@ mod tests {
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         term.draw(|f| draw(f, &app, f.area())).unwrap();
     }
+
+    fn screen_text(app: &App, w: u16, h: u16) -> String {
+        app.cls.set(layout::class(w));
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app, f.area())).unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn searches_start_once_restart_and_finished_reports_arrive() {
+        let mut app = App::new("/");
+        assert!(!app.dupes.searching());
+        assert_eq!(overview_row(&app).note, "f searches for same-content files");
+        restart(&mut app);
+        assert!(
+            !app.dupes.searching(),
+            "R does nothing before the first search"
+        );
+        ensure_started(&mut app);
+        assert!(app.dupes.searching());
+        assert_eq!(overview_row(&app).note, "searching…");
+        let first = app.dupes.progress.clone().unwrap();
+        assert!(screen_text(&app, 120, 30).contains("Searching /"));
+        // R again cancels the running search and starts another.
+        restart(&mut app);
+        assert!(first.cancel.load(Ordering::Relaxed));
+        // Nothing sent yet: poll waits.
+        poll(&mut app);
+        assert!(app.dupes.searching());
+
+        // A stopped search is dropped; a finished one replaces the report
+        // and forgets picks that are no longer listed.
+        let (tx, rx) = channel();
+        app.dupes.rx = Some(rx);
+        tx.send(Report {
+            stopped: true,
+            ..Default::default()
+        })
+        .unwrap();
+        poll(&mut app);
+        assert!(!app.dupes.searching() && app.dupes.report.is_none());
+        let fresh = app_with_report().dupes.report.unwrap();
+        app.dupes.picks.insert("/srv/a".into());
+        app.dupes.picks.insert("/srv/gone".into());
+        app.dupes.tag_picks.insert("abc\ta:1".into());
+        app.dupes.tag_picks.insert("old\tx:1".into());
+        let (tx, rx) = channel();
+        app.dupes.rx = Some(rx);
+        tx.send(fresh).unwrap();
+        poll(&mut app);
+        assert!(app.dupes.report.is_some());
+        assert_eq!(app.dupes.picks.iter().collect::<Vec<_>>(), ["/srv/a"]);
+        assert_eq!(app.dupes.tag_picks.iter().collect::<Vec<_>>(), ["abc\ta:1"]);
+        let o = overview_row(&app);
+        assert_eq!(o.note.split(" · ").next(), Some("2 groups"));
+        assert_eq!(o.top[0].0, "a");
+        // Searching again over a report shows both.
+        ensure_started(&mut app);
+        assert!(!app.dupes.searching(), "a report exists: no new search");
+        restart(&mut app);
+        assert!(screen_text(&app, 120, 30).contains("searching again"));
+    }
+
+    #[test]
+    fn jobs_without_removals_or_a_report_change_nothing() {
+        let mut empty = App::new("/");
+        let job = views::Job::finished(vec![], vec![]);
+        after_job(&mut empty, &job);
+        assert!(empty.dupes.report.is_none());
+        let mut app = app_with_report();
+        let r = app.dupes.report.clone().unwrap();
+        let items = crate::dupes::removal_items(&r.groups[1], &[1]).unwrap();
+        // Not done: the copy stays listed.
+        let job = views::Job::finished(items, vec![views::Step::Pending]);
+        after_job(&mut app, &job);
+        assert_eq!(app.dupes.report.as_ref().unwrap().groups.len(), 2);
+    }
+
+    #[test]
+    fn keys_on_every_kind_of_row() {
+        let mut app = app_with_report();
+        app.dupes.report.as_mut().unwrap().dangling = (3, 300);
+        assert_eq!(rows(&app), 4, "two groups, one image, dangling");
+        // Enter / Left on the dangling row: nothing to open or close.
+        app.sel[DUPES] = 3;
+        assert!(key(&mut app, KeyCode::Enter));
+        assert!(key(&mut app, KeyCode::Left));
+        assert_eq!(app.sel[DUPES], 3);
+        assert!(key(&mut app, KeyCode::Char(' ')));
+        // w on a non-group row.
+        app.sel[DUPES] = 2;
+        key(&mut app, KeyCode::Char('w'));
+        assert!(app.message.contains("group of files"), "{}", app.message);
+        // A with nothing picked.
+        key(&mut app, KeyCode::Char('A'));
+        assert!(app.message.starts_with("Pick copies"), "{}", app.message);
+        assert!(!key(&mut app, KeyCode::Char('z')));
+        // Open the image; Left on a tag closes it and returns to the image.
+        key(&mut app, KeyCode::Enter);
+        app.sel[DUPES] = 4;
+        key(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.dupes.tag_picks.len(), 1);
+        app.sel[DUPES] = 4;
+        key(&mut app, KeyCode::Char(' '));
+        assert!(app.dupes.tag_picks.is_empty(), "Space again unpicks");
+        app.sel[DUPES] = 4;
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.sel[DUPES], 2);
+        assert_eq!(rows(&app), 4);
+        // Every tag picked (from an older list): A refuses.
+        app.dupes.tag_picks.insert("abc\ta:1".into());
+        app.dupes.tag_picks.insert("abc\ta:2".into());
+        key(&mut app, KeyCode::Char('A'));
+        assert!(app.message.contains("Every tag"), "{}", app.message);
+        app.dupes.tag_picks.clear();
+        // Group row: Space picks, Space again clears the group.
+        app.sel[DUPES] = 0;
+        key(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.dupes.picks.len(), 1);
+        app.sel[DUPES] = 0;
+        key(&mut app, KeyCode::Char(' '));
+        assert!(app.dupes.picks.is_empty());
+        // Left on a copy closes its group and returns to it.
+        app.sel[DUPES] = 0;
+        key(&mut app, KeyCode::Enter);
+        app.sel[DUPES] = 2;
+        key(&mut app, KeyCode::Char(' '));
+        app.sel[DUPES] = 2;
+        key(&mut app, KeyCode::Char(' '));
+        assert!(app.dupes.picks.is_empty(), "a picked copy unpicks");
+        app.sel[DUPES] = 2;
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.sel[DUPES], 0);
+        // A group with only kept copies: nothing to pick.
+        for c in &mut app.dupes.report.as_mut().unwrap().groups[1].copies {
+            c.kept = Some("open by a process".into());
+        }
+        app.sel[DUPES] = 1;
+        key(&mut app, KeyCode::Char('e'));
+        assert!(
+            app.message.starts_with("Nothing to pick"),
+            "{}",
+            app.message
+        );
+        // Indexes past the lists are ignored.
+        set_group(&mut app, 9, &[]);
+        toggle_copy(&mut app, 9, 0);
+        toggle_tag(&mut app, 9, 0);
+        let mut none = App::new("/");
+        pick_all_but(&mut none, true, None);
+        assert_eq!(picked(&none), (0, 0));
+        assert!(items(&none).unwrap().is_empty());
+        assert!(rows_of(&none).is_empty());
+    }
+
+    #[test]
+    fn details_for_every_row_and_pick_marks() {
+        let mut app = app_with_report();
+        {
+            let r = app.dupes.report.as_mut().unwrap();
+            r.dangling = (2, 2048);
+            r.notes = vec!["Docker not searched".into()];
+            r.groups[1].copies[1].shown = "volume v:/y".into();
+            r.groups.push(Group {
+                hash: "h3".into(),
+                size: 1 << 20,
+                copies: vec![
+                    copy("/srv/p", 7, None),
+                    copy("/srv/q", 6, None),
+                    copy("/srv/r", 5, None),
+                ],
+            });
+        }
+        app.dupes
+            .open
+            .extend(["h1".to_string(), "h2".into(), "h3".into(), "abc".into()]);
+        app.dupes
+            .picks
+            .extend(["/srv/b".to_string(), "/srv/q".into(), "/srv/y".into()]);
+        app.dupes.tag_picks.insert("abc\ta:2".into());
+        let n = rows(&app);
+        assert_eq!(n, 1 + 3 + 1 + 2 + 1 + 3 + 1 + 2 + 1);
+        let mut seen = String::new();
+        for sel in 0..n {
+            app.sel[DUPES] = sel;
+            seen.push_str(&screen_text(&app, 200, 50));
+        }
+        for want in [
+            "picked",
+            "[x]",
+            "[-]",
+            "on disk",
+            "RISKY",
+            "kept: system folder",
+            "One image under several names",
+            "dangling images",
+            "docker image prune",
+            "Note: Docker not searched",
+        ] {
+            assert!(seen.contains(want), "{want}");
+        }
+        // Nothing found at all.
+        app.dupes.report = Some(Report::default());
+        app.sel[DUPES] = 0;
+        assert!(screen_text(&app, 200, 50).contains("No duplicates found"));
+        assert_eq!(overview_row(&app).bytes, 0);
+        let mut one = app_with_report();
+        one.dupes.report.as_mut().unwrap().groups.truncate(1);
+        assert!(overview_row(&one).note.starts_with("1 group ·"));
+    }
 }

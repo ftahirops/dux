@@ -1119,4 +1119,154 @@ mod tests {
         assert!(yum.report_only && yum.native_program.is_none());
         assert!(yum.manual_hint.contains("package-cleanup"));
     }
+
+    #[test]
+    fn pinned_text_and_dpkg_sizes_edge_cases() {
+        assert!(text_of("no-such-tool-dux", &[]).is_err());
+        if tool("true") {
+            assert_eq!(text_of("true", &[]).as_deref(), Ok(""));
+        }
+        if tool("false") {
+            assert!(text_of("false", &[]).unwrap_err().contains("exited 1"));
+        }
+        // Rows without a tab or with an unreadable size are skipped;
+        // multi-arch copies add up.
+        let m = parse_dpkg_installed_sizes("no-tab-here\nlibx\t1\nlibx\t2\nliby\tlots\n");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("libx"), Some(&3072));
+        // Read-only dpkg-query: whatever this host has, names are valid.
+        assert!(dpkg_installed_sizes()
+            .keys()
+            .all(|n| pkg::valid_pkg_name(n)));
+    }
+
+    #[test]
+    fn host_rechecks_refuse_without_their_tools() {
+        if !tool("paccache") {
+            assert!(!recheck_pacman(&[("foo".into(), Some("foo.pkg".into()))]));
+        }
+        if !tool("dnf") {
+            let def = def_for("dnf_obsolete_preview");
+            let p = registry::base_instance_from_def(&def, "/x".into(), "/x".into(), 0);
+            assert!(!recheck_dnf_obsolete(&p));
+        }
+        if !tool("flatpak") {
+            assert!(!recheck_flatpak(&[("a/b/c".into(), None)]));
+            let (rt, used) = flatpak_lists();
+            assert!(rt.is_err() && used.is_err());
+        }
+        // A kept count that differs from the host's refuses at once.
+        let def = def_for("rpm_old_kernels");
+        let mut p = registry::base_instance_from_def(&def, "/boot".into(), "/boot".into(), 0);
+        p.native_args = vec!["--setopt=installonly_limit=999".into()];
+        assert!(!recheck_rpm_kernels(&p));
+        // The host's own count: an empty preview is never a superset of a
+        // non-empty fresh set, and an empty fresh set refuses too.
+        p.native_args = vec![format!("--setopt=installonly_limit={}", kernel_keep())];
+        assert!(!recheck_rpm_kernels(&p));
+        assert!(kernel_keep() >= 2);
+        let _ = running_kernel();
+    }
+
+    #[test]
+    fn zypper_promotion_needs_eligible_zypper_and_a_size() {
+        let def = def_for("zypper_cache_preview");
+        let mut p = registry::base_instance_from_def(&def, ZYPP_CACHE.into(), ZYPP_CACHE.into(), 0);
+        p.status = Status::Blocked;
+        promote_zypper(&mut p, Some((3, 4096)));
+        assert!(p.native_program.is_none());
+        p.status = Status::Eligible;
+        promote_zypper(&mut p, None);
+        assert!(p.native_program.is_none(), "no size: stays a preview");
+        promote_zypper(&mut p, Some((3, 4096)));
+        if tool("zypper") {
+            assert_eq!(p.native_program.as_deref(), Some("zypper"));
+            assert_eq!(p.eligible_bytes(), Some(4096));
+        } else {
+            assert!(p.native_program.is_none(), "no zypper: nothing to run");
+        }
+        let busy = ProcessTable {
+            rows: vec![super::super::activity::ProcessRow::test_row(9, 0, "zypper")],
+            ..Default::default()
+        };
+        assert!(zypper_busy(&busy));
+        let rpm = ProcessTable {
+            rows: vec![super::super::activity::ProcessRow::test_row(9, 0, "rpm")],
+            ..Default::default()
+        };
+        assert!(zypper_busy(&rpm));
+    }
+
+    #[test]
+    fn refusals_of_dnf_yum_flatpak_and_kernel_plans() {
+        // dnf: not eligible or empty → untouched; an unreadable version blocks.
+        let def = def_for("dnf_obsolete_preview");
+        let mut p = registry::base_instance_from_def(&def, "/x".into(), "/x".into(), 0);
+        promote_dnf_obsolete(&mut p, &|_| panic!("no packages, no test"));
+        assert!(p.native_program.is_none());
+        p.packages = vec![("foo.x86_64".into(), None)];
+        promote_dnf_obsolete(&mut p, &|_| Ok(()));
+        assert_eq!(p.status, Status::Blocked);
+        assert_eq!(p.reason, Some(Reason::VisibilityUnknown));
+
+        // yum: no cache folder, unknown size.
+        let def = def_for("yum_clean");
+        let t = ProcessTable::default();
+        let none = Path::new("/nonexistent-dux-yum");
+        assert_eq!(
+            plan_yum_clean_with(&def, &t, none, true, false, Some((1, 1 << 30)), false).reason,
+            Some(Reason::MissingMarker)
+        );
+        let tmp = std::env::temp_dir();
+        let u = plan_yum_clean_with(&def, &t, &tmp, true, false, None, false);
+        assert_eq!(u.status, Status::Blocked);
+        assert_eq!(u.reason, Some(Reason::VisibilityUnknown));
+        assert_eq!(
+            plan_yum_clean_with(&def, &t, &tmp, true, false, Some((0, 1 << 30)), false).reason,
+            Some(Reason::Retained)
+        );
+
+        // flatpak: app list unreadable, nothing unused, bad rows.
+        assert!(parse_flatpak_app_runtimes("not a ref\n").is_err());
+        assert!(parse_flatpak_runtimes("org.a.B/x86_64/1\n").is_err());
+        assert!(parse_flatpak_runtimes("org.a.B/x86_64/1\tmany\n").is_err());
+        assert_eq!(parse_glib_size("900 bytes"), Some(900));
+        assert_eq!(parse_glib_size("2,5 MB"), Some(2_500_000));
+        assert_eq!(parse_glib_size("1 TB"), Some(1_000_000_000_000));
+        assert_eq!(parse_glib_size("-1 MB"), None);
+        let def = def_for("flatpak_unused");
+        let e = plan_flatpak_with(&def, &t, Ok(vec![]), Err("x".into()));
+        assert_eq!(e.reason, Some(Reason::VisibilityUnknown));
+        let r = plan_flatpak_with(&def, &t, Ok(vec![]), Ok(BTreeSet::new()));
+        assert_eq!(r.status, Status::Blocked);
+        assert_eq!(r.reason, Some(Reason::Retained));
+
+        // Kernels: config lines outside key=value, keep 0, errors, locks.
+        assert_eq!(
+            parse_installonly_limit("[main]\n# comment\ninstallonly_limit = 4\n"),
+            Some(4)
+        );
+        assert!(parse_rpm_kernels("5.1-1.x86_64\tsoon\n").is_err());
+        assert!(parse_rpm_kernels("no tab\n").is_err());
+        let k = parse_rpm_kernels("5.1-1.x86_64\t1\n5.2-1.x86_64\t2\n5.3-1.x86_64\t3\n").unwrap();
+        assert!(kernel_removal_set(&k, "5.3-1.x86_64", 0).is_err());
+        let def = def_for("rpm_old_kernels");
+        let sizes = BTreeMap::new();
+        let err = plan_rpm_kernels_with(
+            &def,
+            &t,
+            Err("rpm failed".into()),
+            "5.3-1.x86_64",
+            2,
+            &sizes,
+            true,
+            false,
+        );
+        assert_eq!(err.reason, Some(Reason::VisibilityUnknown));
+        assert!(err.manual_hint.contains("rpm failed"));
+        let unknown = plan_rpm_kernels_with(&def, &t, Ok(k.clone()), "", 2, &sizes, true, false);
+        assert_eq!(unknown.reason, Some(Reason::PolicyDenied));
+        let locked = plan_rpm_kernels_with(&def, &t, Ok(k), "5.3-1.x86_64", 2, &sizes, true, true);
+        assert_eq!(locked.reason, Some(Reason::LockHeld));
+    }
 }

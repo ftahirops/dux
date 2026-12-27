@@ -488,4 +488,146 @@ mod tests {
         std::fs::remove_dir_all(&repo).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
     }
+
+    fn project(path: &Path, git: u64) -> crate::insight::Project {
+        crate::insight::Project {
+            path: path.to_string_lossy().into_owned(),
+            kinds: vec![],
+            total: git,
+            artifacts: 0,
+            artifact_dirs: vec![],
+            git,
+            last_activity: 0,
+            name: String::new(),
+            description: String::new(),
+            branch: None,
+            remote: None,
+            components: vec![],
+        }
+    }
+
+    #[test]
+    fn odd_object_stores_and_count_objects_text() {
+        assert!(parse_count_objects("count: 1\nsize: 1\n").is_err());
+        assert!(parse_count_objects("no colon\n").is_err());
+        let repo = tmp("odd");
+        let g = repo.join(".git");
+        // No objects folder, then objects as a file: unreadable.
+        std::fs::create_dir_all(&g).unwrap();
+        assert_eq!(stats_from_gitdir(&g), None);
+        std::fs::write(g.join("objects"), b"").unwrap();
+        assert_eq!(stats_from_gitdir(&g), None);
+        std::fs::remove_file(g.join("objects")).unwrap();
+        let o = g.join("objects");
+        std::fs::create_dir_all(o.join("ab/sub")).unwrap();
+        std::fs::write(o.join("cd"), b"a file named like a fan-out folder").unwrap();
+        std::fs::write(o.join("info"), b"").unwrap();
+        std::fs::create_dir_all(o.join("pack/pack-2.idx")).unwrap();
+        std::fs::write(o.join("pack/pack-3.pack"), vec![b'x'; 4096]).unwrap();
+        std::fs::write(o.join("pack/pack-4.pack"), vec![b'x'; 4096]).unwrap();
+        std::fs::write(o.join("pack/pack-4.idx"), vec![b'x'; 4096]).unwrap();
+        std::fs::write(o.join("pack/pack-4.keep"), b"").unwrap();
+        std::fs::write(o.join("pack/README"), b"").unwrap();
+        let s = stats_from_gitdir(&g).unwrap();
+        assert_eq!(s.count, 0, "folders inside fan-out are not objects");
+        assert_eq!(s.packs, 1, "a pack without its index is garbage");
+        assert_eq!(s.garbage, 2, "pack-3.pack and README: {s:?}");
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn scan_finds_repositories_worth_a_gc_and_suggests_it() {
+        let big = tmp("scan-big");
+        let small = tmp("scan-small");
+        let plain = tmp("scan-plain");
+        for (repo, packs) in [(&big, 50), (&small, 1)] {
+            let pack = repo.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack).unwrap();
+            for i in 0..packs {
+                std::fs::write(pack.join(format!("pack-{i}.pack")), b"p").unwrap();
+                std::fs::write(pack.join(format!("pack-{i}.idx")), b"i").unwrap();
+            }
+        }
+        let projects = vec![
+            project(&big, 3),
+            project(&small, 2),
+            project(&plain, 1),
+            project(&big.join("nogit"), 0),
+        ];
+        let found = scan(&projects, 10);
+        if crate::protect::check(&big).is_err() {
+            return;
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        let b = &found[0];
+        assert_eq!(b.repo, big.to_string_lossy());
+        assert_eq!(b.stats.packs, 50);
+        assert!(b.busy.is_none());
+        assert!(scan(&projects, 0).is_empty(), "limit applies");
+
+        let s = suggestion(b);
+        assert_eq!(s.safety, Safety::Caution);
+        assert!(s.why.contains("packs 50"), "{}", s.why);
+        match gc_action(&big) {
+            Ok(_) => {
+                let it = s.item.as_ref().expect("a gc item");
+                assert_eq!(it.frees, b.estimate);
+                assert!(s.manual.is_none());
+            }
+            Err(e) => {
+                assert!(s.item.is_none());
+                assert!(s.manual.as_deref().unwrap().contains(&e), "{:?}", s.manual);
+            }
+        }
+        // Busy: a manual note naming why, never an item.
+        let mut busy = b.clone();
+        busy.busy = Some("a merge is in progress".into());
+        let s = suggestion(&busy);
+        assert!(s.item.is_none());
+        assert!(s.manual.unwrap().contains("a merge is in progress"));
+        for d in [big, small, plain] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn precheck_refuses_a_new_owner_and_ignores_other_shapes() {
+        let run = |args: &[&str]| Action::Run {
+            program: "runuser".into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(gc_repo(&run(&["gc", "--quiet"])), None, "too short");
+        assert_eq!(
+            gc_repo(&run(&["-u", "x", "-C", "/r", "fetch", "--quiet"])),
+            None
+        );
+        assert_eq!(
+            gc_repo(&run(&["-u", "x", "-X", "/r", "gc", "--quiet"])),
+            None
+        );
+        assert_eq!(gc_repo(&run(&["-u", "x", "-C", "/r", "gc"])), None);
+        assert!(gc_repo(&Action::Run {
+            program: "sh".into(),
+            args: vec!["--quiet".into()]
+        })
+        .is_none());
+        let repo = tmp("owner");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let r = repo.to_string_lossy().into_owned();
+        // An account that does not exist never owns the repository.
+        let e = precheck(&run(&[
+            "-u",
+            "dux-no-such-user",
+            "--",
+            "git",
+            "-C",
+            &r,
+            "gc",
+            "--quiet",
+        ]))
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("changed owner"), "{e:#}");
+        assert_eq!(uid_of_user("dux-no-such-user"), None);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
 }

@@ -603,3 +603,350 @@ fn suggestions_keep_the_newest_copy() {
     }
     assert_eq!(crate::fix::group(&s[0]), "Duplicates");
 }
+
+#[test]
+fn progress_text_for_every_phase() {
+    let p = Progress::default();
+    p.walked.store(42, Ordering::Relaxed);
+    assert_eq!(p.text(), "walking · 42 entries");
+    p.phase.store(1, Ordering::Relaxed);
+    assert!(p.text().contains("Docker"));
+    p.phase.store(2, Ordering::Relaxed);
+    p.read.store(1, Ordering::Relaxed);
+    p.to_read.store(3, Ordering::Relaxed);
+    assert!(
+        p.text().starts_with("comparing · 1 of 3 files"),
+        "{}",
+        p.text()
+    );
+    // Without a terminal the progress thread is never started.
+    p.phase.store(3, Ordering::Relaxed);
+    show_progress(Arc::new(p));
+}
+
+#[test]
+fn search_without_docker_and_unreadable_places() {
+    let t = Tmp::new("search");
+    let a = content(3, MB);
+    put(&t.p("x"), &a);
+    put(&t.p("y"), &a);
+    let o = Options {
+        root: t.s(),
+        docker: false,
+        ..opts(MB as u64)
+    };
+    let r = search(&o, &Progress::default());
+    assert_eq!(r.root, t.s());
+    assert_eq!(r.groups.len(), 1);
+    assert!(r.images.is_empty() && r.docker_root.is_empty());
+    // A place that does not exist is a note, not a failure.
+    let mut places = host(&ps(&t, "missing"));
+    places.push(Place {
+        root: ps(&t, "gone-volume"),
+        label: "volume gone".into(),
+        kind: PlaceKind::Volume,
+    });
+    let r = scan(&places, &opts(MB as u64), &Progress::default());
+    assert!(r.groups.is_empty());
+    assert_eq!(r.notes.len(), 2, "{:?}", r.notes);
+    assert!(
+        r.notes[1].starts_with("volume gone not searched"),
+        "{:?}",
+        r.notes
+    );
+}
+
+#[test]
+fn docker_places_defaults_drivers_and_short_names() {
+    let t = Tmp::new("dplaces");
+    let anon = "ab".repeat(32);
+    std::fs::create_dir_all(t.p("mnt")).unwrap();
+    let report = crate::docker::Report {
+        root_dir: String::new(),
+        volumes: vec![
+            crate::docker::Volume {
+                name: "nfs".into(),
+                driver: "nfs".into(),
+                runtime: "docker",
+                ..Default::default()
+            },
+            crate::docker::Volume {
+                name: anon.clone(),
+                driver: "local".into(),
+                mountpoint: ps(&t, "mnt"),
+                runtime: "docker",
+                ..Default::default()
+            },
+            crate::docker::Volume {
+                name: "dux-test-no-such-volume".into(),
+                runtime: "docker",
+                ..Default::default()
+            },
+        ],
+        containers: vec![crate::docker::Container {
+            name: "c".into(),
+            id: "1".into(),
+            runtime: "docker",
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let places = docker_places(&report, |_, _| Some(ps(&t, "no-such-layer")));
+    assert_eq!(places.len(), 1, "{places:?}");
+    assert_eq!(places[0].label, format!("volume {}", &anon[..12]));
+    assert_eq!(places[0].root, ps(&t, "mnt"));
+    assert_eq!(short_name("named"), "named");
+}
+
+#[test]
+fn image_dups_skip_untagged_rows_and_repeat_tags() {
+    let img = |name: &str, id: &str, containers: u32| crate::docker::Image {
+        name: name.into(),
+        id: id.into(),
+        runtime: "docker",
+        size: 10,
+        containers,
+        ..Default::default()
+    };
+    let r = crate::docker::Report {
+        images: vec![
+            img("repo:<none>", "sha256:aaa", 0),
+            img("<none>", "sha256:bbb", 0),
+            img("noid:1", "sha256:", 0),
+            img("a:1", "sha256:ccc", 0),
+            img("a:1", "sha256:ccc", 2),
+            img("a:2", "sha256:ccc", 1),
+        ],
+        ..Default::default()
+    };
+    let (d, dangling) = image_dups(&r);
+    assert_eq!(dangling, (0, 0), "untagged but not dangling: not counted");
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].tags, vec!["a:1", "a:2"]);
+    assert_eq!(d[0].containers, 2);
+}
+
+#[test]
+fn kept_reasons_in_order() {
+    let c = |path: &str, nlink: u64| Copy {
+        path: path.into(),
+        place: PlaceKind::Host,
+        shown: path.into(),
+        bytes: 1,
+        size: 1,
+        mtime: 0,
+        uid: 0,
+        owner: "root".into(),
+        dev: 1,
+        ino: 2,
+        nlink,
+        kept: None,
+    };
+    let none = HashSet::new();
+    let why = |x: &Copy, open: &HashSet<(u64, u64)>, never: &[String]| kept_reason(x, open, never);
+    assert_eq!(
+        why(&c("/usr/lib/x", 1), &none, &[]).as_deref(),
+        Some("system folder")
+    );
+    assert_eq!(
+        why(&c("/var/lib/containerd/x", 1), &none, &[]).as_deref(),
+        Some("system folder")
+    );
+    assert_eq!(
+        why(&c("/srv/keep/x.bin", 1), &none, &["/srv/keep".into()]).as_deref(),
+        Some("never-touch")
+    );
+    let open: HashSet<(u64, u64)> = [(1, 2)].into();
+    assert_eq!(
+        why(&c("/srv/x.bin", 1), &open, &[]).as_deref(),
+        Some("open by a process")
+    );
+    assert_eq!(
+        why(&c("/srv/x.bin", 3), &none, &[]).as_deref(),
+        Some("has other hard links")
+    );
+    assert_eq!(why(&c("/srv/x.bin", 1), &none, &[]), None);
+    assert!(under(b"/var/lib/docker", "/var/lib/docker/"));
+    assert!(!under(b"/var/lib/dockerx", "/var/lib/docker"));
+}
+
+#[test]
+fn reading_refuses_a_file_that_is_not_the_one_walked() {
+    let t = Tmp::new("read");
+    put(&t.p("f"), &content(1, 200_000));
+    let m = std::fs::metadata(t.p("f")).unwrap();
+    let found = |ino: u64, apparent: u64| FoundFile {
+        path: ps(&t, "f"),
+        bytes: 0,
+        apparent,
+        mtime: m.mtime(),
+        uid: 0,
+        dev: m.dev(),
+        ino,
+    };
+    let p = Progress::default();
+    assert!(edge_hash(&found(m.ino(), m.size()), &p).is_ok());
+    assert_eq!(p.bytes_read.load(Ordering::Relaxed), 2 * EDGE);
+    for f in [found(m.ino() + 1, m.size()), found(m.ino(), m.size() + 1)] {
+        assert!(edge_hash(&f, &p).is_err());
+        assert!(content_hash(&f, Some(&p)).is_err());
+    }
+    // A stopped search stops reading.
+    p.cancel.store(true, Ordering::Relaxed);
+    let e = content_hash(&found(m.ino(), m.size()), Some(&p)).unwrap_err();
+    assert_eq!(e.to_string(), "stopped");
+    // Symlinks are never followed.
+    std::os::unix::fs::symlink(t.p("f"), t.p("l")).unwrap();
+    assert!(open_ro(&ps(&t, "l")).is_err());
+    assert_eq!(hex(&[0, 255]), "00ff");
+}
+
+#[test]
+fn tag_checks_fail_closed_without_the_runtime() {
+    let tag = Removal::Tag {
+        runtime: "dux-no-such-runtime".into(),
+        tag: "a:1".into(),
+        id: "aaa".into(),
+    };
+    assert!(verify(Path::new("/var/lib/docker"), &tag).is_err());
+    assert!(untag(&tag).is_err());
+    let file = Removal::File {
+        file: PlannedFile {
+            path: "/srv/x".into(),
+            dev: 0,
+            ino: 0,
+            mtime: 0,
+            size: 0,
+            single_link: true,
+        },
+        keep: "/srv/y".into(),
+        hash: String::new(),
+    };
+    assert!(format!("{:#}", untag(&file).unwrap_err()).contains("not a tag"));
+    assert_eq!(parse_image_tags("sha256:a notjson"), None);
+}
+
+#[test]
+fn a_kept_copy_of_another_size_or_unreadable_refuses() {
+    let t = Tmp::new("ksize");
+    guard(&t);
+    let r = three(&t);
+    let g = &r.groups[0];
+    let items = removal_items(g, &[1]).unwrap();
+    // a (the copy that stays) grows.
+    put(&t.p("d/a"), &content(6, MB + 4));
+    let e = apply(&items[0]).unwrap_err();
+    assert!(format!("{e:#}").contains("changed size"), "{e:#}");
+    assert!(t.p("d/b").exists());
+    // A picked index that does not exist.
+    assert!(removal_items(g, &[7]).unwrap_err().contains("no such copy"));
+    unguard();
+}
+
+#[test]
+fn print_and_suggestions_cover_images_notes_and_long_lists() {
+    let t = Tmp::new("print");
+    let mut r = three(&t);
+    // A kept copy stays in the suggestions.
+    let mut g = r.groups[0].clone();
+    g.copies[2].kept = Some("open by a process".into());
+    let s = suggestions(&Report {
+        groups: vec![g.clone()],
+        ..Report::default()
+    });
+    assert_eq!(s.len(), 2);
+    assert!(
+        s.iter().all(|x| x.title.contains("/d/c)")),
+        "{:?}",
+        s.iter().map(|x| &x.title).collect::<Vec<_>>()
+    );
+    r.images = vec![ImageDup {
+        runtime: "docker",
+        id: "abcdef0123456789".into(),
+        size: 100,
+        containers: 0,
+        tags: vec!["a:1".into(), "a:2".into(), "a:3".into()],
+    }];
+    r.docker_root = "/srv/docker".into();
+    r.dangling = (2, 80);
+    r.notes = vec!["a note".into()];
+    r.stopped = true;
+    let s = suggestions(&r);
+    assert_eq!(s.len(), 2 + 2, "two copies and two extra tags");
+    for _ in 0..11 {
+        r.groups.push(g.clone());
+    }
+    print(&r, false, 80);
+    print(&r, true, 80);
+    let one = Report {
+        groups: vec![g],
+        ..Report::default()
+    };
+    print(&one, false, 10);
+    let j = to_json(&r);
+    assert_eq!(j["images"][0]["tags"][2], "a:3");
+    assert_eq!(j["dangling"]["count"], 2);
+}
+
+#[test]
+fn runtime_commands_for_tags_report_failures() {
+    // Fixture programs stand in for the runtime: `echo` succeeds with
+    // output that is not image-inspect output; `false` fails.
+    let tag = |runtime: &str| Removal::Tag {
+        runtime: runtime.into(),
+        tag: "a:1".into(),
+        id: "aaa".into(),
+    };
+    for echo in ["/bin/echo", "/usr/bin/echo"] {
+        if Path::new(echo).exists() {
+            let e = verify(Path::new("/var/lib/docker"), &tag(echo)).unwrap_err();
+            assert!(format!("{e:#}").contains("unexpected"), "{e:#}");
+            untag(&tag(echo)).unwrap();
+            break;
+        }
+    }
+    for f in ["/bin/false", "/usr/bin/false"] {
+        if Path::new(f).exists() {
+            assert!(verify(Path::new("/var/lib/docker"), &tag(f)).is_err());
+            assert!(untag(&tag(f)).is_err());
+            break;
+        }
+    }
+}
+
+#[test]
+fn groups_with_no_copy_that_may_stay_offer_nothing() {
+    let layer = |mtime: i64| Copy {
+        path: format!("/l/{mtime}"),
+        place: PlaceKind::Layer,
+        shown: String::new(),
+        bytes: 10,
+        size: 10,
+        mtime,
+        uid: 0,
+        owner: "root".into(),
+        dev: 1,
+        ino: mtime as u64,
+        nlink: 1,
+        kept: Some("container layer (read-only)".into()),
+    };
+    let g = Group {
+        hash: "h".into(),
+        size: 10,
+        copies: vec![layer(1), layer(2)],
+    };
+    assert!(g.all_but(true).is_empty());
+    let r = Report {
+        groups: vec![g],
+        places: vec![Place {
+            root: "/l".into(),
+            label: "container c".into(),
+            kind: PlaceKind::Layer,
+        }],
+        ..Report::default()
+    };
+    assert!(suggestions(&r).is_empty());
+    let j = to_json(&r);
+    assert_eq!(j["places"][0]["label"], "container c");
+    assert_eq!(j["groups"][0]["files"][0]["place"], "container");
+}

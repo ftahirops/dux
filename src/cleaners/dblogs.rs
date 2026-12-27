@@ -862,4 +862,126 @@ mod tests {
         let down = plan_slots_with(&def, &Err("no".into()), Ok(vec![]));
         assert_eq!(down[0].reason, Some(Reason::VisibilityUnknown));
     }
+
+    #[test]
+    fn mysql_edge_cases_without_a_server() {
+        let now = 1_800_000_000;
+        assert!(binlog_purge_set(&[], &BTreeMap::new(), now, 7).is_empty());
+        let def = def_for("mysql_binlogs");
+        // Nothing old enough: retained, no command.
+        let mut young = facts(now, None);
+        for v in young.mtimes.values_mut() {
+            *v = now;
+        }
+        let r = plan_mysql_with(&def, Ok(young), &[], now);
+        assert_eq!(r.reason, Some(Reason::Retained));
+        assert!(r.native_program.is_none());
+        // A binlog folder on (or containing) the never-touch list: refused
+        // when this host's list covers it.
+        let mut root = facts(now, None);
+        root.dir = "/".into();
+        let r = plan_mysql_with(&def, Ok(root), &[], now);
+        if crate::protect::check(Path::new("/")).is_err() {
+            assert_eq!(r.reason, Some(Reason::Protected));
+            assert!(r.native_program.is_none());
+        } else {
+            assert_eq!(r.status, Status::Eligible);
+        }
+        // Credentials: only a root-owned, not group/world-writable file.
+        let args = mysql_client_args();
+        assert!(args.is_empty() || args == ["--defaults-file=/etc/mysql/debian.cnf"]);
+        assert!(!trusted_cnf(Path::new("/nonexistent-dux.cnf")));
+        // A root-owned file nobody else can write qualifies (where it is so).
+        let passwd = Path::new("/etc/passwd");
+        if let Ok(m) = std::fs::symlink_metadata(passwd) {
+            assert_eq!(
+                trusted_cnf(passwd),
+                m.uid() == 0 && m.permissions().mode() & 0o022 == 0
+            );
+        }
+        assert!(!trusted_cnf(Path::new("/tmp")), "a folder is not a file");
+        if crate::cleaners::pkg::trusted_tool("mysql").is_none() {
+            assert!(mysql_facts(&[]).is_err());
+            let p = registry::base_instance_from_def(&def, "/x".into(), "/x".into(), 0);
+            assert!(!recheck_mysql(&p));
+        }
+        assert_eq!(parse_dump_states("Binlog Dump\n"), vec![String::new()]);
+        assert_eq!(short("a\u{7}b"), "ab");
+    }
+
+    #[test]
+    fn pg_edge_cases_without_a_server() {
+        assert!(parse_archiver("on\t1\t2\n").is_err());
+        assert!(parse_archiver("").is_err());
+        assert!(parse_archiver("on\tx\t0\t\t0\t0\n").is_err());
+        assert!(parse_wal("").is_err());
+        assert!(parse_wal("/a/../b\t1\t1\n").is_err());
+        assert!(parse_wal("/a\tx\t1\n").is_err());
+        assert!(parse_wal("/a\t1\tx\n").is_err());
+        assert!(parse_slots("a\tphysical\t0\tx\n").is_err());
+        assert!(!Archiver {
+            mode: "off".into(),
+            failed: 3,
+            last_failed: 9,
+            ..Default::default()
+        }
+        .failing());
+
+        let def = def_for("pg_replication_slot");
+        let wal = Wal {
+            data_dir: "/var/lib/postgresql/16/main".into(),
+            bytes: 1 << 30,
+            files: 64,
+        };
+        // No slots at all: one retained row.
+        let none = plan_slots_with(&def, &Ok(wal.clone()), Ok(vec![]));
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].reason, Some(Reason::Retained));
+        // A name the SQL builder refuses never gets a command.
+        let odd = Slot {
+            name: "Odd-Name".into(),
+            kind: "physical".into(),
+            active: false,
+            retained: Some(1),
+        };
+        let r = plan_slots_with(&def, &Ok(wal.clone()), Ok(vec![odd.clone()]));
+        assert_eq!(r[0].reason, Some(Reason::PolicyDenied));
+        assert!(r[0].native_program.is_none());
+        // A data folder on the never-touch list (when this host lists one).
+        let mut root = wal.clone();
+        root.data_dir = "/".into();
+        let ok = Slot {
+            name: "old".into(),
+            ..odd
+        };
+        let r = plan_slots_with(&def, &Ok(root), Ok(vec![ok]));
+        if crate::protect::check(Path::new("/")).is_err() {
+            assert_eq!(r[0].reason, Some(Reason::Protected));
+        }
+
+        // WAL report: unreadable WAL, unreadable archiver.
+        let rep = def_for("pg_wal_report");
+        let down = plan_wal_report_with(
+            &rep,
+            &Err("x".into()),
+            &Ok(vec![]),
+            &Ok(Archiver::default()),
+        );
+        assert!(down.report_only);
+        assert_eq!(down.reason, Some(Reason::VisibilityUnknown));
+        let a = plan_wal_report_with(&rep, &Ok(wal), &Err("x".into()), &Err("x".into()));
+        assert!(a.manual_hint.contains("pg_stat_archiver unreadable"));
+        assert_eq!(a.reason, Some(Reason::Retained));
+
+        // A slot recheck needs the confirmed name.
+        let p = registry::base_instance_from_def(&def, "/x".into(), "/x".into(), 0);
+        assert!(!recheck_slot(&p));
+        let mut other = def.clone();
+        other.provider = "no_such_provider".into();
+        assert!(collect(&other, &ProcessTable::default()).is_empty());
+        if !postgres_present() {
+            let c = collect(&def, &ProcessTable::default());
+            assert_eq!(c[0].reason, Some(Reason::MissingTool));
+        }
+    }
 }
