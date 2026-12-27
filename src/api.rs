@@ -107,8 +107,19 @@ pub fn docker_json(r: &crate::docker::Report) -> Value {
         "on_disk": disk, "projects": proj, "warnings": r.warnings})
 }
 
+/// A project's parts: [{path, kinds}].
+pub fn components_json(p: &Project) -> Value {
+    Value::Array(
+        p.components
+            .iter()
+            .map(|c| json!({"path": c.path, "kinds": c.kinds}))
+            .collect(),
+    )
+}
+
 pub fn projects_json(projects: &[Project], apps: &[(String, String, u64, i64)]) -> Value {
-    let ps: Vec<Value> = projects.iter().map(|x| json!({"name": x.name, "type": x.type_label(), "description": x.description, "branch": x.branch, "remote": x.remote, "path": x.path, "kinds": x.kinds, "total": x.total, "source": x.source(), "build_output": x.artifacts, "git": x.git, "last_activity": x.last_activity, "build_output_dirs": x.artifact_dirs})).collect();
+    let groups = crate::insight::project_groups(projects);
+    let ps: Vec<Value> = projects.iter().zip(&groups).map(|(x, g)| json!({"name": x.name, "type": x.type_label(), "description": x.description, "branch": x.branch, "remote": x.remote, "path": x.path, "group": g, "kinds": x.kinds, "components": components_json(x), "total": x.total, "source": x.source(), "build_output": x.artifacts, "git": x.git, "last_activity": x.last_activity, "build_output_dirs": x.artifact_dirs})).collect();
     let ap: Vec<Value> = apps
         .iter()
         .map(|(n, p, b, t)| json!({"app": n, "path": p, "bytes": b, "newest_change": t}))

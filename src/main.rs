@@ -1544,9 +1544,12 @@ fn real_main() -> Result<()> {
                 println!("{}", api::projects_json(&projects, &apps));
                 return Ok(());
             }
+            let folders: std::collections::BTreeSet<String> =
+                insight::project_groups(&projects).into_iter().collect();
             println!(
-                "{p}: {} projects found, {}",
+                "{p}: {} projects found in {} folders, {}",
                 projects.len(),
+                folders.len(),
                 source_line(snapshot_at, tree.stats.entries, tree.stats.seconds, now)
             );
             println!(
