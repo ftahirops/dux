@@ -1208,7 +1208,10 @@ mod tests {
             assert!(t.root.total_bytes >= 9000, "{form}");
         }
         // Missing paths are normalised lexically and still fail to walk.
-        assert_eq!(canonical_root("/nonexistent-dux/a/../b/"), "/nonexistent-dux/b");
+        assert_eq!(
+            canonical_root("/nonexistent-dux/a/../b/"),
+            "/nonexistent-dux/b"
+        );
         assert!(walk("/nonexistent-dux/b", 1).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }

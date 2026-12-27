@@ -107,7 +107,9 @@ enum Cmd {
     /// the biggest folders at any depth, folders with most files, biggest
     /// files, owners, deleted-but-open files, known space users and the
     /// checked Cleanup list. From the sentinel's snapshot when it is young
-    /// (no walk), else one walk. Always JSON.
+    /// (no walk), else one walk. Always JSON. Exits 1 when the walk
+    /// fails (the document, with `errors`, is still printed); Docker and
+    /// other collector errors are advisory: listed in `errors`, exit 0.
     Analyze {
         /// Folder to analyse
         #[arg(default_value = "/")]
@@ -442,6 +444,45 @@ enum CleanersOp {
         #[arg(long, conflicts_with_all = ["yes", "confirm"])]
         interactive: bool,
     },
+}
+
+/// The folder a report walks, in canonical form (absolute, symlinks
+/// resolved, no trailing slash): "/var/", "." and /var/run name the real
+/// folder, so mount skipping, snapshots and reported paths agree.
+fn scan_root(path: &Path) -> Result<String> {
+    let c =
+        std::fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))?;
+    anyhow::ensure!(c.is_dir(), "{} is not a folder", path.display());
+    c.into_os_string()
+        .into_string()
+        .map_err(|c| anyhow::anyhow!("{} is not valid UTF-8", c.to_string_lossy()))
+}
+
+/// The `dux.analyze/1` document for one gather, and the command's result:
+/// an error when the walk failed (the document is still printed, so a
+/// platform sees `errors`). Docker and other collector errors are advisory:
+/// they are listed in `errors` and the command still succeeds.
+fn analyze_output(g: &gather::Gathered, p: &str, o: &api::AnalyzeOpts) -> (String, Result<()>) {
+    let doc = api::analyze_json(g, p, o).to_string();
+    let res = if g.tree.is_some() {
+        Ok(())
+    } else {
+        let why = g
+            .errors
+            .iter()
+            .find(|e| e.starts_with("walk "))
+            .cloned()
+            .unwrap_or_else(|| format!("walk {p}: failed"));
+        Err(anyhow::anyhow!("{why}"))
+    };
+    (doc, res)
+}
+
+fn run_analyze(p: &str, threads: usize, o: &api::AnalyzeOpts) -> Result<()> {
+    let g = gather::gather(p, threads, None);
+    let (doc, res) = analyze_output(&g, p, o);
+    println!("{doc}");
+    res
 }
 
 fn clean_text(s: &str) -> String {
@@ -802,31 +843,28 @@ fn real_main() -> Result<()> {
             files,
             threads,
         }) => {
-            let p = path.to_string_lossy().into_owned();
-            let g = gather::gather(&p, threads, None);
+            let p = scan_root(&path)?;
             let o = api::AnalyzeOpts {
                 folders,
                 inode_folders,
                 files,
             };
-            println!("{}", api::analyze_json(&g, &p, &o));
+            run_analyze(&p, threads, &o)?;
         }
         Some(Cmd::Doctor {
             path,
             threads,
             fixes,
         }) => {
-            let p = path.to_string_lossy().into_owned();
+            let p = scan_root(&path)?;
             if json {
                 // The report as data is the analyze document (spec CACHE-4).
-                let g = gather::gather(&p, threads, None);
                 let o = api::AnalyzeOpts {
                     folders: 8000,
                     inode_folders: 200,
                     files: 50,
                 };
-                println!("{}", api::analyze_json(&g, &p, &o));
-                return Ok(());
+                return run_analyze(&p, threads, &o);
             }
             let fs = sentinel::statvfs(&p)?;
             let mut writers = attrib::Writers::default();
@@ -994,9 +1032,7 @@ fn real_main() -> Result<()> {
         Some(Cmd::Where { mount, dir, top }) => {
             // Any folder: find the filesystem it is on, open that snapshot,
             // then show this folder's own sub-folders and what grew under it.
-            let abs = std::path::absolute(&mount)
-                .map(|p| protect::normalize(&p.to_string_lossy()))
-                .unwrap_or_else(|_| mount.clone());
+            let abs = walker::canonical_root(&mount);
             let mounts = sentinel::parse_mountinfo(
                 &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
             );
@@ -1112,9 +1148,7 @@ fn real_main() -> Result<()> {
             threads,
             json,
         }) => {
-            let p = std::path::absolute(&path)
-                .map(|p| protect::normalize(&p.to_string_lossy()))
-                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            let p = walker::canonical_root(&path.to_string_lossy());
             if all {
                 let (entries, bytes) = rescan::rescan_all(&p, &dir, threads, None)?;
                 if json {
@@ -1157,6 +1191,9 @@ fn real_main() -> Result<()> {
             top,
         }) => {
             let r = docker::collect()?;
+            for w in &r.warnings {
+                eprintln!("dux: warning: {w}");
+            }
             if json {
                 println!("{}", api::docker_json(&r));
                 return Ok(());
@@ -1273,7 +1310,7 @@ fn real_main() -> Result<()> {
             threads,
             fixes,
         }) => {
-            let p = path.to_string_lossy().into_owned();
+            let p = scan_root(&path)?;
             let b = insight::biggest(&p, threads, top, sentinel::parse_bytes(&min)?)?;
             let users = insight::users();
             let now = util::now_secs();
@@ -1385,7 +1422,7 @@ fn real_main() -> Result<()> {
             threads,
             fixes,
         }) => {
-            let p = path.to_string_lossy().into_owned();
+            let p = scan_root(&path)?;
             let r = insight::logs(&p, threads, sentinel::parse_bytes(&min)?, sample)?;
             let now = util::now_secs();
             if json {
@@ -1579,7 +1616,7 @@ fn real_main() -> Result<()> {
             threads,
             fixes,
         }) => {
-            let p = path.to_string_lossy().into_owned();
+            let p = scan_root(&path)?;
             let (tree, snapshot_at) = match cache::load(&p, util::now_secs()) {
                 Some(c) => (c.tree, Some(c.at)),
                 None => (
@@ -1705,7 +1742,7 @@ fn real_main() -> Result<()> {
             }
         }
         Some(Cmd::Ui { path }) => {
-            ui::run(&path.to_string_lossy())?;
+            ui::run(&scan_root(&path)?)?;
         }
         Some(Cmd::Web {
             path,
@@ -1744,7 +1781,7 @@ fn real_main() -> Result<()> {
                 println!("dux web: open http://{listen}/?token={token}");
             }
             println!("dux web: read-only dashboard; API at /api/v1/..., Prometheus at /metrics (Authorization: Bearer <token>)");
-            let srv = web::Server::new(path.to_string_lossy().into_owned(), token, refresh);
+            let srv = web::Server::new(scan_root(&path)?, token, refresh);
             web::serve(srv, &listen)?;
         }
         Some(Cmd::Io {
@@ -2124,7 +2161,7 @@ fn real_main() -> Result<()> {
                 "{} is not a folder or a dux command; see `dux help`",
                 root.display()
             );
-            ui::run(&root.to_string_lossy())?;
+            ui::run(&scan_root(&root)?)?;
         }
     }
     Ok(())

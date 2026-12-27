@@ -231,6 +231,10 @@ pub fn report_walk_options(progress: Option<Arc<AtomicU64>>) -> WalkOptions {
     }
 }
 
+/// Everything dux reports about `root`. Never fails as a whole: a failed
+/// walk leaves `tree` as None with a `walk <root>: ...` line in `errors`
+/// (callers that need the tree treat that as an error), while Docker and
+/// other collector failures are advisory lines in `errors` only.
 pub fn gather(root: &str, threads: usize, progress: Option<Arc<AtomicU64>>) -> Gathered {
     gather_with(root, threads, progress, 10)
 }
@@ -257,6 +261,8 @@ fn gather_opts(
     stale_days: u64,
     use_snapshot: bool,
 ) -> Gathered {
+    let canonical = walker::canonical_root(root);
+    let root = canonical.as_str();
     let mut g = Gathered {
         at: crate::util::now_secs(),
         disks: disks(),
@@ -301,7 +307,10 @@ fn gather_opts(
         Err(e) => g.errors.push(format!("walk {root}: {e:#}")),
     }
     match crate::docker::collect() {
-        Ok(r) => g.docker = Some(r),
+        Ok(r) => {
+            g.errors.extend(r.warnings.iter().cloned());
+            g.docker = Some(r);
+        }
         Err(e) => g.errors.push(format!("docker: {e:#}")),
     }
     // One combined fix list.
