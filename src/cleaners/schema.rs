@@ -15,7 +15,7 @@ pub const CATEGORIES: [&str; 12] = [
     "system_caches",
 ];
 
-pub const BUILTIN_PROVIDERS: [&str; 35] = [
+pub const BUILTIN_PROVIDERS: [&str; 48] = [
     "cargo_downloads",
     "npm_cache",
     "pip_cache",
@@ -51,6 +51,19 @@ pub const BUILTIN_PROVIDERS: [&str; 35] = [
     "ansible_cache",
     "pulumi_plugins",
     "hf_cache",
+    "kubelet_pod_logs",
+    "kubelet_emptydir_orphans",
+    "yum_clean",
+    "flatpak_unused",
+    "rpm_old_kernels",
+    "browser_cache",
+    "firefox_cache2",
+    "ide_server_old",
+    "vscode_server_data",
+    "jetbrains_cache",
+    "mysql_binlogs",
+    "pg_replication_slot",
+    "pg_wal_report",
 ];
 
 pub const LOCAL_PROVIDER: &str = "aged_cache_files";
@@ -179,6 +192,11 @@ pub fn required_processes(provider: &str) -> &'static [&'static str] {
         "zypper_cache_preview" => &["zypper"],
         "composer_cache" => &["composer"],
         "ci_gitlab_runner" => &["gitlab-runner"],
+        "yum_clean" => &["yum"],
+        "flatpak_unused" => &["flatpak"],
+        "rpm_old_kernels" => &["dnf", "rpm"],
+        "browser_cache" => &["chrome", "chromium"],
+        "firefox_cache2" => &["firefox"],
         "aged_cache_files" => &[],
         _ => &[],
     }
@@ -200,7 +218,10 @@ pub fn provider_class_rank(provider: &str, origin: OriginKind) -> u32 {
         | "docker_runtime_preview"
         | "podman_runtime_preview"
         | "buildkit_runtime_preview"
-        | "containerd_runtime_preview" => 4,
+        | "containerd_runtime_preview"
+        | "yum_clean"
+        | "flatpak_unused"
+        | "rpm_old_kernels" => 4,
         "go_clean_cache" => 3,
         _ => 2,
     }
@@ -208,7 +229,7 @@ pub fn provider_class_rank(provider: &str, origin: OriginKind) -> u32 {
 
 /// Provider behavior version incorporated into plan fingerprints so a code
 /// change to selection semantics invalidates pending selections.
-pub const PROVIDER_VERSION: u32 = 2;
+pub const PROVIDER_VERSION: u32 = 3;
 
 /// Canonical policy fingerprint input: stable field-by-field encoding of the
 /// validated definition (never depends on TOML whitespace or key order).

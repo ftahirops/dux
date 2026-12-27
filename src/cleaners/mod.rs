@@ -5,10 +5,15 @@ pub mod activity;
 pub mod apply;
 #[cfg(test)]
 mod bench;
+pub mod dblogs;
 pub mod defs;
+pub mod devcache;
+pub mod extra;
+pub mod kube;
 pub mod local;
 pub mod migrate;
 pub mod pkg;
+pub mod pkgx;
 pub mod preview;
 pub mod providers;
 pub mod registry;

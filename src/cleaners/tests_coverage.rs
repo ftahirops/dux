@@ -284,7 +284,7 @@ fn coverage_audits_cover_every_registered_builtin_provider() {
         assert!(providers_in_audit.contains(p), "audit missing provider {p}");
     }
     let defs = registry::builtin_defs().unwrap();
-    assert_eq!(defs.len(), 35);
+    assert_eq!(defs.len(), 50);
     for d in &defs {
         assert!(providers_in_audit.contains(&d.provider.as_str()));
         let a = audits
@@ -1420,23 +1420,26 @@ fn t24_composer_and_cms_preservation_and_c12_global_exclusions() {
         vec![dir.join("vcs")]
     });
 
-    // Global C12 exclusions across ALL 35 built-in TOML definitions.
+    // Global C12 exclusions across ALL built-in TOML definitions: browser
+    // rules may only name disk caches under `.cache/`, never a profile.
     for d in registry::builtin_defs().unwrap() {
-        for forb in [
-            "mozilla",
-            "chromium",
-            "firefox",
-            "chrome",
-            "cookies",
-            "history",
-            "Login Data",
-            ".passwords",
-        ] {
+        let rel = d.detect.relative_path.to_ascii_lowercase();
+        for forb in ["mozilla", "chromium", "firefox", "chrome"] {
             assert!(
-                !d.detect.relative_path.to_ascii_lowercase().contains(forb),
-                "{} touches {forb}",
+                !rel.contains(forb) || rel.starts_with(".cache/"),
+                "{} touches {forb} outside .cache",
                 d.id
             );
+        }
+        for forb in [
+            ".mozilla",
+            ".config",
+            "cookies",
+            "history",
+            "login data",
+            ".passwords",
+        ] {
+            assert!(!rel.contains(forb), "{} touches {forb}", d.id);
         }
         assert!(
             !d.provider.contains("shred")

@@ -251,7 +251,7 @@ pub fn command_scope(program: &str, args: &[String]) -> Option<Vec<PathBuf>> {
     let mut sub = "";
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
-        if a == "-o" {
+        if a == "-o" || a == "--runtime-endpoint" {
             iter.next();
             continue;
         }
@@ -293,6 +293,24 @@ pub fn command_scope(program: &str, args: &[String]) -> Option<Vec<PathBuf>> {
             return Some(prefixes);
         }
         "snap" => &["/var/lib/snapd"],
+        // crictl rmi --prune: the CRI image store (kubelet, k3s, rke2).
+        "crictl" => match sub {
+            "rmi" => &[
+                "/var/lib/containerd",
+                "/var/lib/rancher/k3s/agent/containerd",
+                "/var/lib/rancher/rke2/agent/containerd",
+            ],
+            _ => return None,
+        },
+        "paccache" => &["/var/cache/pacman/pkg"],
+        "zypper" => match sub {
+            "clean" => &["/var/cache/zypp"],
+            _ => return None,
+        },
+        "flatpak" => match sub {
+            "uninstall" => &["/var/lib/flatpak"],
+            _ => return None,
+        },
         // runuser -u USER -- env HOME=H tool ...: reaches that user's home.
         "runuser" => {
             // The tool's own cache folder (DUX_SCOPE=), else the whole home.

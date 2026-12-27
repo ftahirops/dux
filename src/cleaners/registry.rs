@@ -975,9 +975,16 @@ pub fn build_snapshot_full(
                             .map(|pk| pk.iter().map(|p| p.name.clone()).collect())
                             .unwrap_or_default()
                     });
-                    plans.push(plan_apt_autoremove_with(
+                    let mut p = plan_apt_autoremove_with(
                         def, &table, sim, &forbidden, &protected, locks_busy,
-                    ));
+                    );
+                    if p.status == Status::Eligible && pkg::trusted_tool("apt-get").is_some() {
+                        super::pkgx::promote_apt_autoremove(
+                            &mut p,
+                            &super::pkgx::dpkg_installed_sizes(),
+                        );
+                    }
+                    plans.push(p);
                 }
                 "pacman_cache_preview" => {
                     let cache_dir = Path::new("/var/cache/pacman/pkg");
@@ -999,7 +1006,7 @@ pub fn build_snapshot_full(
                         let (held, unknown) = pkg::pacman_lock_busy();
                         let cands = pkg::run_paccache_dry_run(cache_dir);
                         let all_files = super::providers::top_level_package_files(cache_dir);
-                        plans.push(super::providers::plan_pacman_cache_with(
+                        let mut p = super::providers::plan_pacman_cache_with(
                             def,
                             &table,
                             cache_dir,
@@ -1008,7 +1015,9 @@ pub fn build_snapshot_full(
                             true,
                             held || unknown,
                             now,
-                        ));
+                        );
+                        super::pkgx::promote_pacman(&mut p);
+                        plans.push(p);
                     }
                 }
                 "dnf_cache_preview" => {
@@ -1041,9 +1050,11 @@ pub fn build_snapshot_full(
                             "/etc/dux/cleaner-protect-packages",
                         ))
                         .unwrap_or_default();
-                        plans.push(super::providers::plan_dnf_obsolete_with(
+                        let mut p = super::providers::plan_dnf_obsolete_with(
                             def, &table, sim, &sizes, &protected, locks_busy,
-                        ));
+                        );
+                        super::pkgx::promote_dnf_obsolete(&mut p, &super::pkgx::rpm_erase_test);
+                        plans.push(p);
                     }
                 }
                 "zypper_cache_preview" => {
@@ -1053,13 +1064,19 @@ pub fn build_snapshot_full(
                     } else {
                         let lock_busy = super::activity::probe_lock(Path::new("/var/run/zypp.pid"))
                             == super::activity::LockProbe::Held;
-                        plans.push(super::providers::plan_zypper_cache_with(
+                        let mut p = super::providers::plan_zypper_cache_with(
                             def,
                             &table,
                             archive_root,
                             now,
                             lock_busy,
-                        ));
+                        );
+                        if p.status == Status::Eligible {
+                            let whole =
+                                super::pkgx::cache_tree_size(Path::new(super::pkgx::ZYPP_CACHE));
+                            super::pkgx::promote_zypper(&mut p, whole);
+                        }
+                        plans.push(p);
                     }
                 }
                 "apt_lists_preview" => {
@@ -1103,7 +1120,7 @@ pub fn build_snapshot_full(
                 | "containerd_runtime_preview" => {
                     plans.push(super::runtime::collect_runtime_plan(def));
                 }
-                _ => {}
+                _ => plans.extend(super::extra::collect(def, &accounts, &table, now)),
             }
         }
     }
@@ -1832,7 +1849,7 @@ mod tests {
     fn all_embedded_builtins_pass_production_validator() {
         let defs = builtin_defs().unwrap();
         assert_eq!(defs.len(), super::super::defs::BUILTIN_TOMLS.len());
-        assert_eq!(defs.len(), 35);
+        assert_eq!(defs.len(), 50);
         for d in &defs {
             assert!(d.origin == OriginKind::Builtin && !d.auto);
             assert!(BUILTIN_PROVIDERS.contains(&d.provider.as_str()));
@@ -2270,10 +2287,18 @@ minimum_bytes = 0
         // C12 exclusions regression: built-ins never target browser profiles/cookies or shred/SQLite vacuum.
         for d in &defs {
             assert!(!d.category.contains("browser"));
-            for forbidden in ["mozilla", "chromium", "firefox", "cookies", "Login Data"] {
+            for forbidden in [".mozilla", ".config", "cookies", "Login Data"] {
                 assert!(
                     !d.detect.relative_path.contains(forbidden),
                     "{} path touches {forbidden}",
+                    d.id
+                );
+            }
+            for browser in ["mozilla", "chromium", "firefox"] {
+                assert!(
+                    !d.detect.relative_path.contains(browser)
+                        || d.detect.relative_path.starts_with(".cache/"),
+                    "{} names {browser} outside .cache",
                     d.id
                 );
             }

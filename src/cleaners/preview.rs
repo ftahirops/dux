@@ -174,6 +174,9 @@ pub struct InstancePlan {
     pub fingerprint: String,
     /// Single UTC reference time used for age calculations in this plan.
     pub observed_at: i64,
+    /// Exact text a typed confirmation must match instead of the target
+    /// path (for example a replication slot name). `None` = target path.
+    pub confirm_token: Option<String>,
 }
 
 impl InstancePlan {
@@ -213,6 +216,7 @@ impl InstancePlan {
             },
             fingerprint: String::new(),
             observed_at: 0,
+            confirm_token: None,
         }
     }
 
