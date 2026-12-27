@@ -259,6 +259,44 @@ pub fn state_path(dir: &Path) -> PathBuf {
     dir.join("auto-state.json")
 }
 
+/// Held while the state file is read, changed and written, so `dux auto
+/// keep` and the sentinel's cleanup and regrowth checks never overwrite each
+/// other's changes. Released on drop.
+pub struct StateLock(#[allow(dead_code)] std::fs::File);
+
+/// Take the state lock, waiting at most `LOCK_WAIT`.
+pub fn lock(dir: &Path) -> Result<StateLock> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let p = dir.join("auto-state.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&p)
+        .with_context(|| format!("opening {}", p.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(StateLock(f));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(e).with_context(|| format!("locking {}", p.display()));
+        }
+        if start.elapsed() >= LOCK_WAIT {
+            bail!("{} is held by another dux process", p.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// How long a writer waits for the state lock.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl State {
     pub fn load(dir: &Path) -> State {
         let Ok(t) = std::fs::read_to_string(state_path(dir)) else {
@@ -291,17 +329,36 @@ impl State {
         s
     }
 
+    /// Write the whole state (under the lock). For a change to part of it
+    /// use `update`, which cannot lose what another process wrote meanwhile.
     pub fn save(&self, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir)?;
+        let _l = lock(dir)?;
+        self.write(dir)
+    }
+
+    /// Load, change and save under the lock: the change applies to what is
+    /// on disk now, not to an older copy.
+    pub fn update<T>(dir: &Path, f: impl FnOnce(&mut State) -> T) -> Result<T> {
+        let _l = lock(dir)?;
+        let mut st = State::load(dir);
+        let r = f(&mut st);
+        st.write(dir)?;
+        Ok(r)
+    }
+
+    /// Whether `p` is kept, read from disk now (a `dux auto keep` made
+    /// while a cleanup runs counts at once).
+    pub fn kept_now(dir: &Path, p: &str) -> bool {
+        State::load(dir).kept(p)
+    }
+
+    fn write(&self, dir: &Path) -> Result<()> {
         let v = json!({
             "announced": self.announced,
             "keep": self.keep,
             "watched": self.watched.iter().map(|(k, (a, b, c))| (k.clone(), json!([a, b, c]))).collect::<serde_json::Map<_, _>>(),
         });
-        let tmp = state_path(dir).with_extension("json.new");
-        std::fs::write(&tmp, v.to_string())?;
-        std::fs::rename(&tmp, state_path(dir))?;
-        Ok(())
+        crate::util::write_atomic(&state_path(dir), v.to_string().as_bytes())
     }
 
     pub fn kept(&self, p: &str) -> bool {
@@ -455,10 +512,21 @@ pub fn run(
     let reached_stop = |used: &mut dyn FnMut() -> Option<(f64, u64)>| {
         p.stop_pct > 0.0 && used().is_some_and(|(pct, _)| pct < p.stop_pct)
     };
+    // Logs emptied by this run, merged into the state on disk at the end.
+    let mut emptied: HashMap<String, (u64, i64, u64)> = HashMap::new();
     let mut run_one = |i: &Item, out: &mut Outcome, st: &mut State| {
         // Approval is checked again right before acting, not only when planning.
         if let Err(e) = permitted(p, i) {
             out.skipped.push((i.what.clone(), format!("{e:#}")));
+            return;
+        }
+        // So is `dux auto keep`, read from disk right now.
+        let kept = item_paths(i)
+            .iter()
+            .any(|x| State::kept_now(state_dir, &x.to_string_lossy()));
+        if kept {
+            out.skipped
+                .push((i.what.clone(), "kept (dux auto keep)".into()));
             return;
         }
         let size_before = match &i.action {
@@ -472,8 +540,9 @@ pub fn run(
                 if let Action::TailAndTruncate { path, .. } = &i.action {
                     let after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                     let freed = size_before.unwrap_or(0).saturating_sub(after);
-                    st.watched
-                        .insert(path.to_string_lossy().into_owned(), (after, now, freed));
+                    let k = path.to_string_lossy().into_owned();
+                    st.watched.insert(k.clone(), (after, now, freed));
+                    emptied.insert(k, (after, now, freed));
                 }
             }
             Err(e) => out.skipped.push((i.what.clone(), format!("{e:#}"))),
@@ -513,7 +582,14 @@ pub fn run(
             }
         }
     }
-    if let Err(e) = st.save(state_dir) {
+    drop(run_one);
+    // Merge, do not overwrite: `keep` belongs to `dux auto keep`, and the
+    // regrowth check may have changed `watched` meanwhile.
+    let announced = st.announced.clone();
+    if let Err(e) = State::update(state_dir, |disk| {
+        disk.announced = announced;
+        disk.watched.extend(emptied);
+    }) {
         tracing::warn!("automatic cleanup state not saved: {e:#}");
     }
     if let Some((pct, u)) = used() {
@@ -572,7 +648,7 @@ pub fn alerts(host: &str, mount: &str, o: &Outcome) -> Vec<Alert> {
 /// Logs dux emptied that grow back fast (AUTO-9): they would regain what was
 /// freed within a day. Checked once a minute; alerts once per log.
 pub fn regrowth(state_dir: &Path, host: &str, now: i64) -> Vec<Alert> {
-    let mut st = State::load(state_dir);
+    let st = State::load(state_dir);
     if st.watched.is_empty() {
         return Vec::new();
     }
@@ -615,12 +691,28 @@ pub fn regrowth(state_dir: &Path, host: &str, now: i64) -> Vec<Alert> {
         }
     }
     if !drop.is_empty() {
-        for d in drop {
-            st.watched.remove(&d);
+        // Only what this check decided is removed; the rest stays as it is
+        // on disk now.
+        if let Err(e) = State::update(state_dir, |disk| {
+            for d in &drop {
+                disk.watched.remove(d);
+            }
+        }) {
+            tracing::warn!("automatic cleanup state not saved: {e:#}");
         }
-        let _ = st.save(state_dir);
     }
     out
+}
+
+/// The paths an item would change.
+fn item_paths(i: &Item) -> Vec<PathBuf> {
+    match &i.action {
+        Action::Remove { path }
+        | Action::TailAndTruncate { path, .. }
+        | Action::RemoveTree { path } => vec![path.clone()],
+        Action::RemoveFiles { paths } => paths.clone(),
+        Action::Run { .. } => Vec::new(),
+    }
 }
 
 /// One pass for one mount, with real deletes and alerts.
@@ -1122,6 +1214,112 @@ mod tests {
         assert_eq!(a.len(), 1);
         assert!(a[0].title.contains("growing back fast"));
         assert!(regrowth(&state, "h", 1000 + 3700).is_empty(), "alerts once");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_keep_made_during_a_run_is_honoured_and_not_lost() {
+        let d = std::env::temp_dir().join(format!("dux-auto-keeprace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let logs = d.join("app/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("api.log"), vec![b'y'; 60 << 20]).unwrap();
+        let proj = d.join("code/site");
+        std::fs::create_dir_all(proj.join("node_modules/x")).unwrap();
+        std::fs::write(proj.join("package.json"), b"{}").unwrap();
+        std::fs::write(proj.join("node_modules/x/big.js"), vec![1u8; 3 << 20]).unwrap();
+        let state = d.join("state");
+        let mut p = pol(&[
+            d.join("app").to_str().unwrap(),
+            d.join("code").to_str().unwrap(),
+        ]);
+        p.idle_days = 0;
+        let mut used = || Some((95.0, 100));
+        let now = 1_000_000;
+        // First run announces the build output.
+        let o = run(
+            &p,
+            d.to_str().unwrap(),
+            &state,
+            now,
+            &mut |_| Ok(()),
+            &mut used,
+        );
+        assert_eq!(o.announced.len(), 1);
+        // A day later, while the run empties the log, someone runs
+        // `dux auto keep` on the project (another process).
+        let kept = proj.join("node_modules").to_string_lossy().into_owned();
+        let applied = std::cell::RefCell::new(Vec::<String>::new());
+        let mut apply = |i: &Item| -> Result<()> {
+            if applied.borrow().is_empty() {
+                let k = kept.clone();
+                std::thread::spawn({
+                    let state = state.clone();
+                    move || State::update(&state, |st| st.keep.push(k)).unwrap()
+                })
+                .join()
+                .unwrap();
+            }
+            applied.borrow_mut().push(format!("{:?}", i.action));
+            Ok(())
+        };
+        let o = run(
+            &p,
+            d.to_str().unwrap(),
+            &state,
+            now + 25 * 3600,
+            &mut apply,
+            &mut used,
+        );
+        let a = applied.borrow().join("\n");
+        assert!(a.contains("TailAndTruncate"), "{a}");
+        assert!(!a.contains("RemoveTree"), "kept during the run: {a}");
+        assert!(
+            o.skipped.iter().any(|(_, why)| why.contains("kept")),
+            "{:?}",
+            o.skipped
+        );
+        let st = State::load(&state);
+        assert_eq!(
+            st.keep,
+            vec![kept.clone()],
+            "the keep survived the run's save"
+        );
+        assert!(!st.watched.is_empty(), "the run's own changes were merged");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn concurrent_updates_are_all_kept() {
+        let d = std::env::temp_dir().join(format!("dux-auto-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let hs: Vec<_> = (0..8)
+            .map(|i| {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    State::update(&d, |st| st.keep.push(format!("/k{i}"))).unwrap();
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let mut k = State::load(&d).keep;
+        k.sort();
+        assert_eq!(k.len(), 8, "{k:?}");
+        // While the lock is held, a writer waits.
+        let l = lock(&d).unwrap();
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            State::update(&d2, |st| st.keep.clear()).unwrap();
+            start.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(l);
+        assert!(t.join().unwrap() >= std::time::Duration::from_millis(150));
+        assert!(State::load(&d).keep.is_empty());
+        assert!(!State::kept_now(&d, "/x"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
