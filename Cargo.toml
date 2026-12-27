@@ -2,6 +2,8 @@
 name = "dux"
 version = "1.2.2"
 edition = "2021"
+# Oldest toolchain the locked dependencies build with (ratatui 0.30 needs 1.88).
+rust-version = "1.88"
 description = "Disk-full alerts with folder attribution, fast disk walks and safe cleanup for Linux servers."
 license = "PolyForm-Noncommercial-1.0.0"
 
@@ -36,4 +38,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Unwind, not abort: the sentinel and web server guard their loops and
+# request handlers with catch_unwind, which abort would make useless.
+panic = "unwind"
