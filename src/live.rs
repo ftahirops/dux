@@ -298,6 +298,12 @@ impl Sampler {
         // active second is measured too.
         let mut fds = self.fds.clone();
         let first_round = self.at.is_none();
+        // stat() on a file of a dead network server hangs: never touch
+        // files on network filesystems (their growth is not local anyway).
+        let remote = crate::util::remote_mounts();
+        // A scan of thousands of processes stops after this long; the rest
+        // waits for the next round.
+        let budget = std::time::Duration::from_secs(5);
         let mut files: HashMap<(u64, u64), FileIo> = HashMap::new();
         let mut sizes = self.sizes.clone();
         // Files seen open this round; other size baselines are dropped, so a
@@ -305,6 +311,9 @@ impl Sampler {
         // growth since then as one second of growth.
         let mut seen_sizes: std::collections::HashSet<(u64, u64)> = Default::default();
         for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            if now.elapsed() >= budget {
+                break;
+            }
             let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
                 continue;
             };
@@ -365,7 +374,7 @@ impl Sampler {
                     continue;
                 };
                 let path = target.to_string_lossy().into_owned();
-                if !interesting(&path) {
+                if !interesting(&path) || crate::util::on_mount(&path, &remote) {
                     continue;
                 }
                 let Ok(m) = std::fs::metadata(fd.path()) else {
