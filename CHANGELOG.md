@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.1 (unreleased)
+
+- `dux web` with `--token` or `DUX_WEB_TOKEN` no longer prints the token or copies it to `/run/dux/web-token`; only a random token is stored there.
+- After a journal vacuum the UI shows the smaller journal at once and measures it again in the background.
+- Projects follow removals: a cleaned build-output folder leaves its project and its size comes off; a removed project leaves the list.
+- Docker image picks stay when the confirmation is cancelled, like container and volume picks.
+- Never-touch checks every file of a selective batch, not only their common folder.
+
 ## 1.3.0 (2026-12-27)
 
 - **Disk map** (view 2): a WinDirStat-style block map of the current folder; block area is its share; click or Enter opens a folder, Esc or a click on the frame goes up; the selected block's contents are listed underneath (spec UI-10). Views are now 1 Disk usage, 2 Disk map, 3 Activity, 4 Usage by group, 5 Cleanup, 6 History.
