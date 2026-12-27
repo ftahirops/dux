@@ -9,7 +9,7 @@
 - Storage: every host tmpfs watched; ZFS pools, btrfs device errors, hardware RAID, LVM thin pools and quotas alerted; doctor STORAGE section; snapshots and reserved blocks named behind a df/du gap; a full network share's alert names its biggest folders; storage alerts clear when the pool/volume/quota is gone.
 - 50 built-in cleaners: Kubernetes nodes, APT autoremove, paccache, zypper, DNF obsolete, yum, Flatpak, old RPM kernels, browser and IDE caches, `git gc` as the repo owner, MySQL binlog purge and inactive PostgreSQL slot (RISKY, typed confirmation); RISKY rules refuse `--yes`.
 - `dux biggest --older-than/--newer-than`; Disk usage `o` shows only what has not changed for 30, 90 or 365 days.
-- arm64 (aarch64) packages and static binary.
+- Build: the packaging scripts can build aarch64 packages on an x86_64 host; arm64 packages ship once they are run-tested.
 
 ## 1.3.1 (2026-12-27)
 

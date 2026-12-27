@@ -39,7 +39,7 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 
 > **Release 1.4.0**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md) and cleaner development spec
-> [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64 and arm64
+> [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64
 > (`.deb`, `.rpm`, static musl binary). Platforms that embed dux: see
 > [docs/INTEGRATION.md](docs/INTEGRATION.md).
 
@@ -77,7 +77,6 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
   current log) and dropping an inactive PostgreSQL replication slot by name.
 - **Old files:** `dux biggest --older-than 90d` (d/w/m/y); Disk usage `o` shows
   only what has not changed for 30, 90 or 365 days.
-- **arm64:** packages and a static binary for 64-bit ARM.
 
 ## What is new in 1.3
 
@@ -579,7 +578,7 @@ dux web --listen 127.0.0.1:8099 --token "$TOKEN"   # your token; never printed o
 
 ## Platforms
 
-Linux on x86_64 and arm64 (aarch64). Tested on ext4, xfs, btrfs, vfat, tmpfs,
+Linux on x86_64 (arm64 packages in a later release). Tested on ext4, xfs, btrfs, vfat, tmpfs,
 overlayfs, NFS and bind mounts. A dead network mount never hangs dux. The
 sentinel runs at the lowest CPU and I/O priority.
 Package previews and unit tests were additionally verified on Debian 12,
