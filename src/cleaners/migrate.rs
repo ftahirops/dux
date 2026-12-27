@@ -121,10 +121,21 @@ pub fn plan_to_suggestion(p: &InstancePlan) -> Option<Suggestion> {
     // refuses a file replaced or changed since (same name, other inode, size
     // or mtime). Never-listed places are dropped here because migration runs
     // after the legacy never filter.
-    let mut paths: Vec<PlannedFile> = p
+    // An unknown estimate never migrates (fail closed).
+    p.eligible_bytes()?;
+    let kept: Vec<&super::preview::FileItem> = p
         .files
         .iter()
         .filter(|f| f.include && !crate::catalog::never(&f.path.to_string_lossy()))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let bytes = kept
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.allocated))?;
+    let mut paths: Vec<PlannedFile> = kept
+        .iter()
         .map(|f| PlannedFile {
             path: f.path.clone(),
             dev: f.dev,
@@ -135,14 +146,6 @@ pub fn plan_to_suggestion(p: &InstancePlan) -> Option<Suggestion> {
         })
         .collect();
     paths.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
-    if paths.is_empty() {
-        return None;
-    }
-    let bytes = p
-        .files
-        .iter()
-        .filter(|f| f.include && paths.iter().any(|x| x.path == f.path))
-        .try_fold(0u64, |acc, f| acc.checked_add(f.allocated))?;
     let item = Item {
         level: 4,
         what: format!("{} [{}]", p.summary, p.id),
@@ -403,6 +406,10 @@ mod tests {
         only_never.files.truncate(1);
         only_never.files[0].path = PathBuf::from("/var/lib/mysql/x.crate");
         assert!(plan_to_suggestion(&only_never).is_none());
+        // An unknown size estimate never migrates.
+        let mut unknown = new_plan(Status::Eligible);
+        unknown.estimate = crate::cleaners::preview::Estimate::Unknown;
+        assert!(plan_to_suggestion(&unknown).is_none());
         // Native and report-only plans never migrate.
         let mut native = new_plan(Status::Eligible);
         native.native_program = Some("cargo".into());
