@@ -401,6 +401,7 @@ fn fuzz_round(rng: &mut Rng) {
     let _ = crate::docker::parse_df(&m(rng, DF));
     let _ = crate::docker::parse_podman(&m(rng, PS), &m(rng, "[]"), &m(rng, "[]"));
     let _ = crate::docker::parse_si(&r);
+    let _ = crate::docker::parse_since(&r);
     let _ = crate::docker::labels_map(&m(rng, "a=b,c=d,e,f=g=h"));
     let _ = crate::docker::upperdir_from_mount(&m(rng, "mount -o upperdir=/a/b,lowerdir=/c"));
     let _ = crate::live::parse_diskstats(&m(rng, DISKSTATS));

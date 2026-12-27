@@ -103,7 +103,8 @@ pub fn docker_json(r: &crate::docker::Report) -> Value {
         .collect();
     let proj: Vec<Value> = r.by_project().into_iter().map(|(k, v)| json!({"project": k, "images": v[0], "writable": v[1], "logs": v[2], "volumes": v[3]})).collect();
     json!({"root": r.root_dir, "images": imgs, "containers": cons, "volumes": vols, "build_cache": r.build_cache,
-        "build_cache_reclaimable": r.build_cache_reclaimable, "on_disk": disk, "projects": proj})
+        "build_cache_reclaimable": r.build_cache_reclaimable, "build_cache_old": r.build_cache_old,
+        "on_disk": disk, "projects": proj, "warnings": r.warnings})
 }
 
 pub fn projects_json(projects: &[Project], apps: &[(String, String, u64, i64)]) -> Value {
