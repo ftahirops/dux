@@ -24,6 +24,7 @@ mod probes;
 mod protect;
 #[cfg(test)]
 mod qa;
+mod qservice;
 mod quarantine;
 mod rescan;
 mod sentinel;
@@ -404,6 +405,10 @@ enum Cmd {
         /// With --purge: entries older than this many days
         #[arg(long, value_name = "DAYS", requires = "purge", conflicts_with = "id")]
         older_than: Option<u64>,
+        /// Installer step: create each local disk's quarantine folder and let
+        /// the sentinel service write them
+        #[arg(long, hide = true, conflicts_with_all = ["id", "purge"])]
+        prepare_service: bool,
     },
     /// List, validate or apply new cleaner registry plans (read-only by default)
     Cleaners {
@@ -1824,8 +1829,13 @@ fn real_main() -> Result<()> {
             purge,
             all,
             older_than,
+            prepare_service,
         }) => {
-            quarantine::cli(id, purge, all, older_than, json)?;
+            if prepare_service {
+                println!("{}", qservice::prepare()?);
+            } else {
+                quarantine::cli(id, purge, all, older_than, json)?;
+            }
         }
         Some(Cmd::Fix {
             mut fixes,

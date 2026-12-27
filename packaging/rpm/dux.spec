@@ -44,6 +44,9 @@ if [ ! -e /etc/dux/dux.toml ] && [ ! -e /etc/dux/notify.conf ]; then
     install -m 0600 /usr/share/dux/dux.toml.example /etc/dux/dux.toml
     echo "dux: created /etc/dux/dux.toml. Set up alerts with: dux setup"
 fi
+# Each local disk's quarantine folder (dux undo), writable by the sandboxed
+# sentinel so expired entries go on time.
+/usr/bin/dux undo --prepare-service >/dev/null 2>&1 || :
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
     if [ "$1" -eq 1 ]; then
@@ -79,7 +82,7 @@ if [ "$1" -eq 0 ]; then
     rmdir /var/lib/dux 2>/dev/null || :
     rm -f /etc/dux/dux.toml /etc/dux/dux.toml.dux-new /etc/dux/notify.conf /etc/dux/never-touch /etc/dux/never-touch.lock /etc/dux/web.env /etc/dux/disable-actions
     rmdir /etc/dux 2>/dev/null || :
-    rm -f /etc/systemd/system/dux-sentinel.service.d/dux-auto.conf
+    rm -f /etc/systemd/system/dux-sentinel.service.d/dux-auto.conf /etc/systemd/system/dux-sentinel.service.d/dux-quarantine.conf
     rmdir /etc/systemd/system/dux-sentinel.service.d 2>/dev/null || :
 fi
 if [ -d /run/systemd/system ]; then

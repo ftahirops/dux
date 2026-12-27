@@ -1246,43 +1246,8 @@ pub fn findings(r: &Report, warn: f64, crit: f64, quota_pct: Option<f64>) -> Vec
             });
         }
     }
-    let ram = mem_total();
-    for (path, b) in &r.ramfs {
-        if ram == 0 {
-            break;
-        }
-        let p = *b as f64 * 100.0 / ram as f64;
-        out.push(Finding {
-            key: format!("ramfs:{path}"),
-            level: if p >= 50.0 {
-                Level::Critical
-            } else if p >= 25.0 {
-                Level::Warning
-            } else {
-                Level::Ok
-            },
-            value: p,
-            title: format!(
-                "{path} (ramfs in RAM) holds {} ({p:.0}% of RAM)",
-                human(*b as i64)
-            ),
-            body:
-                "ramfs has no size limit: it grows until memory runs out, and is emptied on reboot"
-                    .into(),
-        });
-    }
+    // ramfs is shown in reports only, never alerted (owner decision 2026-12-27).
     out
-}
-
-fn mem_total() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix("MemTotal:"))
-                .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-        })
-        .map_or(0, |k| k * 1024)
 }
 
 fn quota_line(q: &Quota) -> String {
@@ -2101,5 +2066,19 @@ mod tests {
         let t = top_sizes(p, Instant::now(), 10).unwrap();
         assert!(t.partial);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn ramfs_is_reported_but_never_alerted() {
+        let r = Report {
+            ramfs: vec![("/mnt/scratch".into(), 64 << 30)],
+            ..Default::default()
+        };
+        assert!(findings(&r, 85.0, 95.0, Some(90.0))
+            .iter()
+            .all(|f| !f.key.starts_with("ramfs:")));
+        assert!(doctor_lines(&r, "/", 90.0)
+            .iter()
+            .any(|l| l.contains("/mnt/scratch")));
     }
 }
