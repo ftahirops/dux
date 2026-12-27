@@ -511,6 +511,14 @@ pub const SETTINGS: &[Setting] = &[
     ),
     s(
         "auto",
+        "compress_logs",
+        "DUX_AUTO_COMPRESS_LOGS",
+        Bool,
+        "false",
+        "gzip rotated logs left uncompressed (older than a day, open nowhere), before any are removed",
+    ),
+    s(
+        "auto",
         "truncate_logs",
         "DUX_AUTO_TRUNCATE_LOGS",
         Bool,

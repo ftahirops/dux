@@ -35,6 +35,8 @@ pub struct Gathered {
     pub errors: Vec<String>,
     /// Set when the tree came from the sentinel's snapshot: when that walk started.
     pub snapshot_at: Option<i64>,
+    /// Log rotation: rules of big logs, rotated logs to compress.
+    pub rotation: Option<crate::logrotate::Report>,
 }
 
 /// Disk use of one running systemd service: its data folders and logs.
@@ -323,6 +325,7 @@ fn gather_on_this_thread(
                 f.bytes >= 10 << 20 && insight::is_log(dir.as_bytes(), name.as_bytes())
             });
             g.logs = insight::logs_from_found(logs);
+            g.rotation = Some(crate::logrotate::check_host(root, &g.logs));
             g.journal_bytes = (root == "/").then(cleanup::journal_usage).flatten();
             let mut big = big;
             big.sort_by_key(|f| std::cmp::Reverse(f.bytes));
@@ -369,6 +372,9 @@ fn gather_on_this_thread(
             .into_iter()
             .filter(|s| !(has_journal_fix && s.title.starts_with("shrink the systemd journal"))),
     );
+    if let Some(r) = &g.rotation {
+        fixes.extend(crate::logrotate::suggestions(r, g.at));
+    }
     if let Some(r) = &g.docker {
         fixes.extend(
             crate::docker::plan(r, true, true, 100 << 20)

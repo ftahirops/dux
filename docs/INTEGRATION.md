@@ -219,7 +219,12 @@ General rules:
 {journal_bytes: int|null,
  logs: [{path, bytes, mtime, kind: "system"|"app", group: str, rotated: bool, protected: bool,
          bytes_per_min: float|null, writer: str|null, service: str|null,
-         container: str|null, owner: str|null}]}
+         container: str|null, owner: str|null}],
+ rotation: {configured: bool, checked: bool, rules: int, host_wide: bool,
+   logs: [{path, bytes, growing: bool, rule: "file:line"|null, copytruncate: bool,
+           issues: ["no rule"|"rule broken"|"no compress"|"no size limit"], error: str|null}],
+   broken: [{file, line, error}], other_errors: [str], dux_rules: [path],
+   uncompressed: [{path, bytes, frees_about}]}}
 ```
 
 - `group` names who owns the log, for example Journal, Operating system, App,
@@ -227,6 +232,12 @@ General rules:
 - `protected: true` means security, database, mail or kernel logs, which dux
   never cleans.
 - `bytes_per_min` is measured over `--sample` seconds (default 3).
+- `rotation` covers active text logs of 100 MiB or more, or growing: the
+  logrotate rule that rotates each (`file:line`), and what is wrong with it.
+  `checked` is false when `logrotate -d` could not run (not root);
+  `broken` lists config places it reports. `uncompressed` are rotated logs
+  older than a day, open nowhere, that gzip would shrink by `frees_about`
+  bytes (an estimate). `dux_rules` are rules dux wrote.
 
 ### `dux docker --json` and `/api/v1/docker`
 
@@ -459,7 +470,7 @@ default.
 | `[growth]` | `fill_alerts` false, `fill_warn_hours` 24, `fill_crit_hours` 2, `fill_warn_history` 5m, `fill_crit_history` 3m, `burst_alerts` false, `burst_size` 5G, `burst_window` 10m |
 | `[broadcast]` | `enabled` false, `at_pct` 97, `min_gap` 30m, `max_per_hour` 4 |
 | `[attribution]` | `enabled` true, `every` 1h, `min_gap` 10m, `trigger` 1G, `threads` 2, `snapshot_dir` /var/lib/dux/sentinel |
-| `[auto]` | `enabled` false, `start_pct` 90, `stop_pct` 0, `folders` [], `journal`, `rotated_logs`, `truncate_logs`, `build_caches`, `docker_images`, `docker_volumes` (all false) |
+| `[auto]` | `enabled` false, `start_pct` 90, `stop_pct` 0, `folders` [], `journal`, `compress_logs`, `rotated_logs`, `truncate_logs`, `build_caches`, `docker_images`, `docker_volumes` (all false) |
 | `[ui]` | `refresh` 5s |
 | `[cleaners]` | `roots` (`[]`, list of `"id=/abs/path"` approved cache roots for `local.` rules; parsed as TOML array strings, never split on commas), `enabled` (`true`, master switch; `false` disables new cleaner planning, migrations and local execution and restores legacy `dux fix` rules), `migrate` (`[]`, reviewed legacy IDs to migrate; only `builtin.cargo-downloads` on reviewed allowlist) |
 | `[programs]` | `curl`, `wall` |

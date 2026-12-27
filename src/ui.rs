@@ -1413,6 +1413,7 @@ fn keybar(app: &App) -> Vec<KeyItem> {
             k("c", "Clear"),
             k("t", "Truncate"),
             k("x", "Remove rotated"),
+            k("z", "Compress"),
             k("v", "Vacuum journal"),
         ]),
         SERVICES => v.extend([main("Esc", "Overview")]),
@@ -2553,6 +2554,16 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                 }
                 modal(f, area, "Confirm: RISKY", lines, t().crit());
             } else {
+                // A logrotate rule is shown in full before it is written.
+                for p in items
+                    .iter()
+                    .filter_map(|x| crate::logops::preview(&x.action))
+                {
+                    for l in p.lines() {
+                        lines.push(Line::styled(format!("  | {l}"), t().muted()));
+                    }
+                    lines.push(Line::from(""));
+                }
                 lines.push(keyline("y", "apply   Esc cancel", t().text()));
                 if qn.quarantined > 0 {
                     lines.push(keyline(
@@ -2993,7 +3004,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         }
         DOCKER if matches!(app.v.dsub, views::D_CONTAINERS | views::D_VOLUMES) => "Docker Containers/Volumes: Space pick a stopped container or an unused volume · a pick all · c clear · A remove picked (RISKY: asks, D) · x remove one · Enter details · ←→ pages · Esc overview",
         DOCKER => "Docker: ←→ Overview/Stacks/Containers/Images/Volumes/Logs/Storage · Enter details · t truncate log · x remove · b prune build cache · Esc overview",
-        LOGS => "Logs: Enter opens a group · Space picks a log or a whole group · a pick all · r pick all rotated copies · c clear · A clean picked (rotated copies removed, active logs truncated; asks) · t truncate · x remove rotated copies · v vacuum journal · Esc overview",
+        LOGS => "Logs: Enter opens a group · Space picks a log or a whole group · a pick all · r pick all rotated copies · c clear · A clean picked (rotated copies removed, active logs truncated; asks) · t truncate · x remove rotated copies · z compress rotated copies (picked, or the selected row) · v vacuum journal · the rotated column marks no rule, rule broken, no compress, no size limit, uncompressed · Esc overview",
         PROJECTS if app.project_open.is_some() => "Project page: x mark remove · u keep · Space toggle · a all · n never-touch on/off · A or Enter apply (asks) · Esc back",
         PROJECTS => "Projects: rows marked folder hold several projects; Enter opens a folder or a project page · Space picks a project (or every project in a folder) · a pick all · c clear · A clean build output of the picked (asks first) · items under 1 MiB are folded · Esc overview",
         SERVICES => "Services: disk use of each running service (data folders and logs) · Esc overview",
@@ -5530,6 +5541,93 @@ mod tests {
             service: None,
             container: None,
         }
+    }
+
+    #[test]
+    fn logs_view_marks_rotation_and_z_compresses_picked_rotated_logs() {
+        use crate::logrotate::{Issue, LogRotation, Report};
+        let (mut app, d) = fixture("zgz");
+        let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        let rot = d.join("logs/c.log.1");
+        std::fs::write(&rot, b"GET / 200\n".repeat(30_000)).unwrap();
+        let t = crate::util::now_secs() - 3 * 86_400;
+        let c = std::ffi::CString::new(rot.to_str().unwrap()).unwrap();
+        let ts = [libc::timespec {
+            tv_sec: t as libc::time_t,
+            tv_nsec: 0,
+        }; 2];
+        // SAFETY: a valid path and an array of two timespecs.
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) },
+            0
+        );
+        let m = std::fs::metadata(&rot).unwrap();
+        app.data.logs = vec![
+            logfile(rot.to_str().unwrap(), m.len(), true),
+            logfile("/var/log/none.log", 200 << 20, false),
+        ];
+        app.data.rotation = Some(Report {
+            configured: true,
+            logs: vec![LogRotation {
+                path: "/var/log/none.log".into(),
+                bytes: 200 << 20,
+                growing: false,
+                protected: false,
+                writer: None,
+                rule: None,
+                copytruncate: false,
+                issues: vec![Issue::NoRule],
+            }],
+            uncompressed: vec![crate::compress::Candidate {
+                path: rot.clone(),
+                bytes: m.len(),
+                disk: m.blocks() * 512,
+                mtime: m.mtime(),
+                dev: m.dev(),
+                ino: m.ino(),
+            }],
+            ..Report::default()
+        });
+        assert_eq!(
+            views::rotation_mark(&app, &app.data.logs[0]),
+            "uncompressed"
+        );
+        assert_eq!(views::rotation_mark(&app, &app.data.logs[1]), "no rule");
+        app.tab = LOGS;
+        // Open every group: the markers show in the rotated column.
+        for i in (0..2).rev() {
+            app.sel[LOGS] = i;
+            press(&mut app, KeyCode::Enter);
+        }
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = screen(&term);
+        assert!(
+            text.contains("no rule") && text.contains("uncompressed"),
+            "{text}"
+        );
+        // z on the picks: only the rotated copy is compressed.
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.v.log_picks.len(), 2);
+        press(&mut app, KeyCode::Char('z'));
+        let Overlay::ApplyFixes { items, risky, .. } = &app.overlay else {
+            panic!("no confirmation: {}", app.message);
+        };
+        assert!(!risky);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            &items[0].action,
+            Action::Log(crate::logops::LogOp::Compress { file }) if file.path == rot
+        ));
+        assert_eq!(crate::fix::assess(items[0].clone()).safety, Safety::Safe);
+        press(&mut app, KeyCode::Esc);
+        // Nothing to compress: a message, no dialog.
+        press(&mut app, KeyCode::Char('c'));
+        app.data.logs.remove(0);
+        app.sel[LOGS] = 0;
+        press(&mut app, KeyCode::Char('z'));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(!app.message.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

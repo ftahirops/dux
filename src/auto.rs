@@ -29,6 +29,8 @@ pub struct Policy {
     pub stop_pct: f64,
     pub folders: Vec<String>,
     pub rotated_logs: bool,
+    /// gzip rotated logs that logrotate left uncompressed.
+    pub compress_logs: bool,
     pub journal: bool,
     pub truncate_logs: bool,
     pub build_caches: bool,
@@ -46,6 +48,7 @@ impl Default for Policy {
             stop_pct: 0.0,
             folders: Vec::new(),
             rotated_logs: false,
+            compress_logs: false,
             journal: false,
             truncate_logs: false,
             build_caches: false,
@@ -59,6 +62,7 @@ impl Default for Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Journal,
+    CompressLogs,
     RotatedLogs,
     TruncateLogs,
     BuildCaches,
@@ -70,6 +74,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Journal => "shrink the journal",
+            Kind::CompressLogs => "compress rotated logs",
             Kind::RotatedLogs => "remove rotated logs",
             Kind::TruncateLogs => "truncate big active logs",
             Kind::BuildCaches => "remove project build output",
@@ -112,6 +117,7 @@ impl Policy {
             })
             .unwrap_or_default();
         p.rotated_logs = yes("DUX_AUTO_ROTATED_LOGS");
+        p.compress_logs = yes("DUX_AUTO_COMPRESS_LOGS");
         p.journal = yes("DUX_AUTO_JOURNAL");
         p.truncate_logs = yes("DUX_AUTO_TRUNCATE_LOGS");
         p.build_caches = yes("DUX_AUTO_BUILD_CACHES");
@@ -139,7 +145,8 @@ impl Policy {
             );
         }
         if p.enabled {
-            let any_file_action = p.rotated_logs || p.journal || p.truncate_logs || p.build_caches;
+            let any_file_action =
+                p.rotated_logs || p.compress_logs || p.journal || p.truncate_logs || p.build_caches;
             anyhow::ensure!(
                 any_file_action || p.docker_images || p.docker_volumes,
                 "DUX_AUTO is on but no action is approved (DUX_AUTO_ROTATED_LOGS, DUX_AUTO_JOURNAL, ...)"
@@ -155,6 +162,7 @@ impl Policy {
     pub fn allows(&self, k: Kind) -> bool {
         match k {
             Kind::Journal => self.journal,
+            Kind::CompressLogs => self.compress_logs,
             Kind::RotatedLogs => self.rotated_logs,
             Kind::TruncateLogs => self.truncate_logs,
             Kind::BuildCaches => self.build_caches,
@@ -190,6 +198,10 @@ pub fn kind_of(item: &Item) -> Option<Kind> {
             cleanup::rotated_base(&name).map(|_| Kind::RotatedLogs)
         }
         (P::ProjectBuildOutput, Action::RemoveTree { .. }) => Some(Kind::BuildCaches),
+        (P::CompressRotated, Action::Log(crate::logops::LogOp::Compress { file })) => {
+            let name = file.path.file_name()?.to_string_lossy().into_owned();
+            crate::compress::rotated_uncompressed(&name).map(|_| Kind::CompressLogs)
+        }
         (P::DockerImages, Action::Run { program, args }) => {
             let name = Path::new(program)
                 .file_name()?
@@ -412,6 +424,27 @@ pub fn candidates(p: &Policy, mount: &str, used_pct: f64) -> (Vec<Item>, Vec<Ite
         }
         items.extend(cleanup::log_items(&o, Path::new(f), None, &open));
     }
+    // Rotated logs to compress, in every approved folder. A copy that is
+    // about to be removed anyway is not compressed first.
+    if p.compress_logs {
+        let removed: std::collections::HashSet<PathBuf> = items
+            .iter()
+            .filter_map(|i| match &i.action {
+                Action::Remove { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let now = crate::util::now_secs();
+        for f in &p.folders {
+            items.extend(
+                crate::compress::plan_dir(Path::new(f), &open, now)
+                    .into_iter()
+                    .filter(|i| {
+                        !cleanup::targets(i).is_some_and(|t| t.iter().any(|x| removed.contains(x)))
+                    }),
+            );
+        }
+    }
     if p.docker_images {
         items.push(Item {
             level: 3,
@@ -453,8 +486,10 @@ pub fn candidates(p: &Policy, mount: &str, used_pct: f64) -> (Vec<Item>, Vec<Ite
     });
     let order = |i: &Item| match kind_of(i) {
         Some(Kind::Journal) => 0,
-        Some(Kind::RotatedLogs) => 1,
-        Some(Kind::TruncateLogs) => 2,
+        // Compressing comes before deleting rotated logs.
+        Some(Kind::CompressLogs) => 1,
+        Some(Kind::RotatedLogs) => 2,
+        Some(Kind::TruncateLogs) => 3,
         Some(Kind::DockerImages) => 4,
         Some(Kind::DockerVolumes) => 5,
         _ => 9,
@@ -715,6 +750,7 @@ fn item_paths(i: &Item) -> Vec<PathBuf> {
         | Action::RemoveDuplicate { path, .. } => vec![path.clone()],
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
         Action::Run { .. } => Vec::new(),
+        Action::Log(op) => vec![op.path().to_path_buf()],
     }
 }
 
@@ -1094,6 +1130,142 @@ mod tests {
             permitted(&pj, &vol).is_err(),
             "volumes need their own approval"
         );
+    }
+
+    fn compress_item(path: &str, provenance: crate::cleanup::Provenance) -> Item {
+        Item {
+            level: 2,
+            what: "c".into(),
+            action: Action::Log(crate::logops::LogOp::Compress {
+                file: crate::cleanup::PlannedFile {
+                    path: path.into(),
+                    dev: 1,
+                    ino: 1,
+                    mtime: 0,
+                    size: 1,
+                    single_link: true,
+                },
+            }),
+            frees: 1,
+            provenance,
+        }
+    }
+
+    #[test]
+    fn compressing_rotated_logs_is_its_own_approval_off_by_default() {
+        use crate::cleanup::Provenance as P;
+        assert!(!Policy::default().compress_logs, "AUTO-1: off by default");
+        let only = |k: &str| match k {
+            "DUX_AUTO" | "DUX_AUTO_COMPRESS_LOGS" => Some("true".to_string()),
+            "DUX_AUTO_FOLDERS" => Some("/srv/app/logs".to_string()),
+            _ => None,
+        };
+        let p = Policy::from_raw(&only).unwrap();
+        assert!(p.compress_logs && !p.rotated_logs);
+        let no_folder = |k: &str| match k {
+            "DUX_AUTO" | "DUX_AUTO_COMPRESS_LOGS" => Some("true".to_string()),
+            _ => None,
+        };
+        assert!(Policy::from_raw(&no_folder).is_err(), "needs folders");
+        let it = compress_item("/srv/app/logs/a.log.1", P::CompressRotated);
+        assert_eq!(kind_of(&it), Some(Kind::CompressLogs));
+        assert_eq!(permitted(&p, &it).ok(), Some(Kind::CompressLogs));
+        // Approving removal of rotated logs does not approve compressing.
+        let rot = pol(&["/srv/app/logs"]);
+        assert!(permitted(&rot, &it).is_err());
+        // Outside the folders, unprovenanced, not rotated: never.
+        assert!(permitted(&p, &compress_item("/srv/other/a.log.1", P::CompressRotated)).is_err());
+        assert_eq!(
+            kind_of(&compress_item("/srv/app/logs/a.log.1", P::RotatedLog)),
+            None
+        );
+        assert_eq!(
+            kind_of(&compress_item("/srv/app/logs/a.log", P::CompressRotated)),
+            None
+        );
+        assert_eq!(
+            kind_of(&compress_item(
+                "/srv/app/logs/a.log.1.gz",
+                P::CompressRotated
+            )),
+            None
+        );
+        // Rules are never written or removed automatically.
+        let rule = Item {
+            level: 2,
+            what: "r".into(),
+            action: Action::Log(crate::logops::LogOp::WriteRule {
+                path: "/etc/logrotate.d/dux-a".into(),
+                content: String::new(),
+            }),
+            frees: 0,
+            provenance: P::LogrotateRule,
+        };
+        assert_eq!(kind_of(&rule), None);
+        assert_eq!(
+            kind_of(&crate::logrotate::remove_item(Path::new(
+                "/etc/logrotate.d/dux-a"
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn rotated_logs_are_compressed_before_old_ones_are_removed() {
+        let d = std::env::temp_dir().join(format!("dux-auto-gz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let logs = d.join("app/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let now = crate::util::now_secs();
+        for n in 1..=5i64 {
+            let f = logs.join(format!("api.log.{n}"));
+            std::fs::write(&f, b"GET /x 200\n".repeat(200_000)).unwrap();
+            let t = now - (n + 1) * 86_400;
+            let c = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
+            let ts = [libc::timespec {
+                tv_sec: t as libc::time_t,
+                tv_nsec: 0,
+            }; 2];
+            // SAFETY: a valid path and an array of two timespecs.
+            assert_eq!(
+                unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) },
+                0
+            );
+        }
+        let mut p = Policy {
+            enabled: true,
+            folders: vec![d.join("app").to_string_lossy().into_owned()],
+            rotated_logs: true,
+            compress_logs: true,
+            ..Policy::default()
+        };
+        let state = d.join("state");
+        let applied = std::cell::RefCell::new(Vec::<String>::new());
+        let mut apply = |i: &Item| -> Result<()> {
+            applied.borrow_mut().push(format!("{:?}", i.action));
+            Ok(())
+        };
+        let mut used = || Some((95.0, 100));
+        run(&p, d.to_str().unwrap(), &state, now, &mut apply, &mut used);
+        let a = applied.borrow().clone();
+        let first_remove = a.iter().position(|x| x.starts_with("Remove {")).unwrap();
+        let last_gz = a.iter().rposition(|x| x.contains("Compress")).unwrap();
+        assert!(last_gz < first_remove, "compress first: {a:#?}");
+        assert_eq!(
+            a.iter().filter(|x| x.contains("Compress")).count(),
+            3,
+            "the 3 kept: {a:#?}"
+        );
+        assert!(a
+            .iter()
+            .filter(|x| x.contains("Compress"))
+            .all(|x| !x.contains("api.log.4") && !x.contains("api.log.5")));
+        // Not approved: nothing is compressed.
+        p.compress_logs = false;
+        applied.borrow_mut().clear();
+        run(&p, d.to_str().unwrap(), &state, now, &mut apply, &mut used);
+        assert!(!applied.borrow().iter().any(|x| x.contains("Compress")));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

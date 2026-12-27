@@ -311,6 +311,12 @@ pub fn run(a: &mut dyn Ask, path: &Path, never_touch: &Path) -> Result<()> {
         d.ask(
             a,
             "auto",
+            "compress_logs",
+            "gzip old rotated copies logrotate left uncompressed (done before removing any)",
+        );
+        d.ask(
+            a,
+            "auto",
             "rotated_logs",
             "Remove rotated log copies (newest 3 kept)",
         );

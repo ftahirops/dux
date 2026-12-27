@@ -213,6 +213,7 @@ pub fn assess(item: Item) -> Suggestion {
             crate::dupes::Removal::File { .. } => (Safety::Risky, "Deletes one copy of a file that has an identical copy elsewhere; just before, the copy that stays is read again and must still have the same content. Programs that use this path lose it.", "Copy the file that stays back to this path."),
             crate::dupes::Removal::Tag { .. } => (Safety::Risky, "Removes one tag of a Docker image that keeps other tags; the image itself stays. Anything that pulls or runs this name must use another tag.", "docker tag <image> <repo:tag> adds it back."),
         },
+        Action::Log(op) => op.rating(),
     };
     Suggestion {
         safety,
@@ -326,6 +327,7 @@ pub fn target_path(s: &Suggestion) -> Option<String> {
             Some(common.to_string_lossy().into_owned())
         }
         Action::Run { .. } => None,
+        Action::Log(op) => Some(op.path().to_string_lossy().into_owned()),
     }
 }
 
@@ -400,7 +402,10 @@ pub fn offer(title: &str, mut s: Vec<Suggestion>, args: &FixArgs) -> anyhow::Res
     let mut small = (0usize, 0u64);
     if !args.details {
         s.retain(|x| {
-            let keep = x.frees >= SMALL || x.title.starts_with("[never touch]");
+            // Rotation findings free nothing now but are listed anyway.
+            let keep = x.frees >= SMALL
+                || x.title.starts_with("[never touch]")
+                || x.category == Some(crate::logrotate::CATEGORY);
             if !keep {
                 small.0 += 1;
                 small.1 += x.frees;
@@ -504,6 +509,16 @@ pub fn offer(title: &str, mut s: Vec<Suggestion>, args: &FixArgs) -> anyhow::Res
         if x.item.is_none() {
             if let Some(m) = &x.manual {
                 println!("                          by hand: {m}");
+            }
+        }
+        // A rule dux would write is shown in full before anything is applied.
+        if let Some(p) = x
+            .item
+            .as_ref()
+            .and_then(|i| crate::logops::preview(&i.action))
+        {
+            for l in p.lines() {
+                println!("                          | {l}");
             }
         }
     }
@@ -713,6 +728,7 @@ pub fn group(x: &Suggestion) -> &'static str {
         Action::RemoveFiles { .. } => "Tool caches",
         Action::RemovePicked { .. } => "Disk usage",
         Action::RemoveDuplicate { .. } => "Duplicates",
+        Action::Log(_) => "Logs",
     }
 }
 

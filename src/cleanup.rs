@@ -92,6 +92,9 @@ pub enum Action {
         path: PathBuf,
         dup: Box<crate::dupes::Removal>,
     },
+    /// Log maintenance: compress a rotated log, write or remove a logrotate
+    /// rule dux wrote (`logops`).
+    Log(crate::logops::LogOp),
 }
 
 /// One file of a selective plan with the identity it was planned with.
@@ -147,6 +150,10 @@ pub enum Provenance {
     DockerVolumes,
     /// Picked by hand in `dux dupes`; never automatic.
     Duplicates,
+    /// A rotated log to compress (`compress`).
+    CompressRotated,
+    /// A logrotate rule dux writes or removes (`logrotate`).
+    LogrotateRule,
     Unprovenanced,
 }
 
@@ -854,6 +861,7 @@ pub fn targets(item: &Item) -> Option<Vec<PathBuf>> {
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
         Action::TailAndTruncate { path, .. } => vec![path.clone(), tail_path(path)],
         Action::Run { program, args } => crate::protect::command_scope(program, args)?,
+        Action::Log(op) => op.targets(),
     })
 }
 
@@ -867,6 +875,7 @@ pub fn allowed(item: &Item) -> Result<()> {
         }
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
         Action::TailAndTruncate { path, .. } => vec![path.clone(), tail_path(path)],
+        Action::Log(op) => op.targets(),
         Action::Run { program, args } => match crate::protect::command_scope(program, args) {
             Some(dirs) => dirs,
             None => {
@@ -1005,6 +1014,7 @@ pub fn check(item: &Item) -> Result<String> {
                 crate::dupes::Removal::Tag { tag, .. } => Ok(format!("would untag {tag}")),
             }
         }
+        Action::Log(op) => op.check(),
         Action::RemovePicked { path, dev, ino } => {
             let dir = check_picked(path, *dev, *ino)?;
             Ok(format!(
@@ -1151,6 +1161,7 @@ pub(crate) fn action_audit_label(a: &Action) -> String {
                 format!("untag({runtime} {tag})")
             }
         },
+        Action::Log(op) => op.label(),
         other => format!("{other:?}"),
     }
 }
@@ -1286,6 +1297,7 @@ fn apply_single(action: &Action) -> Result<()> {
                 crate::dupes::Removal::Tag { .. } => crate::dupes::untag(dup),
             }
         }
+        Action::Log(op) => op.apply(),
     }
 }
 
@@ -2254,6 +2266,7 @@ mod tests {
                 }
                 Action::RemovePicked { path, .. } => format!("picked:{}", path.display()),
                 Action::RemoveDuplicate { path, .. } => format!("dup:{}", path.display()),
+                Action::Log(op) => op.label(),
             })
             .collect();
         kinds.sort();

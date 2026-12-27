@@ -351,7 +351,66 @@ fn logs_report() {
         let o = dux(&args);
         ok(&o);
         assert!(stdout(&o).contains("Logs on"), "{}", stdout(&o));
+        assert!(stdout(&o).contains("Rotation: "), "{}", stdout(&o));
     }
+}
+
+#[test]
+fn logs_rotation_check_lists_rotated_logs_to_compress() {
+    let t = sample_tree();
+    let rotated = t.path().join("logs/app.log.1");
+    let three_days = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&rotated)
+        .unwrap()
+        .set_modified(three_days)
+        .unwrap();
+    let base = ["--fresh", "logs", t.s(), "--min", "1K", "--sample", "0"];
+    let mut args = vec!["--json"];
+    args.extend_from_slice(&base);
+    let o = dux(&args);
+    ok(&o);
+    let v = json(&o);
+    let unc = v["rotation"]["uncompressed"].as_array().expect("rotation");
+    assert!(
+        unc.iter()
+            .any(|c| c["path"].as_str().unwrap().ends_with("/logs/app.log.1")
+                && c["frees_about"].as_u64().unwrap() > 0),
+        "{v}"
+    );
+    assert!(v["rotation"]["logs"].is_array() && v["rotation"]["broken"].is_array());
+    // --details lists it; a dry run checks the compress and changes nothing.
+    let mut args = base.to_vec();
+    args.push("--details");
+    let o = dux(&args);
+    ok(&o);
+    assert!(stdout(&o).contains("uncompressed"), "{}", stdout(&o));
+    let mut args = base.to_vec();
+    args.extend_from_slice(&["--fix", "--dry-run", "--details"]);
+    let o = dux(&args);
+    ok(&o);
+    assert!(stdout(&o).contains("would compress"), "{}", stdout(&o));
+    assert!(rotated.exists() && !t.path().join("logs/app.log.1.gz").exists());
+}
+
+#[test]
+fn remove_rule_refuses_what_dux_did_not_write() {
+    // Nothing named dux-<this> exists: refused before anything is recorded.
+    for name in ["dux-no-such-rule-for-a-test", "../../etc/passwd", "nginx"] {
+        let o = dux(&["logs", "--remove-rule", name]);
+        assert_ne!(code(&o), 0, "{name}: {}", stdout(&o));
+        assert!(
+            stderr(&o).contains("/etc/logrotate.d/dux-"),
+            "{}",
+            stderr(&o)
+        );
+    }
+    // Not with a fix switch.
+    assert_eq!(
+        code(&dux(&["logs", "--remove-rule", "x", "--apply-all"])),
+        2
+    );
 }
 
 #[test]

@@ -666,3 +666,58 @@ fn moves_never_cross_into_another_filesystem() {
     assert!(inner.join(DIR_NAME).join(&id).exists());
     assert!(!outer.base().exists());
 }
+
+#[test]
+fn log_maintenance_and_image_tags_are_never_quarantined_but_file_duplicates_are() {
+    use crate::fix::Safety;
+    let rule = Action::Log(crate::logops::LogOp::WriteRule {
+        path: "/etc/logrotate.d/dux-x".into(),
+        content: String::new(),
+    });
+    let gone = Action::Log(crate::logops::LogOp::RemoveRule {
+        path: "/etc/logrotate.d/dux-x".into(),
+    });
+    for s in [Safety::Safe, Safety::Caution, Safety::Risky] {
+        assert_eq!(disposal(s, &rule), Disposal::Delete);
+        assert_eq!(disposal(s, &gone), Disposal::Delete);
+    }
+    let file = crate::cleanup::PlannedFile {
+        path: "/srv/a/copy.bin".into(),
+        dev: 1,
+        ino: 2,
+        mtime: 3,
+        size: 4,
+        single_link: true,
+    };
+    let dup = Action::RemoveDuplicate {
+        path: "/srv/a/copy.bin".into(),
+        dup: Box::new(crate::dupes::Removal::File {
+            file,
+            keep: "/srv/b/keep.bin".into(),
+            hash: "00".into(),
+        }),
+    };
+    assert_eq!(disposal(Safety::Risky, &dup), Disposal::Quarantine);
+    assert_eq!(
+        disposal(Safety::Safe, &dup),
+        Disposal::Quarantine,
+        "picked by hand"
+    );
+    let item = Item {
+        level: 4,
+        what: "dup".into(),
+        action: dup,
+        frees: 4,
+        provenance: crate::cleanup::Provenance::Duplicates,
+    };
+    assert_eq!(default_rating(&item), Safety::Risky);
+    let tag = Action::RemoveDuplicate {
+        path: "/var/lib/docker".into(),
+        dup: Box::new(crate::dupes::Removal::Tag {
+            runtime: "docker".into(),
+            tag: "app:old".into(),
+            id: "sha256:1".into(),
+        }),
+    };
+    assert_eq!(disposal(Safety::Risky, &tag), Disposal::Delete, "a command");
+}

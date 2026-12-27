@@ -48,7 +48,9 @@ pub enum Disposal {
 /// SAFE items are not.
 pub fn disposal(safety: Safety, action: &Action) -> Disposal {
     match action {
-        Action::Run { .. } | Action::TailAndTruncate { .. } => Disposal::Delete,
+        // Commands, truncation and log maintenance (compress, logrotate
+        // rules: undone with `dux logs --remove-rule`) hold nothing.
+        Action::Run { .. } | Action::TailAndTruncate { .. } | Action::Log(_) => Disposal::Delete,
         // Untagging an image is a command: nothing to hold.
         Action::RemoveDuplicate { dup, .. }
             if matches!(**dup, crate::dupes::Removal::Tag { .. }) =>
@@ -1099,7 +1101,7 @@ fn quarantine_item(item: &Item, rating: Safety) -> Result<String, QErr> {
                 }
             })();
         }
-        Action::Run { .. } | Action::TailAndTruncate { .. } => {
+        Action::Run { .. } | Action::TailAndTruncate { .. } | Action::Log(_) => {
             result = Err(QErr::Unavailable("this action is never quarantined".into()));
         }
     }
