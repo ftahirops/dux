@@ -53,6 +53,12 @@ pub(super) fn edits_of(job: &Job) -> (Vec<Edit>, bool) {
                     out.push(Edit::Removed(f.path.clone(), f.size));
                 }
             }
+            Action::RemoveDuplicate { path, dup } => match &**dup {
+                crate::dupes::Removal::File { .. } => {
+                    out.push(Edit::Removed(path.clone(), item.frees))
+                }
+                crate::dupes::Removal::Tag { .. } => docker = true,
+            },
             Action::TailAndTruncate { path, .. } => {
                 out.push(Edit::Shrunk(path.clone(), item.frees))
             }
@@ -338,6 +344,7 @@ impl App {
     pub(super) fn after_job(&mut self, job: &Job) {
         let (edits, docker) = edits_of(job);
         self.apply_edits(&edits);
+        super::dupes::after_job(self, job);
         if docker {
             self.docker_changed(job);
         }

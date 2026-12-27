@@ -52,6 +52,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod dupes;
 mod layout;
 mod map;
 mod picks;
@@ -93,12 +94,13 @@ const V_GROUPS: usize = 3;
 const V_CLEANUP: usize = 4;
 const V_HISTORY: usize = 5;
 /// The screens of view 4, in order, with the letter that opens each.
-const GROUPS: [(usize, &str, char); 5] = [
+const GROUPS: [(usize, &str, char); 6] = [
     (OVERVIEW, "Overview", 'o'),
     (DOCKER, "Docker", 'd'),
     (PROJECTS, "Projects", 'p'),
     (SERVICES, "Services", 's'),
     (LOGS, "Logs", 'l'),
+    (DUPES, "Duplicates", 'f'),
 ];
 const BROWSE: usize = 0;
 const DISKS: usize = 1;
@@ -111,7 +113,8 @@ const HISTORY: usize = 7;
 const SERVICES: usize = 8;
 const OVERVIEW: usize = 9;
 const MAP: usize = 10;
-const SCREENS: usize = 11;
+const DUPES: usize = 11;
+const SCREENS: usize = 12;
 /// The heading of a list's pick column: a click on that column of a row
 /// picks or unpicks it (`render_list` records the zone).
 const PICK: &str = "✓";
@@ -132,7 +135,7 @@ fn view_of(screen: usize) -> usize {
         BROWSE | DISKS => V_DISK,
         MAP => V_MAP,
         ACTIVITY => V_ACTIVITY,
-        DOCKER | LOGS | PROJECTS | SERVICES | OVERVIEW => V_GROUPS,
+        DOCKER | LOGS | PROJECTS | SERVICES | OVERVIEW | DUPES => V_GROUPS,
         FIXES => V_CLEANUP,
         _ => V_HISTORY,
     }
@@ -252,6 +255,8 @@ struct App {
     cleaners_sel: usize,
     cleaners: Vec<crate::cleaners::preview::InstancePlan>,
     rx_cleaners: Option<Receiver<Vec<crate::cleaners::preview::InstancePlan>>>,
+    /// Usage by group, Duplicates: the background search and the picks.
+    dupes: dupes::State,
 }
 
 impl App {
@@ -304,6 +309,7 @@ impl App {
             cleaners_sel: 0,
             cleaners: Vec::new(),
             rx_cleaners: None,
+            dupes: dupes::State::default(),
         }
     }
 
@@ -419,6 +425,7 @@ impl App {
     }
 
     fn poll(&mut self) {
+        dupes::poll(self);
         if let Some(rx) = &self.rx_cleaners {
             if let Ok(plans) = rx.try_recv() {
                 self.cleaners = plans;
@@ -551,6 +558,7 @@ impl App {
             DISKS => self.data.disks.len(),
             ACTIVITY => self.live.writing.len(),
             SERVICES => self.data.services.len(),
+            DUPES => dupes::rows(self),
             DOCKER | LOGS | PROJECTS | HISTORY | OVERVIEW => views::rows(self, screen),
             _ => cleanup_rows(self).len(),
         }
@@ -911,6 +919,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             },
             SERVICES => draw_services(f, app, body),
             OVERVIEW => views::draw_overview(f, app, body),
+            DUPES => dupes::draw(f, app, body),
             HISTORY => views::draw_history(f, app, body),
             _ => draw_fixes(f, app, body),
         }
@@ -1392,6 +1401,15 @@ fn keybar(app: &App) -> Vec<KeyItem> {
             k("v", "Vacuum journal"),
         ]),
         SERVICES => v.extend([main("Esc", "Overview")]),
+        DUPES => v.extend([
+            main("Enter", "Open"),
+            main("A", "Remove picked"),
+            k("Space", "Pick"),
+            k("w", "All but newest"),
+            k("e", "All but oldest"),
+            k("W", "Every group"),
+            k("c", "Clear"),
+        ]),
         ACTIVITY => v.extend([
             main("f", if app.frozen { "Unfreeze" } else { "Freeze" }),
             k("+/-", "Speed"),
@@ -2828,6 +2846,9 @@ fn go(app: &mut App, screen: usize) {
     if view_of(screen) == V_GROUPS {
         app.group = screen;
     }
+    if screen == DUPES {
+        dupes::ensure_started(app);
+    }
 }
 
 fn switch_view(app: &mut App, v: usize) {
@@ -2878,7 +2899,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         BROWSE => "Disk usage: Enter/→ open a folder · ←/Backspace/Esc up · Space pick a file or folder ([x]; a click on [ ] too) · a pick this page · c clear · x delete what is picked (RISKY: lists everything, type delete) · d choose a disk · i info · n never-touch on/off · u update this folder's sizes",
         MAP => "Disk map: each block is a file or folder, its area its size · arrows or h j k l move between blocks · Enter or a click opens a folder (a file shows its details) · Esc/Backspace, a click beside the blocks or on the path goes up · Space pick (right click too) · a pick all blocks · c clear · x delete picked (typed) · d disk · i info · u update sizes · the box under the map shows what the block holds",
         DISKS => "Choose a disk: Enter browses it · Esc or d back",
-        OVERVIEW => "Usage by group: a card per group · Enter or a letter opens one: d Docker · p Projects · s Services · l Logs · g next · ←→↑↓ move",
+        OVERVIEW => "Usage by group: a card per group · Enter or a letter opens one: d Docker · p Projects · s Services · l Logs · f Duplicates · g next · ←→↑↓ move",
         DOCKER if app.v.ddetail.is_some() => "Docker detail: t truncate log · x remove · Esc back",
         DOCKER if app.v.dsub == views::D_IMAGES => {
             "Docker Images: u remove ALL unused (asks) · Space pick/unpick an image · a pick all unused · c clear picks · A apply picked (asks) · x remove one · Enter details · ←→ pages · Esc overview"
@@ -2889,6 +2910,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         PROJECTS if app.project_open.is_some() => "Project page: x mark remove · u keep · Space toggle · a all · n never-touch on/off · A or Enter apply (asks) · Esc back",
         PROJECTS => "Projects: rows marked folder hold several projects; Enter opens a folder or a project page · Space picks a project (or every project in a folder) · a pick all · c clear · A clean build output of the picked (asks first) · items under 1 MiB are folded · Esc overview",
         SERVICES => "Services: disk use of each running service (data folders and logs) · Esc overview",
+        DUPES => "Duplicates: files of 1 MiB or more with the same content (hard links count once), biggest waste first; for / also Docker volumes and container layers (by name, always kept) and images under several tags · Enter opens a group · Space picks a copy (on a group: all but the newest) · w / e all but the newest / oldest in this group · W / E in every group · c clear · A removes the picked (RISKY: asks, D); one copy always stays and is read again first · kept copies (package files, system folders, never-touch, open files, Docker) cannot be picked · R searches again · Esc overview",
         FIXES => "Cleanup: categories folded with totals · Enter opens one · Space picks an item, a category or its smaller items · s all SAFE · a all but RISKY · c clear · n never-touch on/off · A apply (asks first; RISKY needs D) · e cleaner explanations (read-only)",
         HISTORY => "History: every action dux took, newest first",
         _ => "Activity: disk I/O now and who is writing · f freeze · +/- refresh speed (default 5 s; [ui] refresh in dux.toml)",
@@ -2955,6 +2977,7 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         KeyCode::Char('R') => {
             app.message = "Rescanning everything in the background; all views keep working.".into();
             app.reload_opts(true);
+            dupes::restart(app);
             return false;
         }
         KeyCode::Char('F') => {
@@ -2990,6 +3013,9 @@ fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
         return false;
     }
     if app.tab == MAP && map::key(app, code) {
+        return false;
+    }
+    if app.tab == DUPES && dupes::key(app, code) {
         return false;
     }
     if picks::on_disk(app.tab) && disk_key(app, code) {
@@ -3354,6 +3380,10 @@ fn mouse(app: &mut App, m: crossterm::event::MouseEvent) -> bool {
                     List::Screen(BROWSE) => app.toggle_disk_pick(i),
                     List::Screen(LOGS | DOCKER) => {
                         views::key(app, KeyCode::Char(' '));
+                        *list_sel(app, list) = i;
+                    }
+                    List::Screen(DUPES) => {
+                        dupes::key(app, KeyCode::Char(' '));
                         *list_sel(app, list) = i;
                     }
                     _ => {}
@@ -3879,7 +3909,8 @@ mod tests {
             (220u16, 60u16, 3usize),
             (120, 40, 2),
             (80, 40, 1),
-            (80, 24, 1),
+            // Five cards do not fit one column in 24 rows: two a row.
+            (80, 24, 2),
             (60, 15, 2),
         ] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -3891,11 +3922,17 @@ mod tests {
                 .filter(|(_, h)| matches!(h, Hit::Card(_)))
                 .map(|(r, _)| *r)
                 .collect();
-            assert_eq!(cards.len(), 4, "{w}x{h}: a card per group");
+            assert_eq!(cards.len(), 5, "{w}x{h}: a card per group");
             let per_row = cards.iter().filter(|r| r.y == cards[0].y).count();
             assert_eq!(per_row, cols, "{w}x{h}: cards a row");
             let text = screen(&term);
-            for g in ["d Docker", "p Projects", "s Services", "l Logs"] {
+            for g in [
+                "d Docker",
+                "p Projects",
+                "s Services",
+                "l Logs",
+                "f Duplicates",
+            ] {
                 assert!(text.contains(g), "{w}x{h}: {g} card: {text}");
             }
             if h >= 40 {

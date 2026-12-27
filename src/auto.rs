@@ -711,7 +711,8 @@ fn item_paths(i: &Item) -> Vec<PathBuf> {
         Action::Remove { path }
         | Action::TailAndTruncate { path, .. }
         | Action::RemoveTree { path }
-        | Action::RemovePicked { path, .. } => vec![path.clone()],
+        | Action::RemovePicked { path, .. }
+        | Action::RemoveDuplicate { path, .. } => vec![path.clone()],
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
         Action::Run { .. } => Vec::new(),
     }

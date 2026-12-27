@@ -140,6 +140,8 @@ pub struct WalkOptions {
     pub max_found: usize,
     /// Incremented once per entry, for progress display.
     pub progress: Option<std::sync::Arc<AtomicU64>>,
+    /// Full paths of folders not to enter (counted as skipped, like mounts).
+    pub skip_dirs: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -412,7 +414,7 @@ fn walk_dir(
                 child_path.push(b'/');
             }
             child_path.extend_from_slice(ename.to_bytes());
-            if ctx.mount_points.contains(&child_path) {
+            if ctx.mount_points.contains(&child_path) || ctx.opts.skip_dirs.contains(&child_path) {
                 node.skipped_mounts += 1;
                 continue;
             }
@@ -1089,6 +1091,7 @@ mod tests {
             })),
             max_found: 10,
             progress: Some(std::sync::Arc::new(AtomicU64::new(0))),
+            ..Default::default()
         };
         let (t, found) = walk_with(d.to_str().unwrap(), 2, opts).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
