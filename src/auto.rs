@@ -728,14 +728,25 @@ pub fn run_live(cfg: &NotifyConfig, p: &Policy, host: &str, mount: &str, state_d
             .ok()
             .map(|u| (u.used_pct(), u.used))
     };
-    let o = run(
+    // The quarantine of this disk goes first, oldest entries first: it is
+    // what dux itself put there (CAUTION and RISKY items kept for undo).
+    let purged = crate::quarantine::purge_for_space(mount, p.start_pct, &mut used);
+    // Actions follow the quarantine rule (build output is quarantined);
+    // when that is impossible they delete as before, logged.
+    let mut o = run(
         p,
         mount,
         state_dir,
         crate::util::now_secs(),
-        &mut cleanup::apply,
+        &mut crate::quarantine::apply_auto,
         &mut used,
     );
+    if !purged.is_empty() {
+        o.freed += purged.iter().map(|(_, b)| b).sum::<u64>();
+        let mut done = purged;
+        done.append(&mut o.done);
+        o.done = done;
+    }
     for a in alerts(host, mount, &o) {
         crate::notify::send(cfg, &a, false, crate::util::now_secs());
     }
@@ -767,6 +778,18 @@ pub fn dropin_text(p: &Policy) -> String {
     for d in &dirs {
         // "-": a folder that does not exist (yet) never stops the service.
         t.push_str(&format!("ReadWritePaths=-{d}\n"));
+    }
+    // The quarantine of each approved folder's disk: build output removed
+    // automatically is kept there (dux undo), and expires from there.
+    let mut q: Vec<String> = Vec::new();
+    for d in &dirs {
+        if let Some(b) = crate::quarantine::base_for(Path::new(d)) {
+            let b = b.to_string_lossy().into_owned();
+            if !q.contains(&b) {
+                t.push_str(&format!("ReadWritePaths=-{b}\n"));
+                q.push(b);
+            }
+        }
     }
     if homes {
         t.push_str("ProtectHome=no\n");

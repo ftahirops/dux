@@ -452,6 +452,12 @@ fn gather_on_this_thread(
             .iter()
             .any(|p| crate::catalog::never(p))
     });
+    // Nothing inside the dux quarantine: only `dux undo --purge` empties it.
+    fixes.retain(|x| {
+        !crate::fix::target_paths(x)
+            .iter()
+            .any(|p| crate::quarantine::inside(std::path::Path::new(p)))
+    });
     // Never-touch fixes stay listed (marked by the views), so protecting
     // one can be undone where it was done.
     // T17: reviewed opt-in legacy migration (never emits both old and new for

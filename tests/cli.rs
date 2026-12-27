@@ -548,3 +548,41 @@ fn web_never_echoes_or_stores_a_supplied_token() {
     let after = std::fs::metadata(&stored).and_then(|m| m.modified()).ok();
     assert_eq!(before, after, "{} untouched", stored.display());
 }
+
+#[test]
+fn undo_lists_read_only_and_checks_its_arguments() {
+    // Listing only reads: JSON with every entry (possibly none).
+    let o = dux(&["--json", "undo"]);
+    ok(&o);
+    let v = json(&o);
+    assert_eq!(v["schema"], "dux.undo/1");
+    assert!(v["entries"].is_array());
+    assert!(v["kept_days"].as_u64().is_some_and(|d| d >= 1));
+    let o = dux(&["undo"]);
+    ok(&o);
+    // --all and --older-than only go with --purge; --all takes no ID.
+    for args in [
+        &["undo", "--all"][..],
+        &["undo", "--older-than", "3"],
+        &["undo", "--purge", "--all", "20000101-000000-0000"],
+        &["undo", "--purge", "--older-than", "x"],
+    ] {
+        let o = dux(args);
+        assert_eq!(code(&o), 2, "{args:?}: {}", stderr(&o));
+    }
+    // --purge without a target is refused, changing nothing.
+    let o = dux(&["undo", "--purge"]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).contains("--older-than"), "{}", stderr(&o));
+    // An id that is not there: an error (3 when not root: refused first).
+    let o = dux(&["undo", "19700101-000000-0000"]);
+    assert!(matches!(code(&o), 1 | 3), "{}", stderr(&o));
+    let o = dux(&["undo", "--purge", "19700101-000000-0000"]);
+    assert!(matches!(code(&o), 1 | 3), "{}", stderr(&o));
+    // Delete-now is offered wherever fixes are applied.
+    for cmd in [&["fix", "--help"][..], &["cleaners", "apply", "--help"]] {
+        let o = dux(cmd);
+        ok(&o);
+        assert!(stdout(&o).contains("--no-quarantine"), "{cmd:?}");
+    }
+}

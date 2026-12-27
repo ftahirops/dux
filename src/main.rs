@@ -18,6 +18,7 @@ mod probes;
 mod protect;
 #[cfg(test)]
 mod qa;
+mod quarantine;
 mod rescan;
 mod sentinel;
 mod setup;
@@ -341,6 +342,26 @@ enum Cmd {
         #[arg(long)]
         print_example: bool,
     },
+    /// What dux moved to quarantine: list, restore (ID) or purge
+    ///
+    /// CAUTION and RISKY deletes, and files and folders picked by hand in
+    /// the TUI, are moved to <mountpoint>/.dux-quarantine and kept 7 days
+    /// ([quarantine] days). `dux undo` lists them, `dux undo ID` puts one
+    /// back (never over an existing path), and `dux undo --purge ID`,
+    /// `--purge --all` or `--purge --older-than DAYS` deletes for good.
+    Undo {
+        /// The entry to restore (or, with --purge, to delete)
+        id: Option<String>,
+        /// Delete quarantined entries for good: an ID, --all or --older-than
+        #[arg(long)]
+        purge: bool,
+        /// With --purge: every entry
+        #[arg(long, requires = "purge", conflicts_with_all = ["id", "older_than"])]
+        all: bool,
+        /// With --purge: entries older than this many days
+        #[arg(long, value_name = "DAYS", requires = "purge", conflicts_with = "id")]
+        older_than: Option<u64>,
+    },
     /// List, validate or apply new cleaner registry plans (read-only by default)
     Cleaners {
         #[command(subcommand)]
@@ -452,6 +473,10 @@ enum CleanersOp {
         /// Prompt on an interactive terminal to type the exact target path
         #[arg(long, conflicts_with_all = ["yes", "confirm"])]
         interactive: bool,
+        /// Delete at once instead of moving CAUTION and RISKY files to the
+        /// quarantine (frees space now; no undo)
+        #[arg(long)]
+        no_quarantine: bool,
     },
 }
 
@@ -669,6 +694,7 @@ fn run_cleaners(op: CleanersOp, json: bool) -> Result<()> {
             yes,
             confirm,
             interactive,
+            no_quarantine,
         } => {
             let snap = cleaners::registry::collect_snapshot();
             let p = cleaners::registry::select_single_instance(
@@ -739,7 +765,33 @@ fn run_cleaners(op: CleanersOp, json: bool) -> Result<()> {
             let mut collect_fresh = || cleaners::registry::collect_snapshot().plans;
             let mut collect_proc =
                 || cleaners::activity::ProcessTable::collect(std::path::Path::new("/proc"));
-            let mut apply_one = |it: &cleanup::Item| cleanup::apply(it);
+            // CAUTION and RISKY plans go to the quarantine (dux undo).
+            let rating = match p.safety {
+                cleaners::schema::RuleSafety::Safe => fix::Safety::Safe,
+                cleaners::schema::RuleSafety::Caution => fix::Safety::Caution,
+                cleaners::schema::RuleSafety::Risky => fix::Safety::Risky,
+            };
+            if !no_quarantine && rating != fix::Safety::Safe {
+                if let Some(w) = quarantine::critical_warning(&p.target, "--no-quarantine") {
+                    eprintln!("warning: {w}");
+                }
+            }
+            let mut warn = |m: &str| eprintln!("{m}");
+            let mut apply_one = |it: &cleanup::Item| {
+                quarantine::apply(
+                    it,
+                    &mut quarantine::Opts {
+                        rating,
+                        no_quarantine,
+                        fallback: quarantine::Fallback::Warn(&mut warn),
+                    },
+                )
+                .map(|d| {
+                    if let quarantine::Done::Quarantined(id) = d {
+                        eprintln!("moved to quarantine {id} (dux undo {id} restores)");
+                    }
+                })
+            };
             // `plan` is the confirmed preview: the package set apt would
             // remove now must be a non-empty subset of the one shown (same
             // names and versions), never broader or replaced.
@@ -922,6 +974,14 @@ fn real_main() -> Result<()> {
                 c.dim, st.entries, st.seconds, c.reset
             );
             let head = |t: &str| println!("\n {}{}{t}{}", c.bold, c.cyan, c.reset);
+            // What dux moved to quarantine, per disk: freed only when purged.
+            let ql = quarantine::doctor_lines(util::now_secs());
+            if !ql.is_empty() {
+                head("QUARANTINE: freed only when purged (dux undo)");
+                for l in &ql {
+                    println!("   {l}");
+                }
+            }
             // Inodes only when they are a problem.
             if let Some(ip) = fs.inode_pct().filter(|x| *x >= 85.0) {
                 head(&format!(
@@ -1609,6 +1669,14 @@ fn real_main() -> Result<()> {
         }
         Some(Cmd::Cleaners { op }) => {
             run_cleaners(op, json)?;
+        }
+        Some(Cmd::Undo {
+            id,
+            purge,
+            all,
+            older_than,
+        }) => {
+            quarantine::cli(id, purge, all, older_than, json)?;
         }
         Some(Cmd::Fix {
             mut fixes,

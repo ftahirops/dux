@@ -76,6 +76,8 @@ pub struct State {
     inside: BTreeMap<String, Result<Vec<(String, u64)>, String>>,
     pub(super) history: Vec<HistoryRow>,
     pub(super) history_at: Option<Instant>,
+    /// Ids now in quarantine (History restores these with u).
+    pub(super) q_ids: BTreeSet<String>,
 }
 
 // ------------------------------------------------------------ the runner ---
@@ -93,7 +95,9 @@ pub struct Job {
     pub title: String,
     pub items: Vec<Item>,
     pub steps: Vec<Step>,
-    rx: Receiver<(usize, Step)>,
+    /// The quarantine id of each step that was moved there (dux undo).
+    pub quarantined: Vec<Option<String>>,
+    rx: Receiver<(usize, Step, Option<String>)>,
     started: Instant,
     finished: Option<Instant>,
 }
@@ -158,7 +162,24 @@ fn avail(fs: &str) -> u64 {
 
 impl Job {
     /// `docker_root` is Docker's data root, where Docker actions free space.
+    #[cfg(test)]
     pub fn start(title: String, items: Vec<Item>, docker_root: Option<String>) -> Job {
+        let plans = items
+            .iter()
+            .map(|i| (crate::quarantine::default_rating(i), false))
+            .collect();
+        Job::start_with(title, items, docker_root, plans)
+    }
+
+    /// As `start`, with each item's rating and whether to delete it now
+    /// instead of quarantining it (`p` in the confirmation). An item that
+    /// cannot be quarantined is not deleted: its step says why.
+    pub fn start_with(
+        title: String,
+        items: Vec<Item>,
+        docker_root: Option<String>,
+        plans: Vec<(Safety, bool)>,
+    ) -> Job {
         let (tx, rx) = channel();
         let work = items.clone();
         let t = title.clone();
@@ -167,12 +188,25 @@ impl Job {
             let (mut ok, mut failed) = (0u64, 0u64);
             let mut first_avail: BTreeMap<String, u64> = BTreeMap::new();
             for (i, item) in work.iter().enumerate() {
-                let _ = tx.send((i, Step::Running));
+                let _ = tx.send((i, Step::Running, None));
                 let fs = fs_of(item, docker_root.as_deref());
                 let before = avail(&fs);
                 first_avail.entry(fs.clone()).or_insert(before);
-                let step = match crate::cleanup::apply(item) {
-                    Ok(()) => {
+                let (rating, now) = plans
+                    .get(i)
+                    .copied()
+                    .unwrap_or((crate::quarantine::default_rating(item), false));
+                let mut o = crate::quarantine::Opts {
+                    rating,
+                    no_quarantine: now,
+                    fallback: crate::quarantine::Fallback::Refuse,
+                };
+                let mut qid = None;
+                let step = match crate::quarantine::apply(item, &mut o) {
+                    Ok(d) => {
+                        if let crate::quarantine::Done::Quarantined(id) = d {
+                            qid = Some(id);
+                        }
                         // Immediate per-step update: finish as soon as the command
                         // returns (no settle sleep per item).
                         let got = avail(&fs) as i64 - before as i64;
@@ -184,7 +218,7 @@ impl Job {
                         Step::Failed(format!("{e:#}"))
                     }
                 };
-                let _ = tx.send((i, step));
+                let _ = tx.send((i, step, qid));
             }
             // One bounded settle for the whole job's measured-freed audit entry.
             let mut measured_total = 0i64;
@@ -205,6 +239,7 @@ impl Job {
         Job {
             title,
             steps: vec![Step::Pending; items.len()],
+            quarantined: vec![None; items.len()],
             items,
             rx,
             started: Instant::now(),
@@ -218,6 +253,7 @@ impl Job {
         let (_tx, rx) = channel();
         Job {
             title: "test".into(),
+            quarantined: vec![None; items.len()],
             items,
             steps,
             rx,
@@ -227,9 +263,12 @@ impl Job {
     }
 
     pub fn poll(&mut self) {
-        while let Ok((i, s)) = self.rx.try_recv() {
+        while let Ok((i, s, q)) = self.rx.try_recv() {
             if let Some(slot) = self.steps.get_mut(i) {
                 *slot = s;
+            }
+            if let (Some(slot), Some(q)) = (self.quarantined.get_mut(i), q) {
+                *slot = Some(q);
             }
         }
         if self.finished.is_none()
@@ -350,6 +389,14 @@ pub(super) fn draw_job(f: &mut Frame, app: &App, area: Rect) {
             let (mark, note, style) = match &job.steps[i] {
                 Step::Pending => ("  ", String::new(), t().muted()),
                 Step::Running => ("..", "running".into(), t().accent()),
+                Step::Done(_) if job.quarantined.get(i).is_some_and(|q| q.is_some()) => (
+                    "OK",
+                    format!(
+                        "quarantined {} (u in History restores)",
+                        job.quarantined[i].clone().unwrap_or_default()
+                    ),
+                    t().ok(),
+                ),
                 Step::Done(b) => ("OK", format!("freed {}", human((*b).max(0))), t().ok()),
                 Step::Failed(e) => ("!!", e.clone(), t().crit()),
             };
@@ -2962,6 +3009,8 @@ pub(crate) struct HistoryRow {
     pub what: String,
     pub bytes: i64,
     pub note: String,
+    /// The quarantine entry the action was moved to (dux undo).
+    pub qid: Option<String>,
 }
 
 pub(crate) fn load_history() -> Vec<HistoryRow> {
@@ -2988,6 +3037,7 @@ pub(crate) fn load_history() -> Vec<HistoryRow> {
                     ),
                     bytes: x["freed_measured"].as_i64().unwrap_or(0),
                     note: format!("measured · {:.1}s", x["seconds"].as_f64().unwrap_or(0.0)),
+                    qid: None,
                 }
             } else {
                 HistoryRow {
@@ -2996,6 +3046,14 @@ pub(crate) fn load_history() -> Vec<HistoryRow> {
                     what: x["what"].as_str().unwrap_or("").to_string(),
                     bytes: x["frees"].as_i64().unwrap_or(0),
                     note: x["error"].as_str().unwrap_or("").to_string(),
+                    // A delete moved to quarantine (not a restore or purge).
+                    qid: x["quarantine"]
+                        .as_str()
+                        .filter(|_| {
+                            x["phase"] == "result"
+                                && !matches!(x["action"].as_str(), Some("restore" | "purge"))
+                        })
+                        .map(String::from),
                 }
             }
         })
@@ -3004,9 +3062,24 @@ pub(crate) fn load_history() -> Vec<HistoryRow> {
     v
 }
 
+/// A History row's note: in quarantine (u restores), or what was recorded.
+fn history_note(app: &App, h: &HistoryRow) -> String {
+    match &h.qid {
+        Some(id) if app.v.q_ids.contains(id) => {
+            format!("in quarantine {id} · u restores")
+        }
+        Some(id) => format!("was in quarantine {id} (restored or purged)"),
+        None => h.note.clone(),
+    }
+}
+
 pub(super) fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
     if app.v.history_at.is_none_or(|t| t.elapsed().as_secs() >= 5) {
         app.v.history = load_history();
+        app.v.q_ids = crate::quarantine::list()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
         app.v.history_at = Some(Instant::now());
         app.clamp_sel(HISTORY);
     }
@@ -3067,7 +3140,7 @@ pub(super) fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
                         format!("~{} expected", human(h.bytes))
                     }),
                     tx(h.what.clone()),
-                    tx(h.note.clone()),
+                    tx(history_note(app, h)),
                 ],
                 style,
             )
@@ -3090,7 +3163,7 @@ pub(super) fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
                     },
                 ),
                 kv("freed", human(h.bytes)),
-                kv("note", h.note.clone()),
+                kv("note", history_note(app, h)),
             ],
             None => vec![Line::styled("Nothing recorded yet.", t().muted())],
         };
@@ -3511,8 +3584,56 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
             }
             _ => false,
         },
+        HISTORY => match code {
+            KeyCode::Char('u') => {
+                ask_restore(app);
+                true
+            }
+            _ => false,
+        },
         _ => false,
     }
+}
+
+/// `u` in History: restore the selected action from quarantine (asks).
+fn ask_restore(app: &mut App) {
+    let Some(h) = app.v.history.get(app.sel[HISTORY]) else {
+        return;
+    };
+    match &h.qid {
+        Some(id) if app.v.q_ids.contains(id) => {
+            app.overlay = Overlay::Restore {
+                id: id.clone(),
+                what: h.what.clone(),
+            };
+        }
+        Some(id) => {
+            app.message = format!("{id} is no longer in quarantine (restored or purged).");
+        }
+        None => {
+            app.message =
+                "Only actions moved to quarantine can be restored; this one was not.".into();
+        }
+    }
+}
+
+/// Restore a quarantined entry (after the confirmation).
+pub(super) fn restore(app: &mut App, id: &str) {
+    if !app.is_root() {
+        return;
+    }
+    app.message = match crate::quarantine::find(id)
+        .and_then(|e| crate::quarantine::restore(&e).map(|n| (n, e)))
+    {
+        Ok((n, e)) => format!(
+            "Restored {} ({n} item{}): {}. R rescans.",
+            e.id,
+            if n == 1 { "" } else { "s" },
+            e.origin_text()
+        ),
+        Err(e) => format!("Not restored: {e:#}"),
+    };
+    app.v.history_at = None;
 }
 
 fn run_or_say(app: &mut App, a: Result<Option<(Vec<Item>, bool)>, String>) {

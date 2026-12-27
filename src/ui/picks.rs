@@ -8,8 +8,10 @@
 //! outside it, system and top-level folders, never-listed places
 //! (databases, swap, container and app state), never-touch paths, mount
 //! points, symlinks, and anything on another filesystem than the one
-//! scanned. Deleting runs through `cleanup::apply` (`Action::RemovePicked`),
-//! so the audit log, the kill switch and the identity checks all apply.
+//! scanned. Deleting runs through `quarantine::apply` (`Action::RemovePicked`):
+//! the picks move to the quarantine of their disk (dux undo restores them)
+//! unless `purge` is typed; the audit log, the kill switch and the identity
+//! checks all apply.
 
 use super::{human, theme::t, widgets::modal, App, BROWSE, MAP};
 use crate::cleanup::{Action, Item, Provenance};
@@ -37,6 +39,8 @@ pub(super) struct Delete {
 
 /// The word that confirms a delete.
 pub(super) const WORD: &str = "delete";
+/// The word that deletes permanently instead of moving to quarantine.
+pub(super) const PURGE: &str = "purge";
 
 impl App {
     /// How many entries are picked and their total size.
@@ -234,6 +238,11 @@ pub(super) fn key(app: &mut App, mut d: Delete, code: crossterm::event::KeyCode)
             app.apply_items(d.items);
             None
         }
+        KeyCode::Enter if d.typed.trim() == PURGE => {
+            app.disk_picks.clear();
+            app.apply_items_mode(d.items, true);
+            None
+        }
         KeyCode::Enter => {
             app.message = format!(
                 "Type {WORD} (or {}) and press Enter to delete; Esc cancels.",
@@ -246,14 +255,22 @@ pub(super) fn key(app: &mut App, mut d: Delete, code: crossterm::event::KeyCode)
 }
 
 /// The red confirmation box.
-pub(super) fn draw(f: &mut Frame, area: Rect, d: &Delete) {
+pub(super) fn draw(f: &mut Frame, area: Rect, d: &Delete, q: &crate::quarantine::Note) {
     let mut lines = vec![
         Line::styled(
             format!(
-                "Delete {} item{}, {}? This cannot be undone: dux keeps no copy.",
+                "Delete {} item{}, {}? {}",
                 d.items.len(),
                 if d.items.len() == 1 { "" } else { "s" },
-                human(d.bytes as i64)
+                human(d.bytes as i64),
+                if q.quarantined > 0 {
+                    format!(
+                        "They move to quarantine for {} days first (dux undo restores).",
+                        q.days
+                    )
+                } else {
+                    "This cannot be undone: dux keeps no copy.".into()
+                }
             ),
             t().crit().add_modifier(Modifier::BOLD),
         ),
@@ -293,6 +310,12 @@ pub(super) fn draw(f: &mut Frame, area: Rect, d: &Delete) {
         "RISKY: dux knows nothing about these files. Each one is checked again when it is deleted.",
         t().crit(),
     ));
+    for (m, pct) in &q.critical {
+        lines.push(Line::styled(
+            format!("{m} is {pct:.0}% full: quarantine frees nothing there until it is purged."),
+            t().warn(),
+        ));
+    }
     lines.push(Line::from(vec![
         Span::styled("Type ", t().text()),
         Span::styled(WORD, t().strong()),
@@ -301,6 +324,13 @@ pub(super) fn draw(f: &mut Frame, area: Rect, d: &Delete) {
             t().text(),
         ),
     ]));
+    if q.quarantined > 0 {
+        lines.push(Line::from(vec![
+            Span::styled("Type ", t().text()),
+            Span::styled(PURGE, t().strong()),
+            Span::styled(" to delete permanently now (no undo)", t().text()),
+        ]));
+    }
     lines.push(Line::from(vec![
         Span::styled(" > ", t().accent().add_modifier(Modifier::BOLD)),
         Span::styled(d.typed.clone(), t().strong()),

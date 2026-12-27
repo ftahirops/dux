@@ -2221,6 +2221,8 @@ impl Daemon {
     /// approved it, per disk at its start level, never in a dry run.
     fn auto(&mut self, pcts: &[(String, f64)], now: i64, host: &str) -> Vec<Alert> {
         let mut out = Vec::new();
+        // Quarantined items past their days are purged hourly (dux undo).
+        crate::quarantine::sentinel_tick(self.once, self.cfg.dry_run);
         let auto = self.sentinel.settings.auto.clone();
         // Once per policy: approved folders the sandboxed service cannot change.
         if auto.enabled && self.auto_checked.as_ref() != Some(&auto) {

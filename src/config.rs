@@ -551,6 +551,15 @@ pub const SETTINGS: &[Setting] = &[
         "",
         "Reviewed legacy rule IDs migrated to cleaner providers (only builtin.cargo-downloads reviewed; never emitted twice)",
     ),
+    // [quarantine]
+    s(
+        "quarantine",
+        "days",
+        "DUX_QUARANTINE_DAYS",
+        Number,
+        "7",
+        "Keep CAUTION and RISKY deletes this many days in <disk>/.dux-quarantine (dux undo restores them)",
+    ),
 ];
 
 /// Where a value came from, for error messages.
@@ -837,6 +846,7 @@ pub fn number_range(env: &str) -> Option<(f64, f64)> {
         "DUX_FILL_WARN_HOURS" | "DUX_FILL_CRIT_HOURS" => (0.01, 8760.0),
         "DUX_WALL_MAX_PER_HOUR" => (0.0, 60.0),
         "DUX_WALK_THREADS" => (1.0, 16.0),
+        "DUX_QUARANTINE_DAYS" => (1.0, 365.0),
         _ => return None,
     })
 }

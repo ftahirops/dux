@@ -143,3 +143,7 @@
 #enabled = true
 # Reviewed legacy rule IDs migrated to cleaner providers (only builtin.cargo-downloads reviewed; never emitted twice)
 #migrate = []
+
+[quarantine]
+# Keep CAUTION and RISKY deletes this many days in <disk>/.dux-quarantine (dux undo restores them)
+#days = 7

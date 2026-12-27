@@ -79,6 +79,10 @@ pub struct FixArgs {
     /// Show why and how to undo each fix, and the items under 1 MiB
     #[arg(long)]
     pub details: bool,
+    /// Delete at once instead of moving CAUTION and RISKY items to the
+    /// quarantine (frees space now; no dux undo)
+    #[arg(long)]
+    pub no_quarantine: bool,
     /// Read-only explanation of a cleaner plan by ID (never applies anything)
     #[arg(
         long,
@@ -583,25 +587,70 @@ pub fn offer(title: &str, mut s: Vec<Suggestion>, args: &FixArgs) -> anyhow::Res
         }
     }
     let total: u64 = picked.iter().map(|&i| s[i].frees).sum();
-    if interactive
-        && !read_line(&format!(
-            "Apply {} fixes, freeing about {}? [y/N] ",
-            picked.len(),
-            h(total)
-        ))
-        .eq_ignore_ascii_case("y")
-    {
-        println!("Nothing applied.");
-        return Ok(0);
+    // Say what goes to the quarantine (dux undo) and what is deleted now.
+    let rated: Vec<(Item, Safety)> = picked
+        .iter()
+        .filter_map(|&i| s[i].item.clone().map(|it| (it, s[i].safety)))
+        .collect();
+    let mut no_quarantine = args.no_quarantine;
+    let qnote = crate::quarantine::note(&rated, no_quarantine);
+    let qlines = qnote.lines(if interactive {
+        "Answer p"
+    } else {
+        "--no-quarantine"
+    });
+    if !qlines.is_empty() {
+        println!();
+        for l in &qlines {
+            println!("  {l}");
+        }
+    }
+    if interactive {
+        let ask = if qnote.quarantined > 0 {
+            format!(
+                "Apply {} fixes, freeing about {}? [y/N, p = delete permanently, no quarantine] ",
+                picked.len(),
+                h(total)
+            )
+        } else {
+            format!(
+                "Apply {} fixes, freeing about {}? [y/N] ",
+                picked.len(),
+                h(total)
+            )
+        };
+        match read_line(&ask).to_ascii_lowercase().as_str() {
+            "y" => {}
+            "p" if qnote.quarantined > 0 => no_quarantine = true,
+            _ => {
+                println!("Nothing applied.");
+                return Ok(0);
+            }
+        }
     }
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(unsafe { libc::geteuid() } == 0, "applying fixes needs root");
     let mut freed = 0;
+    let mut kept = 0u64;
     for &i in &picked {
         let x = &s[i];
         let Some(item) = &x.item else { continue };
-        match crate::cleanup::apply(item) {
-            Ok(()) => {
+        let mut warn = |m: &str| eprintln!("  {m}");
+        let mut o = crate::quarantine::Opts {
+            rating: x.safety,
+            no_quarantine,
+            fallback: crate::quarantine::Fallback::Warn(&mut warn),
+        };
+        match crate::quarantine::apply(item, &mut o) {
+            Ok(crate::quarantine::Done::Quarantined(id)) => {
+                kept += x.frees;
+                println!(
+                    "  moved   {:>10}  {} (quarantine {id})",
+                    h(x.frees),
+                    x.title
+                );
+            }
+            Ok(_) => {
                 freed += x.frees;
                 println!("  done    {:>10}  {}", h(x.frees), x.title);
             }
@@ -613,6 +662,12 @@ pub fn offer(title: &str, mut s: Vec<Suggestion>, args: &FixArgs) -> anyhow::Res
         h(freed),
         crate::cleanup::AUDIT_LOG
     );
+    if kept > 0 {
+        println!(
+            "Moved {} to quarantine: freed when purged (dux undo lists, restores and purges).",
+            h(kept)
+        );
+    }
     Ok(freed)
 }
 

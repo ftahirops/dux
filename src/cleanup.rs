@@ -107,7 +107,7 @@ impl std::ops::Deref for PlannedFile {
 
 impl PlannedFile {
     /// Is `st` (a no-follow stat of the name now) still the planned file?
-    fn matches(&self, st: &libc::stat) -> Result<()> {
+    pub(crate) fn matches(&self, st: &libc::stat) -> Result<()> {
         crate::refuse_unless!(
             st.st_dev == self.dev
                 && st.st_ino == self.ino
@@ -313,7 +313,7 @@ fn scan_open_files(proc_root: &Path, strict: bool) -> Option<HashSet<(u64, u64)>
 }
 
 /// The strict scan destructive paths use.
-fn open_files() -> Option<HashSet<(u64, u64)>> {
+pub(crate) fn open_files() -> Option<HashSet<(u64, u64)>> {
     scan_open_files(Path::new("/proc"), true)
 }
 
@@ -868,6 +868,13 @@ pub fn allowed(item: &Item) -> Result<()> {
         },
     };
     for p in &targets {
+        // The quarantine is never a cleanup target: only `dux undo --purge`
+        // deletes from it.
+        crate::refuse_unless!(
+            !crate::quarantine::inside(p),
+            "{} is in the dux quarantine; use dux undo --purge",
+            p.display()
+        );
         crate::protect::check(p)?;
     }
     Ok(())
@@ -1013,6 +1020,10 @@ pub fn check_picked(path: &Path, dev: u64, ino: u64) -> Result<bool> {
         "{p} is a system or top-level path; dux will not delete it"
     );
     crate::refuse_unless!(
+        !crate::quarantine::inside(&lexical),
+        "{p} is in the dux quarantine; use dux undo --purge"
+    );
+    crate::refuse_unless!(
         !crate::catalog::never(&p),
         "{p} is never deleted by dux (database, swap, container or app state)"
     );
@@ -1035,7 +1046,7 @@ pub fn check_picked(path: &Path, dev: u64, ino: u64) -> Result<bool> {
 
 /// The first file under `dir` (same filesystem, no symlinks followed) that
 /// a process has open, if any. Errors when /proc cannot be scanned.
-fn open_file_under(dir: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn open_file_under(dir: &Path) -> Result<Option<PathBuf>> {
     let open = open_files().ok_or_else(|| {
         anyhow::Error::new(crate::util::Refused(format!(
             "cannot scan /proc for open files; {} not deleted",
@@ -1103,7 +1114,7 @@ fn check_regular_file_not_open(path: &Path, expect: Option<&PlannedFile>) -> Res
     Ok(st.st_blocks as u64)
 }
 
-fn action_audit_label(a: &Action) -> String {
+pub(crate) fn action_audit_label(a: &Action) -> String {
     match a {
         Action::RemoveFiles { paths } => format!("remove_files({} files)", paths.len()),
         other => format!("{other:?}"),
@@ -1277,7 +1288,7 @@ pub fn system_path(p: &str) -> bool {
 }
 
 /// The real path of `path`: its parent canonicalized, plus the final name.
-fn real_location(path: &Path) -> Result<PathBuf> {
+pub(crate) fn real_location(path: &Path) -> Result<PathBuf> {
     let name = path
         .file_name()
         .with_context(|| format!("{} has no final name", path.display()))?;
@@ -1322,7 +1333,7 @@ pub fn remove_tree(path: &Path) -> Result<()> {
 }
 
 /// `dry`: every check, then stop before deleting.
-fn remove_tree_opts(path: &Path, dry: bool) -> Result<()> {
+pub(crate) fn remove_tree_opts(path: &Path, dry: bool) -> Result<()> {
     let m = std::fs::symlink_metadata(path)?;
     anyhow::ensure!(
         m.is_dir() && !m.file_type().is_symlink(),
@@ -1586,7 +1597,7 @@ pub fn open_dir_nofollow(dir: &Path) -> Result<std::os::fd::OwnedFd> {
     Ok(cur)
 }
 
-fn fstatat_nofollow(
+pub(crate) fn fstatat_nofollow(
     dir: &std::os::fd::OwnedFd,
     name: &std::ffi::CStr,
 ) -> std::io::Result<libc::stat> {
@@ -1608,7 +1619,7 @@ fn fstatat_nofollow(
     }
 }
 
-fn split_parent(path: &Path) -> Result<(PathBuf, std::ffi::CString)> {
+pub(crate) fn split_parent(path: &Path) -> Result<(PathBuf, std::ffi::CString)> {
     use std::os::unix::ffi::OsStrExt;
     let name = path
         .file_name()

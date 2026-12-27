@@ -178,6 +178,11 @@ enum Overlay {
     Delete(picks::Delete),
     /// Taking a path off the never-touch list: asks first.
     Unprotect(String),
+    /// Putting a quarantined action back (History, u): asks first.
+    Restore {
+        id: String,
+        what: String,
+    },
     Info(Entry),
     Help,
 }
@@ -666,16 +671,26 @@ impl App {
     /// Run the items in the background with a live progress window; each
     /// step and the measured space freed are logged to the History.
     fn apply_items(&mut self, items: Vec<Item>) {
+        self.apply_items_mode(items, false)
+    }
+
+    /// As `apply_items`; CAUTION and RISKY deletes go to the quarantine
+    /// unless `permanent` (p in the confirmation).
+    fn apply_items_mode(&mut self, items: Vec<Item>, permanent: bool) {
         if !self.is_root() {
             return;
         }
+        let plans: Vec<(Safety, bool)> = items
+            .iter()
+            .map(|i| (crate::quarantine::rating_in(i, &self.data.fixes), permanent))
+            .collect();
         let title = if items.len() == 1 {
             "Applying 1 action".to_string()
         } else {
             format!("Applying {} actions", items.len())
         };
         let root = self.data.docker.as_ref().map(|d| d.root_dir.clone());
-        self.v.job = Some(views::Job::start(title, items, root));
+        self.v.job = Some(views::Job::start_with(title, items, root, plans));
     }
 }
 
@@ -1396,6 +1411,7 @@ fn keybar(app: &App) -> Vec<KeyItem> {
             main("f", if app.frozen { "Unfreeze" } else { "Freeze" }),
             k("+/-", "Speed"),
         ]),
+        HISTORY => v.extend([main("u", "Restore")]),
         FIXES => v.extend([
             main("A", "Apply"),
             k("Space", "Pick"),
@@ -2021,11 +2037,18 @@ fn draw_fixes(f: &mut Frame, app: &App, body: Rect) {
         list,
         panel(
             "Cleanup",
-            &format!(
-                "up to {} · {n} picked, {}",
-                human(total as i64),
-                human(b as i64)
-            ),
+            &match crate::quarantine::summary_cached() {
+                Some(q) => format!(
+                    "up to {} · {n} picked, {} · {q}",
+                    human(total as i64),
+                    human(b as i64)
+                ),
+                None => format!(
+                    "up to {} · {n} picked, {}",
+                    human(total as i64),
+                    human(b as i64)
+                ),
+            },
             list.width,
             true,
         ),
@@ -2485,6 +2508,10 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                 ));
             }
             lines.push(Line::from(""));
+            let qn = quarantine_note(app, items);
+            for l in qn.lines(if *risky { "P" } else { "p" }) {
+                lines.push(Line::styled(l, t().warn()));
+            }
             if *risky {
                 lines.push(Line::styled(
                     "RISKY: these can lose data that cannot be recovered.",
@@ -2499,9 +2526,23 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                     "apply (read the warnings above)   Esc cancel",
                     t().text(),
                 ));
+                if qn.quarantined > 0 {
+                    lines.push(keyline(
+                        "P",
+                        "apply, deleting permanently (no undo)",
+                        t().text(),
+                    ));
+                }
                 modal(f, area, "Confirm: RISKY", lines, t().crit());
             } else {
                 lines.push(keyline("y", "apply   Esc cancel", t().text()));
+                if qn.quarantined > 0 {
+                    lines.push(keyline(
+                        "p",
+                        "apply, deleting permanently (no undo)",
+                        t().text(),
+                    ));
+                }
                 modal(f, area, "Confirm", lines, t().warn());
             }
         }
@@ -2547,7 +2588,14 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                 "They are rebuilt by the project's own tools (npm install, cargo build...).",
                 t().muted(),
             ));
+            let qn = quarantine_note(app, items);
+            for l in qn.lines("p") {
+                lines.push(Line::styled(l, t().warn()));
+            }
             lines.push(keyline("y", "remove   Esc cancel", t().text()));
+            if qn.quarantined > 0 {
+                lines.push(keyline("p", "remove permanently (no undo)", t().text()));
+            }
             modal(f, area, "Confirm", lines, t().warn());
         }
         Overlay::Unprotect(p) => {
@@ -2567,8 +2615,25 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect) {
                 t().warn(),
             );
         }
+        Overlay::Restore { id, what } => {
+            modal(
+                f,
+                area,
+                "Restore",
+                vec![
+                    Line::styled(format!("Put back {what}?"), t().strong()),
+                    Line::styled(
+                        format!("From quarantine {id}, to where it was. Nothing is overwritten: if the path exists again, nothing is restored."),
+                        t().muted(),
+                    ),
+                    Line::from(""),
+                    keyline("y", "restore   Esc cancel", t().text()),
+                ],
+                t().warn(),
+            );
+        }
         Overlay::Help => modal(f, area, "Help", help_lines(app), t().border_focus()),
-        Overlay::Delete(d) => picks::draw(f, area, d),
+        Overlay::Delete(d) => picks::draw(f, area, d, &quarantine_note(app, &d.items)),
         Overlay::Info(e) => {
             let path = e.path.to_string_lossy();
             let users = crate::insight::users();
@@ -2673,22 +2738,28 @@ fn overlay_key(app: &mut App, code: KeyCode) -> bool {
         Overlay::ApplyFixes { items, risky, .. } => {
             let go = (code == KeyCode::Char('D') && risky)
                 || (matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) && !risky);
-            if go {
+            // RISKY needs the capital, as D does.
+            let key = if risky { 'P' } else { 'p' };
+            let permanent =
+                code == KeyCode::Char(key) && quarantine_note(app, &items).quarantined > 0;
+            if go || permanent {
                 // The picks of Logs and Docker were for this.
                 app.v.log_picks.clear();
                 app.v.ctr_picks.clear();
                 app.v.vol_picks.clear();
                 app.v.img_picks.clear();
-                app.apply_items(items);
+                app.apply_items_mode(items, permanent);
             } else {
                 app.message = "Nothing applied.".into();
             }
         }
         Overlay::ApplyProject { items, .. } => {
-            if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+            let permanent =
+                code == KeyCode::Char('p') && quarantine_note(app, &items).quarantined > 0;
+            if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) || permanent {
                 app.project_open = None;
                 app.v.proj_picks.clear();
-                app.apply_items(items);
+                app.apply_items_mode(items, permanent);
             } else {
                 app.message = "Nothing removed.".into();
             }
@@ -2712,9 +2783,25 @@ fn overlay_key(app: &mut App, code: KeyCode) -> bool {
                 app.message = format!("{p} stays on the never-touch list");
             }
         }
+        Overlay::Restore { id, .. } => {
+            if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                views::restore(app, &id);
+            } else {
+                app.message = format!("{id} stays in quarantine");
+            }
+        }
         Overlay::Help => {}
     }
     true
+}
+
+/// What the confirmation of these items says about quarantine.
+fn quarantine_note(app: &App, items: &[Item]) -> crate::quarantine::Note {
+    let rated: Vec<(Item, Safety)> = items
+        .iter()
+        .map(|i| (i.clone(), crate::quarantine::rating_in(i, &app.data.fixes)))
+        .collect();
+    crate::quarantine::note(&rated, false)
 }
 
 /// Keys on an open project page. Returns None when the key is not the
@@ -2890,7 +2977,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         PROJECTS => "Projects: rows marked folder hold several projects; Enter opens a folder or a project page · Space picks a project (or every project in a folder) · a pick all · c clear · A clean build output of the picked (asks first) · items under 1 MiB are folded · Esc overview",
         SERVICES => "Services: disk use of each running service (data folders and logs) · Esc overview",
         FIXES => "Cleanup: categories folded with totals · Enter opens one · Space picks an item, a category or its smaller items · s all SAFE · a all but RISKY · c clear · n never-touch on/off · A apply (asks first; RISKY needs D) · e cleaner explanations (read-only)",
-        HISTORY => "History: every action dux took, newest first",
+        HISTORY => "History: every action dux took, newest first · u restores an action that was moved to quarantine (asks first; never over an existing path)",
         _ => "Activity: disk I/O now and who is writing · f freeze · +/- refresh speed (default 5 s; [ui] refresh in dux.toml)",
     };
     let row = |k: &str, v: &str| {
@@ -3617,6 +3704,7 @@ mod tests {
                 what: format!("remove /tmp/thing{i}"),
                 bytes: i << 20,
                 note: String::new(),
+                qid: None,
             })
             .collect();
         app.v.history_at = Some(Instant::now());
@@ -5079,8 +5167,98 @@ mod tests {
     }
 
     #[test]
+    fn picks_go_to_quarantine_purge_deletes_and_history_restores() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let (mut app, d) = fixture("qpick");
+        crate::quarantine::add_test_mount(&d);
+        app.tab = BROWSE;
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        // x on f000: the confirmation says it moves to quarantine.
+        app.sel[BROWSE] = entry_index(&app, "f000");
+        press(&mut app, KeyCode::Char('x'));
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = screen(&term);
+        assert!(
+            text.contains("quarantine") && text.contains("Type purge"),
+            "{text}"
+        );
+        for c in "delete".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        wait_job(&mut app);
+        let id = app.v.job.as_ref().unwrap().quarantined[0]
+            .clone()
+            .unwrap_or_else(|| panic!("not quarantined: {:?}", app.v.job.as_ref().unwrap().steps));
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&term).contains("quarantined"), "{}", screen(&term));
+        press(&mut app, KeyCode::Enter);
+        assert!(!d.join("f000").exists());
+        assert!(d.join(".dux-quarantine").join(&id).join("0").exists());
+        // Typing purge deletes permanently: nothing kept.
+        app.disk_picks.clear();
+        app.sel[BROWSE] = entry_index(&app, "f001");
+        press(&mut app, KeyCode::Char('x'));
+        for c in "purge".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        wait_job(&mut app);
+        assert!(app.v.job.as_ref().unwrap().quarantined[0].is_none());
+        press(&mut app, KeyCode::Enter);
+        assert!(!d.join("f001").exists());
+        let held: Vec<_> = std::fs::read_dir(d.join(".dux-quarantine"))
+            .unwrap()
+            .collect();
+        assert_eq!(held.len(), 1, "only f000 is held");
+        // History: u on the quarantined action asks, y puts it back.
+        app.v.history = vec![
+            views::HistoryRow {
+                t: crate::util::now_secs(),
+                ok: Some(true),
+                what: "delete file f001".into(),
+                bytes: 1,
+                note: String::new(),
+                qid: None,
+            },
+            views::HistoryRow {
+                t: crate::util::now_secs(),
+                ok: Some(true),
+                what: "delete file f000".into(),
+                bytes: 1,
+                note: String::new(),
+                qid: Some(id.clone()),
+            },
+        ];
+        app.v.q_ids = [id.clone()].into_iter().collect();
+        app.v.history_at = Some(Instant::now());
+        app.tab = HISTORY;
+        app.sel[HISTORY] = 0;
+        press(&mut app, KeyCode::Char('u'));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(app.message.contains("not"), "{}", app.message);
+        app.sel[HISTORY] = 1;
+        press(&mut app, KeyCode::Char('u'));
+        assert!(matches!(app.overlay, Overlay::Restore { .. }));
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(
+            screen(&term).contains("Put back delete file f000"),
+            "{}",
+            screen(&term)
+        );
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.message.starts_with("Restored"), "{}", app.message);
+        assert!(d.join("f000").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn disk_picks_need_typed_confirmation_and_refuse_risky_paths() {
         let (mut app, d) = fixture("dpick");
+        crate::quarantine::add_test_mount(&d);
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         app.tab = BROWSE;
         term.draw(|f| draw(f, &mut app)).unwrap();
@@ -5201,6 +5379,16 @@ mod tests {
             assert!(app.v.job.is_some(), "{}", app.message);
             assert!(app.disk_picks.is_empty());
             wait_job(&mut app);
+            assert!(
+                app.v
+                    .job
+                    .as_ref()
+                    .unwrap()
+                    .quarantined
+                    .iter()
+                    .all(|q| q.is_some()),
+                "picks are moved to quarantine"
+            );
             press(&mut app, KeyCode::Enter);
             assert!(!d.join("f000").exists() && !d.join("f001").exists());
             assert!(app.entries.iter().all(|e| e.name != "f000"));
