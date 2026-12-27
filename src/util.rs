@@ -123,6 +123,24 @@ pub trait CommandExt {
         timeout: std::time::Duration,
         max_each: usize,
     ) -> std::io::Result<CappedOutput>;
+    /// Like `capped_output`, with `input` written to the child's stdin
+    /// (secrets go there, never on the command line).
+    fn capped_output_with_input(
+        &mut self,
+        timeout: std::time::Duration,
+        max_each: usize,
+        input: Vec<u8>,
+    ) -> std::io::Result<CappedOutput>;
+}
+
+/// Start a named thread. Spawning fails when the process is out of threads
+/// (a unit's TasksMax): callers get the error instead of a panic.
+pub fn spawn_named<F, T>(name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new().name(name.to_string()).spawn(f)
 }
 
 impl CommandExt for std::process::Command {
@@ -131,56 +149,117 @@ impl CommandExt for std::process::Command {
         timeout: std::time::Duration,
         max_each: usize,
     ) -> std::io::Result<CappedOutput> {
-        use std::process::Stdio;
-        self.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // Own process group, so a timeout kills grandchildren too (a shell
-        // running `sleep` would otherwise keep the pipe open).
-        // SAFETY: setpgid is async-signal-safe and only uses the child pid.
-        let _ = unsafe {
-            std::os::unix::process::CommandExt::pre_exec(self, || {
-                libc::setpgid(0, 0);
-                Ok(())
-            })
-        };
-        let mut child = self.spawn()?;
-        let pid = child.id() as i32;
-        let out = child.stdout.take();
-        let err = child.stderr.take();
-        let t_out = out.map(|o| {
-            let cap = max_each;
-            std::thread::spawn(move || drain_capped(o, cap))
-        });
-        let t_err = err.map(|e| {
-            let cap = max_each;
-            std::thread::spawn(move || drain_capped(e, cap))
-        });
-        let start = std::time::Instant::now();
-        let (status, timed_out) = loop {
-            if let Some(st) = child.try_wait()? {
-                break (st, false);
-            }
-            if start.elapsed() >= timeout {
-                let _ = child.kill();
-                // Kill the whole process group to release the pipes.
-                // SAFETY: the negative pgid addresses the group we created.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                break (child.wait()?, true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        let stdout = t_out.and_then(|t| t.join().ok()).unwrap_or_default();
-        let stderr = t_err.and_then(|t| t.join().ok()).unwrap_or_default();
-        Ok(CappedOutput {
-            status,
-            stdout,
-            stderr,
-            timed_out,
-        })
+        run_capped(self, timeout, max_each, None)
     }
+
+    fn capped_output_with_input(
+        &mut self,
+        timeout: std::time::Duration,
+        max_each: usize,
+        input: Vec<u8>,
+    ) -> std::io::Result<CappedOutput> {
+        run_capped(self, timeout, max_each, Some(input))
+    }
+}
+
+fn run_capped(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    max_each: usize,
+    input: Option<Vec<u8>>,
+) -> std::io::Result<CappedOutput> {
+    use std::process::Stdio;
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    // Own process group, so a timeout kills grandchildren too (a shell
+    // running `sleep` would otherwise keep the pipe open).
+    // SAFETY: setpgid is async-signal-safe and only uses the child pid.
+    let _ = unsafe {
+        std::os::unix::process::CommandExt::pre_exec(cmd, || {
+            libc::setpgid(0, 0);
+            Ok(())
+        })
+    };
+    let mut child = cmd.spawn()?;
+    let pid = child.id() as i32;
+    let kill_group = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        // Kill the whole process group to release the pipes.
+        // SAFETY: the negative pgid addresses the group we created.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    };
+    let mut spawn_err = None;
+    let mut handles: [Option<std::thread::JoinHandle<Vec<u8>>>; 2] = [None, None];
+    let pipes: [Option<Box<dyn std::io::Read + Send>>; 2] = [
+        child
+            .stdout
+            .take()
+            .map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|e| Box::new(e) as Box<dyn std::io::Read + Send>),
+    ];
+    for (slot, pipe) in handles.iter_mut().zip(pipes) {
+        if let Some(r) = pipe {
+            match spawn_named("dux-drain", move || drain_capped(r, max_each)) {
+                Ok(t) => *slot = Some(t),
+                Err(e) => spawn_err = Some(e),
+            }
+        }
+    }
+    let writer = match (child.stdin.take(), input) {
+        (Some(mut stdin), Some(data)) if spawn_err.is_none() => {
+            match spawn_named("dux-stdin", move || {
+                use std::io::Write;
+                // A child that exits early closes the pipe: EPIPE is fine.
+                let _ = stdin.write_all(&data);
+            }) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    spawn_err = Some(e);
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    if let Some(e) = spawn_err {
+        // Without reader threads the child could block on a full pipe: stop it.
+        kill_group(&mut child);
+        let _ = child.wait();
+        return Err(e);
+    }
+    let start = std::time::Instant::now();
+    let (status, timed_out) = loop {
+        if let Some(st) = child.try_wait()? {
+            break (st, false);
+        }
+        if start.elapsed() >= timeout {
+            kill_group(&mut child);
+            break (child.wait()?, true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    let [h_out, h_err] = handles;
+    let stdout = h_out.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = h_err.and_then(|t| t.join().ok()).unwrap_or_default();
+    Ok(CappedOutput {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+    })
 }
 
 /// Convert the kernel's 512-byte allocated-block count to the signed byte
@@ -226,6 +305,218 @@ pub fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Mount points of network and FUSE filesystems (from
+/// /proc/self/mountinfo), where a stat() can hang on a dead server.
+pub fn remote_mounts() -> Vec<String> {
+    remote_mounts_in(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+}
+
+pub fn remote_mounts_in(mountinfo: &str) -> Vec<String> {
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let (left, right) = l.split_once(" - ")?;
+            let path = left.split(' ').nth(4)?;
+            let fstype = right.split(' ').next()?;
+            crate::sentinel::is_remote(fstype).then(|| crate::sentinel::unescape_mount(path))
+        })
+        .collect()
+}
+
+/// `path` is one of `mounts` or inside one (path-boundary prefix test).
+pub fn on_mount(path: &str, mounts: &[String]) -> bool {
+    mounts.iter().any(|m| {
+        let m = m.trim_end_matches('/');
+        m.is_empty() || path == m || path.starts_with(&format!("{m}/"))
+    })
+}
+
+/// Added to the monotonic clock so that a "last done at 0" timer is always
+/// long ago, as it is with wall time (68 years).
+pub const MONO_BASE: i64 = 1 << 31;
+
+/// Seconds on a clock that never steps (CLOCK_BOOTTIME: monotonic, counts
+/// suspend, shared by every process of this boot), plus `MONO_BASE`. All
+/// schedules and timers use this; wall time (`now_secs`) is only for
+/// timestamps shown to people or stored across boots.
+// time_t differs between targets, so the cast is kept.
+#[allow(clippy::unnecessary_cast)]
+pub fn mono_secs() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid out pointer for clock_gettime.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
+        return ts.tv_sec as i64 + MONO_BASE;
+    }
+    // Fallback: std's monotonic clock, from the first call.
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs() as i64
+        + MONO_BASE
+}
+
+/// This boot's id (/proc/sys/kernel/random/boot_id), to tell whether a
+/// stored monotonic time belongs to the current boot.
+pub fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Write `data` to `path` atomically and durably: a temporary file in the
+/// same folder, fsync, rename, then fsync the folder. A crash leaves the old
+/// file or the new one, never a torn one.
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let r = (|| -> Result<()> {
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(data)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r?;
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// The text of a panic payload, for the log.
+pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+type Job<R> = Box<dyn FnOnce() -> R + Send>;
+
+/// A background thread that runs slow jobs (SMART, /proc scans, tmpfs
+/// walks) off the daemon's main loop and hands back their results. A job
+/// that panics is caught and logged and the thread goes on; a thread that
+/// is gone is started again on the next job.
+pub struct Worker<R: Send + 'static> {
+    name: &'static str,
+    tx: Option<std::sync::mpsc::SyncSender<Job<R>>>,
+    out_tx: std::sync::mpsc::Sender<R>,
+    out_rx: std::sync::mpsc::Receiver<R>,
+    queue: usize,
+    /// Jobs queued or running whose result has not been collected.
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<R: Send + 'static> Worker<R> {
+    pub fn new(name: &'static str, queue: usize) -> Worker<R> {
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        Worker {
+            name,
+            tx: None,
+            out_tx,
+            out_rx,
+            queue: queue.max(1),
+            pending: Default::default(),
+        }
+    }
+
+    fn start(&mut self) -> std::io::Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job<R>>(self.queue);
+        let out = self.out_tx.clone();
+        let name = self.name;
+        let pending = self.pending.clone();
+        spawn_named(name, move || {
+            for job in rx {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                    Ok(r) => {
+                        if out.send(r).is_err() {
+                            return;
+                        }
+                    }
+                    Err(p) => {
+                        pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        tracing::error!(
+                            worker = name,
+                            "a background job panicked: {}",
+                            panic_text(&*p)
+                        );
+                    }
+                }
+            }
+        })?;
+        self.tx = Some(tx);
+        Ok(())
+    }
+
+    /// Queue a job. False when it could not be queued (queue full, or no
+    /// thread could be started); the caller tries again later.
+    pub fn submit(&mut self, job: impl FnOnce() -> R + Send + 'static) -> bool {
+        use std::sync::mpsc::TrySendError;
+        let mut job: Job<R> = Box::new(job);
+        for _ in 0..2 {
+            if self.tx.is_none() {
+                if let Err(e) = self.start() {
+                    tracing::warn!(worker = self.name, "cannot start a worker thread: {e}");
+                    return false;
+                }
+            }
+            let Some(tx) = &self.tx else { return false };
+            // Counted before sending, so a fast job cannot be collected
+            // before it is counted.
+            self.pending
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match tx.try_send(job) {
+                Ok(()) => return true,
+                Err(e) => {
+                    self.pending
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    match e {
+                        TrySendError::Full(_) => return false,
+                        // The thread is gone: start a new one and retry once.
+                        TrySendError::Disconnected(j) => {
+                            self.tx = None;
+                            job = j;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// A finished job's result, if any.
+    pub fn try_recv(&mut self) -> Option<R> {
+        let r = self.out_rx.try_recv().ok()?;
+        self.pending
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Some(r)
+    }
+
+    /// Jobs queued or running whose result has not been collected.
+    pub fn pending(&self) -> usize {
+        self.pending.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Send an sd_notify datagram when systemd supplied NOTIFY_SOCKET. Implemented
@@ -513,6 +804,113 @@ mod tests {
         assert!(!out.timed_out);
         assert!(out.stdout.len() <= 1024);
         assert!(out.status.success());
+    }
+
+    #[test]
+    fn input_reaches_the_child_and_a_child_that_ignores_it_is_fine() {
+        let out = command("sh")
+            .args(["-c", "cat; echo done >&2"])
+            .capped_output_with_input(
+                std::time::Duration::from_secs(10),
+                1 << 20,
+                b"secret config".to_vec(),
+            )
+            .unwrap();
+        assert_eq!(out.stdout, b"secret config");
+        assert_eq!(out.stderr, b"done\n");
+        // A child that exits without reading: no hang, no error.
+        let out = command("true")
+            .capped_output_with_input(std::time::Duration::from_secs(10), 1024, vec![0; 1 << 20])
+            .unwrap();
+        assert!(out.status.success());
+        assert!(command("/definitely/not/here")
+            .capped_output(std::time::Duration::from_secs(1), 1)
+            .is_err());
+    }
+
+    #[test]
+    fn the_monotonic_clock_never_goes_back() {
+        let a = mono_secs();
+        let b = mono_secs();
+        assert!(a > MONO_BASE && b >= a);
+        assert!(a >= 3600, "a zero timer is long ago");
+        assert_eq!(boot_id().len(), 36);
+    }
+
+    #[test]
+    fn atomic_writes_replace_whole_files_and_report_errors() {
+        let d = std::env::temp_dir().join(format!("dux-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = d.join("sub/f.json");
+        write_atomic(&p, b"one").unwrap();
+        write_atomic(&p, b"two").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        let names: Vec<_> = std::fs::read_dir(d.join("sub"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(names.len(), 1, "no temporary file left");
+        // A folder in the way: an error, not a panic.
+        std::fs::create_dir_all(d.join("dir.json")).unwrap();
+        assert!(write_atomic(&d.join("dir.json"), b"x").is_err());
+        assert!(write_atomic(&p.join("under-a-file"), b"x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn remote_mounts_are_recognised_on_path_boundaries() {
+        let mi = "30 22 0:50 / /mnt/nas rw - nfs4 nas:/export rw\n\
+31 22 0:51 / /mnt/s\\040b rw - cifs //srv/b rw\n\
+29 22 8:1 / /boot rw - ext4 /dev/sda1 rw\n\
+bad line\n";
+        let r = remote_mounts_in(mi);
+        assert_eq!(r, vec!["/mnt/nas", "/mnt/s b"]);
+        assert!(on_mount("/mnt/nas/x (deleted)", &r));
+        assert!(on_mount("/mnt/nas", &r));
+        assert!(!on_mount("/mnt/nasty/x", &r));
+        assert!(on_mount("/anything", &["/".into()]));
+        let _ = remote_mounts();
+    }
+
+    #[test]
+    fn a_worker_runs_jobs_survives_panics_and_reports_a_full_queue() {
+        let mut w: Worker<u32> = Worker::new("dux-test-worker", 1);
+        assert!(w.submit(|| 1));
+        let wait = |w: &mut Worker<u32>| {
+            for _ in 0..500 {
+                if let Some(r) = w.try_recv() {
+                    return Some(r);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            None
+        };
+        assert_eq!(wait(&mut w), Some(1));
+        assert!(w.submit(|| panic!("job failed")));
+        assert!(
+            w.submit(|| 2) || {
+                // The queue holds one job; the panicking one may still be queued.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                w.submit(|| 2)
+            }
+        );
+        assert_eq!(wait(&mut w), Some(2), "the thread outlived the panic");
+        assert_eq!(w.pending(), 0);
+        // A blocked worker with a full queue refuses more.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        assert!(w.submit(move || {
+            let _ = rx.recv();
+            3
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(w.submit(|| 4));
+        assert!(!w.submit(|| 5), "queue full");
+        drop(tx);
+        assert_eq!(wait(&mut w), Some(3));
+        assert_eq!(wait(&mut w), Some(4));
+        assert_eq!(panic_text(&"x"), "x");
+        assert_eq!(panic_text(&String::from("y")), "y");
+        assert_eq!(panic_text(&1u8), "unknown panic");
     }
 
     #[test]
