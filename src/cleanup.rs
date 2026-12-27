@@ -72,8 +72,51 @@ pub enum Action {
     /// Remove a build-output folder (`node_modules`, `target`...) and everything in it.
     RemoveTree { path: PathBuf },
     /// Remove an explicit selective list of single-link regular files (never
-    /// a whole directory walk; never auto-eligible).
-    RemoveFiles { paths: Vec<PathBuf> },
+    /// a whole directory walk; never auto-eligible). Each entry carries the
+    /// identity it had when planned; a file that no longer matches it is
+    /// refused at the descriptor-relative unlink.
+    RemoveFiles { paths: Vec<PlannedFile> },
+}
+
+/// One file of a selective plan with the identity it was planned with.
+/// Dereferences to its path so callers can treat it as one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedFile {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime: i64,
+    pub size: u64,
+    /// The plan promised a single-link file: refuse when it has more now.
+    pub single_link: bool,
+}
+
+impl std::ops::Deref for PlannedFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl PlannedFile {
+    /// Is `st` (a no-follow stat of the name now) still the planned file?
+    fn matches(&self, st: &libc::stat) -> Result<()> {
+        crate::refuse_unless!(
+            st.st_dev == self.dev
+                && st.st_ino == self.ino
+                && st.st_mtime == self.mtime
+                && st.st_size as u64 == self.size,
+            "{} is not the file that was planned (replaced or changed); skipped",
+            self.path.display()
+        );
+        crate::refuse_unless!(
+            !self.single_link || st.st_nlink == 1,
+            "{} has {} hard links; skipped",
+            self.path.display(),
+            st.st_nlink
+        );
+        Ok(())
+    }
 }
 
 /// Explicit rule origin of an `Item`. Automatic cleanup never infers approval
@@ -216,10 +259,19 @@ pub fn rotated_base(name: &str) -> Option<String> {
 
 /// Every path any process currently has open (inode identity). `None` when
 /// `/proc` cannot be scanned at all, so callers that delete can fail closed.
-fn open_files() -> Option<HashSet<(u64, u64)>> {
+/// `strict`: any error other than a process or descriptor that went away
+/// (ENOENT) also gives `None`, because an unreadable `/proc/<pid>/fd` could
+/// hide the very file about to be removed.
+fn scan_open_files(proc_root: &Path, strict: bool) -> Option<HashSet<(u64, u64)>> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut out = HashSet::new();
-    let procs = std::fs::read_dir("/proc").ok()?;
-    for p in procs.flatten() {
+    let procs = std::fs::read_dir(proc_root).ok()?;
+    for p in procs {
+        let p = match p {
+            Ok(p) => p,
+            Err(_) if strict => return None,
+            Err(_) => continue,
+        };
         if !p
             .file_name()
             .to_string_lossy()
@@ -228,18 +280,34 @@ fn open_files() -> Option<HashSet<(u64, u64)>> {
         {
             continue;
         }
-        let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
-            continue;
+        let fds = match std::fs::read_dir(p.path().join("fd")) {
+            Ok(fds) => fds,
+            Err(e) if gone(&e) || !strict => continue,
+            Err(_) => return None,
         };
-        for fd in fds.flatten() {
-            if let Ok(m) = std::fs::metadata(fd.path()) {
-                if m.is_file() {
-                    out.insert((m.dev(), m.ino()));
+        for fd in fds {
+            let fd = match fd {
+                Ok(fd) => fd,
+                Err(e) if gone(&e) || !strict => continue,
+                Err(_) => return None,
+            };
+            match std::fs::metadata(fd.path()) {
+                Ok(m) => {
+                    if m.is_file() {
+                        out.insert((m.dev(), m.ino()));
+                    }
                 }
+                Err(e) if gone(&e) || !strict => {}
+                Err(_) => return None,
             }
         }
     }
     Some(out)
+}
+
+/// The strict scan destructive paths use.
+fn open_files() -> Option<HashSet<(u64, u64)>> {
+    scan_open_files(Path::new("/proc"), true)
 }
 
 /// `files_under` for other modules.
@@ -411,7 +479,7 @@ pub fn plan(o: &Options) -> Vec<Item> {
     if o.level == 0 {
         return items;
     }
-    let open = open_files().unwrap_or_default();
+    let open = open_now();
 
     // Level 1: journal.
     if o.root == Path::new("/") && has_program("journalctl") {
@@ -539,22 +607,74 @@ pub fn plan(o: &Options) -> Vec<Item> {
     items
 }
 
-pub fn audit(entry: serde_json::Value) {
-    if let Some(dir) = Path::new(AUDIT_LOG).parent() {
+#[cfg(test)]
+thread_local! {
+    /// Per-test audit log and kill switch, so tests never write to or
+    /// depend on the host's files.
+    static TEST_AUDIT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_KILL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_audit_log(p: Option<PathBuf>) {
+    TEST_AUDIT.with(|t| *t.borrow_mut() = p);
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_kill_switch(p: Option<PathBuf>) {
+    TEST_KILL.with(|t| *t.borrow_mut() = p);
+}
+
+/// Where audit records go: AUDIT_LOG, or a temp file under `cargo test`.
+pub(crate) fn audit_log_path() -> PathBuf {
+    #[cfg(test)]
+    {
+        TEST_AUDIT.with(|t| t.borrow().clone()).unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("dux-test-audit-{}.log", std::process::id()))
+        })
+    }
+    #[cfg(not(test))]
+    {
+        PathBuf::from(AUDIT_LOG)
+    }
+}
+
+/// Is the kill switch (SAFE-9) in place?
+pub(crate) fn kill_switch_active() -> bool {
+    #[cfg(test)]
+    let p = TEST_KILL
+        .with(|t| t.borrow().clone())
+        .unwrap_or_else(|| std::env::temp_dir().join("dux-test-no-kill-switch"));
+    #[cfg(not(test))]
+    let p = PathBuf::from(KILL_SWITCH);
+    p.exists()
+}
+
+/// Append one record to the audit log (SAFE-8). Errors when it cannot be
+/// written, so a change that cannot be recorded is not made.
+pub fn try_audit(entry: serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    let path = audit_log_path();
+    if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(AUDIT_LOG)
-    {
-        use std::io::Write;
-        // One write_all of a single buffer: `write_fmt` issues multiple small
-        // write() calls that can interleave between concurrent processes on an
-        // O_APPEND file. With O_APPEND a single write(2) is atomic.
-        let line = format!("{entry}\n").into_bytes();
-        let _ = f.write_all(&line);
-    }
+        .open(&path)
+        .with_context(|| format!("cannot open the audit log {}", path.display()))?;
+    // One write_all of a single buffer: `write_fmt` issues multiple small
+    // write() calls that can interleave between concurrent processes on an
+    // O_APPEND file. With O_APPEND a single write(2) is atomic.
+    let line = format!("{entry}\n").into_bytes();
+    f.write_all(&line)
+        .with_context(|| format!("cannot write the audit log {}", path.display()))
+}
+
+/// Best-effort audit for summary records written after the checked ones
+/// (the per-action records come from `apply`, which refuses without them).
+pub fn audit(entry: serde_json::Value) {
+    let _ = try_audit(entry);
 }
 
 /// The never-touch check for one action, on every path it writes. Fails
@@ -701,7 +821,7 @@ fn looks_like_log(p: &Path) -> bool {
 /// Files some process has open (dev, inode). Empty if `/proc` is unreadable
 /// (read-only callers only; destructive paths check `open_files` directly).
 pub fn open_now() -> HashSet<(u64, u64)> {
-    open_files().unwrap_or_default()
+    scan_open_files(Path::new("/proc"), false).unwrap_or_default()
 }
 
 /// The paths an action changes, for never-touch and approved-folder checks.
@@ -710,7 +830,7 @@ pub fn targets(item: &Item) -> Option<Vec<PathBuf>> {
         Action::Remove { path } | Action::RemoveTree { path } => {
             vec![path.clone()]
         }
-        Action::RemoveFiles { paths } => paths.clone(),
+        Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
         Action::TailAndTruncate { path, .. } => vec![path.clone(), tail_path(path)],
         Action::Run { program, args } => crate::protect::command_scope(program, args)?,
     })
@@ -721,7 +841,7 @@ pub fn allowed(item: &Item) -> Result<()> {
         Action::Remove { path } | Action::RemoveTree { path } => {
             vec![path.clone()]
         }
-        Action::RemoveFiles { paths } => paths.clone(),
+        Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
         Action::TailAndTruncate { path, .. } => vec![path.clone(), tail_path(path)],
         Action::Run { program, args } => match crate::protect::command_scope(program, args) {
             Some(dirs) => dirs,
@@ -747,10 +867,7 @@ pub fn allowed(item: &Item) -> Result<()> {
 /// (go clean -n); others are checked to exist. Returns what would happen.
 pub fn check(item: &Item) -> Result<String> {
     allowed(item)?;
-    crate::refuse_unless!(
-        !Path::new(KILL_SWITCH).exists(),
-        "actions disabled by {KILL_SWITCH}"
-    );
+    crate::refuse_unless!(!kill_switch_active(), "actions disabled by {KILL_SWITCH}");
     match &item.action {
         Action::Run { program, args } => {
             // runuser -u USER -- env VAR=... TOOL ARGS: the tool is the first
@@ -796,7 +913,7 @@ pub fn check(item: &Item) -> Result<String> {
             Ok(format!("would run: {program} {}", args.join(" ")))
         }
         Action::Remove { path } => {
-            let blocks = check_regular_file_not_open(path)?;
+            let blocks = check_regular_file_not_open(path, None)?;
             Ok(format!(
                 "would remove {} ({})",
                 path.display(),
@@ -806,8 +923,8 @@ pub fn check(item: &Item) -> Result<String> {
         Action::RemoveFiles { paths } => {
             anyhow::ensure!(!paths.is_empty(), "no files selected");
             let mut total = 0u64;
-            for p in paths {
-                total = total.saturating_add(check_regular_file_not_open(p)?);
+            for f in paths {
+                total = total.saturating_add(check_regular_file_not_open(&f.path, Some(f))?);
             }
             Ok(format!(
                 "would remove {} selected files ({})",
@@ -849,7 +966,7 @@ pub fn check(item: &Item) -> Result<String> {
     }
 }
 
-fn check_regular_file_not_open(path: &Path) -> Result<u64> {
+fn check_regular_file_not_open(path: &Path, expect: Option<&PlannedFile>) -> Result<u64> {
     let (parent, name) = split_parent(path)?;
     let dir = open_dir_nofollow(&parent)?;
     let st = fstatat_nofollow(&dir, &name).with_context(|| format!("{}", path.display()))?;
@@ -858,6 +975,9 @@ fn check_regular_file_not_open(path: &Path) -> Result<u64> {
         "{} is not a regular file",
         path.display()
     );
+    if let Some(f) = expect {
+        f.matches(&st)?;
+    }
     // If /proc cannot be scanned, refuse rather than risk a file
     // that is open somewhere.
     let open = open_files();
@@ -878,13 +998,93 @@ fn action_audit_label(a: &Action) -> String {
 }
 
 /// Apply one action. Re-checks safety at run time, not only when planning.
+///
+/// Audit (SAFE-8): an intent record is written before anything changes and
+/// the action is refused when it cannot be; a result record with the
+/// completed, failed and skipped counts follows every attempt, including a
+/// selective batch stopped part way. A result record that cannot be written
+/// is returned as an error.
 pub fn apply(item: &Item) -> Result<()> {
     allowed(item)?;
-    crate::refuse_unless!(
-        !Path::new(KILL_SWITCH).exists(),
-        "actions disabled by {KILL_SWITCH}"
-    );
+    crate::refuse_unless!(!kill_switch_active(), "actions disabled by {KILL_SWITCH}");
+    let label = action_audit_label(&item.action);
+    let planned: u64 = match &item.action {
+        Action::RemoveFiles { paths } => paths.len() as u64,
+        _ => 1,
+    };
+    let t = crate::util::now_secs();
+    try_audit(serde_json::json!({
+        "t": t,
+        "phase": "intent",
+        "level": item.level,
+        "what": item.what,
+        "action": label,
+        "frees": item.frees,
+        "planned": planned,
+    }))
+    .map_err(|e| {
+        anyhow::Error::new(crate::util::Refused(format!(
+            "{e:#}; nothing was changed because the change could not be recorded"
+        )))
+    })?;
+    let (mut completed, mut failed) = (0u64, 0u64);
     let result = match &item.action {
+        Action::RemoveFiles { paths } => {
+            let mut r = Ok(());
+            for f in paths {
+                if kill_switch_active() {
+                    r = Err(anyhow::Error::new(crate::util::Refused(format!(
+                        "actions disabled by {KILL_SWITCH} during selective batch"
+                    ))));
+                    break;
+                }
+                match remove_file_beneath_checked(&f.path, Some(f)) {
+                    Ok(()) => completed += 1,
+                    Err(e) => {
+                        failed += 1;
+                        r = Err(e);
+                        break;
+                    }
+                }
+            }
+            r
+        }
+        single => {
+            let r = apply_single(single);
+            if r.is_ok() {
+                completed = 1;
+            } else {
+                failed = 1;
+            }
+            r
+        }
+    };
+    let recorded = try_audit(serde_json::json!({
+        "t": crate::util::now_secs(),
+        "phase": "result",
+        "level": item.level,
+        "what": item.what,
+        "action": label,
+        "frees": item.frees,
+        "ok": result.is_ok(),
+        "completed": completed,
+        "failed": failed,
+        "skipped": planned.saturating_sub(completed + failed),
+        "error": result.as_ref().err().map(|e| format!("{e:#}")),
+    }));
+    match (result, recorded) {
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(a)) => Err(e.context(format!("{a:#}"))),
+        (Ok(()), Err(a)) => {
+            Err(a.context("the change was made but its audit record could not be written"))
+        }
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// Every action except the selective batch, which `apply` counts per file.
+fn apply_single(action: &Action) -> Result<()> {
+    match action {
         Action::Run { program, args } => {
             let out = crate::util::command(program)
                 .args(args)
@@ -900,12 +1100,8 @@ pub fn apply(item: &Item) -> Result<()> {
         }
         Action::Remove { path } => remove_file_beneath(path),
         Action::RemoveFiles { paths } => {
-            for p in paths {
-                crate::refuse_unless!(
-                    !Path::new(KILL_SWITCH).exists(),
-                    "actions disabled by {KILL_SWITCH} during selective batch"
-                );
-                remove_file_beneath(p)?;
+            for f in paths {
+                remove_file_beneath_checked(&f.path, Some(f))?;
             }
             Ok(())
         }
@@ -918,17 +1114,7 @@ pub fn apply(item: &Item) -> Result<()> {
             tail_and_truncate(path, *keep)
         }
         Action::RemoveTree { path } => remove_tree(path),
-    };
-    audit(serde_json::json!({
-        "t": crate::util::now_secs(),
-        "level": item.level,
-        "what": item.what,
-        "action": action_audit_label(&item.action),
-        "frees": item.frees,
-        "ok": result.is_ok(),
-        "error": result.as_ref().err().map(|e| format!("{e:#}")),
-    }));
-    result
+    }
 }
 
 /// Paths a user may never delete from the browser: the system and the
@@ -1137,7 +1323,6 @@ fn rm_at(
     shown: &Path,
     depth: usize,
 ) -> Result<()> {
-    use std::ffi::CStr;
     anyhow::ensure!(
         depth < 4096,
         "{} is nested too deeply to delete safely",
@@ -1178,34 +1363,14 @@ fn rm_at(
         );
     }
     // List the entries first, then delete them, through this fd only.
-    let mut names: Vec<std::ffi::CString> = Vec::new();
-    {
-        // SAFETY: dup of our fd; fdopendir takes ownership of the copy.
-        let d = unsafe { libc::fdopendir(libc::dup(fd)) };
-        if d.is_null() {
+    let names = match list_dir_fd(fd) {
+        Ok(n) => n,
+        Err(e) => {
             // SAFETY: closing our own fd.
             unsafe { libc::close(fd) };
-            anyhow::bail!(
-                "listing {}: {}",
-                shown.display(),
-                std::io::Error::last_os_error()
-            );
+            return Err(e.context(format!("listing {}", shown.display())));
         }
-        loop {
-            // SAFETY: d is a valid DIR*.
-            let e = unsafe { libc::readdir(d) };
-            if e.is_null() {
-                break;
-            }
-            // SAFETY: d_name is NUL-terminated within the dirent.
-            let n = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
-            if n.to_bytes() != b"." && n.to_bytes() != b".." {
-                names.push(n.to_owned());
-            }
-        }
-        // SAFETY: closing the DIR* we opened.
-        unsafe { libc::closedir(d) };
-    }
+    };
     let mut result = Ok(());
     for n in &names {
         let child = shown.join(std::ffi::OsStr::new(
@@ -1228,6 +1393,40 @@ fn rm_at(
         std::io::Error::last_os_error()
     );
     Ok(())
+}
+
+/// The entry names of an open directory (without . and ..), read through a
+/// duplicate of `fd`; `fd` itself stays open and owned by the caller. Every
+/// descriptor this opens is closed again, also when listing fails.
+fn list_dir_fd(fd: libc::c_int) -> Result<Vec<std::ffi::CString>> {
+    use std::ffi::CStr;
+    // SAFETY: dup of a descriptor the caller keeps open.
+    let copy = unsafe { libc::dup(fd) };
+    anyhow::ensure!(copy >= 0, "dup: {}", std::io::Error::last_os_error());
+    // SAFETY: fdopendir takes ownership of `copy` only when it succeeds.
+    let d = unsafe { libc::fdopendir(copy) };
+    if d.is_null() {
+        let e = std::io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so `copy` is still ours to close.
+        unsafe { libc::close(copy) };
+        anyhow::bail!("{e}");
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: d is a valid DIR*.
+        let e = unsafe { libc::readdir(d) };
+        if e.is_null() {
+            break;
+        }
+        // SAFETY: d_name is NUL-terminated within the dirent.
+        let n = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
+        if n.to_bytes() != b"." && n.to_bytes() != b".." {
+            names.push(n.to_owned());
+        }
+    }
+    // SAFETY: closing the DIR* we opened (this closes `copy`).
+    unsafe { libc::closedir(d) };
+    Ok(names)
 }
 
 /// Open the directory `dir` without following a symlink anywhere on the
@@ -1313,6 +1512,14 @@ fn split_parent(path: &Path) -> Result<(PathBuf, std::ffi::CString)> {
 /// Remove one regular file that no process has open, through its parent
 /// directory handle (never through a symlink).
 pub fn remove_file_beneath(path: &Path) -> Result<()> {
+    remove_file_beneath_checked(path, None)
+}
+
+/// As `remove_file_beneath`; with `expect`, the no-follow stat of the name
+/// must also show the planned identity (device, inode, mtime, size, and one
+/// link where the plan promised it), both before the open-file check and
+/// immediately before the unlink.
+fn remove_file_beneath_checked(path: &Path, expect: Option<&PlannedFile>) -> Result<()> {
     use std::os::fd::AsRawFd;
     let (parent, name) = split_parent(path)?;
     let dir = open_dir_nofollow(&parent)?;
@@ -1322,6 +1529,9 @@ pub fn remove_file_beneath(path: &Path) -> Result<()> {
         "{} is no longer a regular file",
         path.display()
     );
+    if let Some(f) = expect {
+        f.matches(&st)?;
+    }
     let open = open_files();
     crate::refuse_unless!(
         open.as_ref()
@@ -1337,6 +1547,9 @@ pub fn remove_file_beneath(path: &Path) -> Result<()> {
         "{} changed while planning; skipped",
         path.display()
     );
+    if let Some(f) = expect {
+        f.matches(&now)?;
+    }
     // SAFETY: dir is open; name is NUL-terminated.
     let r = unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
     anyhow::ensure!(
@@ -2000,5 +2213,198 @@ mod tests {
             "x.log.5 is open, so only x.log.4 goes"
         );
         std::fs::remove_dir_all(&r).unwrap();
+    }
+
+    fn planned(p: &Path) -> PlannedFile {
+        let m = std::fs::symlink_metadata(p).unwrap();
+        PlannedFile {
+            path: p.to_path_buf(),
+            dev: m.dev(),
+            ino: m.ino(),
+            mtime: m.mtime(),
+            size: m.len(),
+            single_link: true,
+        }
+    }
+
+    fn files_item(paths: Vec<PlannedFile>) -> Item {
+        Item {
+            level: 4,
+            what: "selective".into(),
+            action: Action::RemoveFiles { paths },
+            frees: 1,
+            provenance: Provenance::Unprovenanced,
+        }
+    }
+
+    /// Records of this thread's test audit log, as JSON values.
+    fn audit_lines(log: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_same_name_replacement_is_never_removed_by_a_selective_batch() {
+        let d = tmp("replace");
+        set_test_audit_log(Some(d.join("audit.log")));
+        let f = d.join("old.crate");
+        std::fs::write(&f, vec![b'x'; 100]).unwrap();
+        let plan = planned(&f);
+        // Replaced by a new file of the same name (another inode).
+        std::fs::remove_file(&f).unwrap();
+        std::fs::write(&f, b"new and precious").unwrap();
+        assert!(apply(&files_item(vec![plan.clone()])).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"new and precious");
+        assert!(check(&files_item(vec![plan])).is_err(), "dry run agrees");
+        // Same inode, changed in place (size and mtime): refused too.
+        let g = d.join("inplace.crate");
+        std::fs::write(&g, vec![b'x'; 100]).unwrap();
+        let plan = planned(&g);
+        std::fs::write(&g, vec![b'y'; 300]).unwrap();
+        assert!(apply(&files_item(vec![plan])).is_err());
+        assert!(g.exists());
+        // A second hard link where one was promised: refused.
+        let h = d.join("linked.crate");
+        std::fs::write(&h, b"h").unwrap();
+        let plan = planned(&h);
+        std::fs::hard_link(&h, d.join("other-name")).unwrap();
+        assert!(apply(&files_item(vec![plan])).is_err());
+        assert!(h.exists());
+        // The planned file itself is removed.
+        let k = d.join("keep-plan.crate");
+        std::fs::write(&k, b"k").unwrap();
+        let plan = planned(&k);
+        assert!(check(&files_item(vec![plan.clone()]))
+            .unwrap()
+            .contains("1 selected files"));
+        apply(&files_item(vec![plan])).unwrap();
+        assert!(!k.exists());
+        set_test_audit_log(None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_partial_batch_is_audited_with_its_counts() {
+        let d = tmp("partial");
+        let log = d.join("audit.log");
+        set_test_audit_log(Some(log.clone()));
+        let a = d.join("a.crate");
+        let b = d.join("b.crate");
+        let c = d.join("c.crate");
+        for f in [&a, &b, &c] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let plan = vec![planned(&a), planned(&b), planned(&c)];
+        // b disappears before the batch: a goes, b fails, c is skipped.
+        std::fs::remove_file(&b).unwrap();
+        assert!(apply(&files_item(plan)).is_err());
+        assert!(!a.exists() && c.exists());
+        let recs = audit_lines(&log);
+        assert_eq!(recs.len(), 2, "{recs:?}");
+        assert_eq!(recs[0]["phase"], "intent");
+        assert_eq!(recs[0]["planned"], 3);
+        assert_eq!(recs[1]["phase"], "result");
+        assert_eq!(recs[1]["ok"], false);
+        assert_eq!(recs[1]["completed"], 1);
+        assert_eq!(recs[1]["failed"], 1);
+        assert_eq!(recs[1]["skipped"], 1);
+        set_test_audit_log(None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nothing_changes_when_the_audit_log_cannot_be_written() {
+        let d = tmp("noaudit");
+        // The log's folder is a regular file: the log cannot be opened.
+        std::fs::write(d.join("notadir"), b"").unwrap();
+        set_test_audit_log(Some(d.join("notadir/audit.log")));
+        let f = d.join("x.log.1");
+        std::fs::write(&f, b"x").unwrap();
+        let r = apply(&Item {
+            level: 2,
+            what: "x".into(),
+            action: Action::Remove { path: f.clone() },
+            frees: 1,
+            provenance: Provenance::Unprovenanced,
+        });
+        let e = r.unwrap_err();
+        assert!(e.downcast_ref::<crate::util::Refused>().is_some(), "{e:#}");
+        assert!(f.exists(), "the change is refused, not made unrecorded");
+        assert!(try_audit(serde_json::json!({})).is_err());
+        audit(serde_json::json!({})); // best effort: no panic
+        set_test_audit_log(None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_kill_switch_stops_every_action_before_anything_is_written() {
+        let d = tmp("kill");
+        let log = d.join("audit.log");
+        set_test_audit_log(Some(log.clone()));
+        std::fs::write(d.join("disable-actions"), b"").unwrap();
+        set_test_kill_switch(Some(d.join("disable-actions")));
+        let f = d.join("x.crate");
+        std::fs::write(&f, b"x").unwrap();
+        let it = files_item(vec![planned(&f)]);
+        assert!(apply(&it).is_err());
+        assert!(check(&it).is_err());
+        assert!(f.exists());
+        assert!(audit_lines(&log).is_empty());
+        set_test_kill_switch(None);
+        set_test_audit_log(None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_process_fd_folder_means_open_files_cannot_be_verified() {
+        let d = tmp("fakeproc");
+        // A "process" whose fd folder cannot be listed (not a folder).
+        std::fs::create_dir_all(d.join("123")).unwrap();
+        std::fs::write(d.join("123/fd"), b"").unwrap();
+        // An exited process (no fd folder) is fine either way.
+        std::fs::create_dir_all(d.join("456")).unwrap();
+        std::fs::create_dir_all(d.join("self")).unwrap();
+        assert!(scan_open_files(&d, true).is_none(), "strict: cannot verify");
+        assert!(scan_open_files(&d, false).is_some_and(|s| s.is_empty()));
+        // A readable fd folder with a link to a real file.
+        std::fs::remove_file(d.join("123/fd")).unwrap();
+        std::fs::create_dir_all(d.join("123/fd")).unwrap();
+        std::fs::write(d.join("target"), b"t").unwrap();
+        std::os::unix::fs::symlink(d.join("target"), d.join("123/fd/3")).unwrap();
+        std::os::unix::fs::symlink(d.join("gone"), d.join("123/fd/4")).unwrap();
+        let m = std::fs::metadata(d.join("target")).unwrap();
+        let strict = scan_open_files(&d, true).unwrap();
+        assert!(strict.contains(&(m.dev(), m.ino())));
+        assert!(scan_open_files(&d.join("missing"), true).is_none());
+        assert!(!open_now().is_empty() || unsafe { libc::geteuid() } != 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn listing_a_folder_descriptor_never_leaks_its_copy() {
+        use std::os::fd::AsRawFd;
+        let d = tmp("fdleak");
+        let f = d.join("plain-file");
+        std::fs::write(&f, b"x").unwrap();
+        let file = std::fs::File::open(&f).unwrap();
+        let links_to_f = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|e| std::fs::read_link(e.path()).is_ok_and(|t| t == f))
+                .count()
+        };
+        assert_eq!(links_to_f(), 1);
+        // fdopendir fails on a non-folder descriptor: the dup must be closed.
+        assert!(list_dir_fd(file.as_raw_fd()).is_err());
+        assert_eq!(links_to_f(), 1, "the duplicate descriptor leaked");
+        assert!(list_dir_fd(-1).is_err());
+        let dir = std::fs::File::open(&d).unwrap();
+        let names = list_dir_fd(dir.as_raw_fd()).unwrap();
+        assert_eq!(names, vec![std::ffi::CString::new("plain-file").unwrap()]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

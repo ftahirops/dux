@@ -240,9 +240,19 @@ pub fn parse_numbers(s: &str, n: usize) -> Result<Vec<usize>, String> {
 /// Which suggestions a typed choice picks.
 pub fn choose(word: &str, s: &[Suggestion]) -> Result<Vec<usize>, String> {
     let applicable = |i: usize| s[i].item.is_some();
+    // A selective file batch (a migrated cleaner plan) is picked by number
+    // only, never swept up by a word or --apply-safe / --apply-all.
+    let selective = |x: &Suggestion| {
+        matches!(
+            x.item.as_ref().map(|i| &i.action),
+            Some(Action::RemoveFiles { .. })
+        )
+    };
     let by = |f: &dyn Fn(&Suggestion) -> bool| {
         (0..s.len())
-            .filter(|&i| applicable(i) && s[i].safety != Safety::Risky && f(&s[i]))
+            .filter(|&i| {
+                applicable(i) && s[i].safety != Safety::Risky && !selective(&s[i]) && f(&s[i])
+            })
             .collect()
     };
     Ok(match word.trim().to_ascii_lowercase().as_str() {
@@ -286,13 +296,25 @@ fn read_line(prompt: &str) -> String {
     line.trim().to_string()
 }
 
-/// The path a suggestion would change, if any.
+/// The path a suggestion would change, if any. For a selective file batch
+/// this is the deepest folder holding every file (`cleanup::targets` lists
+/// each file).
 pub fn target_path(s: &Suggestion) -> Option<String> {
     match &s.item.as_ref()?.action {
         Action::Remove { path }
         | Action::TailAndTruncate { path, .. }
         | Action::RemoveTree { path } => Some(path.to_string_lossy().into_owned()),
-        Action::Run { .. } | Action::RemoveFiles { .. } => None,
+        Action::RemoveFiles { paths } => {
+            let mut it = paths.iter().filter_map(|f| f.path.parent());
+            let mut common = it.next()?.to_path_buf();
+            for d in it {
+                while !d.starts_with(&common) {
+                    common = common.parent()?.to_path_buf();
+                }
+            }
+            Some(common.to_string_lossy().into_owned())
+        }
+        Action::Run { .. } => None,
     }
 }
 
@@ -749,5 +771,206 @@ mod tests {
             offer("test", sample(), &risky).is_err(),
             "RISKY via --select is refused"
         );
+    }
+
+    fn selective(safety: Safety) -> Suggestion {
+        let f = |p: &str| crate::cleanup::PlannedFile {
+            path: p.into(),
+            dev: 1,
+            ino: 2,
+            mtime: 3,
+            size: 4,
+            single_link: true,
+        };
+        suggestion(
+            safety,
+            "cargo cache files".into(),
+            "w",
+            "u",
+            5 << 20,
+            Some(it(
+                Action::RemoveFiles {
+                    paths: vec![
+                        f("/home/a/.cargo/registry/cache/x/a.crate"),
+                        f("/home/a/.cargo/registry/cache/y/b.crate"),
+                    ],
+                },
+                5 << 20,
+            )),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_selective_batch_is_picked_by_number_only() {
+        // Even a batch rated SAFE (as a migrated plan once was) is never
+        // swept up by `safe`, `all` or --apply-safe / --apply-all.
+        let mut s = sample();
+        s.push(selective(Safety::Safe));
+        s.push(selective(Safety::Caution));
+        for w in ["safe", "all", "remove", "clean", "truncate"] {
+            let picked = choose(w, &s).unwrap();
+            assert!(
+                !picked.contains(&5) && !picked.contains(&6),
+                "{w}: {picked:?}"
+            );
+        }
+        assert_eq!(choose("6,7", &s).unwrap(), vec![5, 6]);
+    }
+
+    #[test]
+    fn a_selective_batch_names_its_folder_for_never_touch_checks() {
+        assert_eq!(
+            target_path(&selective(Safety::Caution)).as_deref(),
+            Some("/home/a/.cargo/registry/cache")
+        );
+        assert_eq!(group(&selective(Safety::Caution)), "Tool caches");
+        assert_eq!(target_path(&sample()[2]), None, "a command has no path");
+        assert_eq!(target_path(&sample()[4]), None, "manual only");
+        assert_eq!(target_path(&sample()[1]).as_deref(), Some("/var/log/big"));
+    }
+
+    #[test]
+    fn helpers_rate_and_group_every_kind() {
+        assert_eq!(Safety::Caution.label(), "CAUTION");
+        let r = risky("held".into(), "why", "restart it".into(), 9);
+        assert!(r.item.is_none() && r.safety == Safety::Risky);
+        assert_eq!(group(&r), "Explained only");
+        let d = delete_file("/srv/big.iso", "big", 7);
+        assert_eq!(d.safety, Safety::Risky);
+        let v = delete_volume("data", 7);
+        assert_eq!(group(&v), "Docker");
+        assert_eq!(v.with_category("X").category, Some("X"));
+        let run = |p: &str, a: &[&str]| {
+            assess(it(
+                Action::Run {
+                    program: p.into(),
+                    args: a.iter().map(|s| s.to_string()).collect(),
+                },
+                1,
+            ))
+        };
+        for (p, a, want, grp) in [
+            (
+                "journalctl",
+                vec!["--vacuum-size=1G"],
+                Safety::Safe,
+                "Journal",
+            ),
+            ("apt-get", vec!["clean"], Safety::Safe, "Packages"),
+            ("dnf", vec!["clean", "packages"], Safety::Safe, "Packages"),
+            ("systemd-tmpfiles", vec!["--clean"], Safety::Safe, "System"),
+            (
+                "docker",
+                vec!["builder", "prune", "-f"],
+                Safety::Safe,
+                "Docker",
+            ),
+            (
+                "docker",
+                vec!["image", "prune", "-f"],
+                Safety::Safe,
+                "Docker",
+            ),
+            ("podman", vec!["rm", "c1"], Safety::Risky, "Docker"),
+            (
+                "docker",
+                vec!["image", "rm", "i"],
+                Safety::Caution,
+                "Docker",
+            ),
+            (
+                "docker",
+                vec!["container", "prune"],
+                Safety::Risky,
+                "Docker",
+            ),
+            (
+                "logrotate",
+                vec!["-f", "/etc/logrotate.d/x"],
+                Safety::Caution,
+                "Logs",
+            ),
+            ("go", vec!["clean", "-cache"], Safety::Caution, "System"),
+        ] {
+            let x = run(p, &a);
+            assert_eq!(x.safety, want, "{p} {a:?}");
+            assert_eq!(group(&x), grp, "{p}");
+        }
+        let rm = |p: &str, level: u8| {
+            let mut i = it(Action::Remove { path: p.into() }, 1);
+            i.level = level;
+            assess(i)
+        };
+        assert_eq!(group(&rm("/var/crash/core.1", 3)), "System");
+        assert_eq!(group(&rm("/var/log/a.1", 2)), "Logs");
+        assert_eq!(group(&rm("/srv/x", 4)), "Big files");
+        let tail = |p: &str| {
+            assess(it(
+                Action::TailAndTruncate {
+                    path: p.into(),
+                    keep: 1,
+                },
+                1,
+            ))
+        };
+        assert_eq!(
+            group(&tail("/var/lib/docker/containers/a/a-json.log")),
+            "Docker"
+        );
+        assert_eq!(group(&tail("/var/log/app.log")), "Logs");
+        assert_eq!(
+            group(&assess(it(
+                Action::RemoveTree {
+                    path: "/p/target".into()
+                },
+                1
+            ))),
+            "Projects"
+        );
+    }
+
+    #[test]
+    fn offer_lists_and_dry_runs_without_changing_anything() {
+        // Listing only (no flags) and an empty list.
+        assert_eq!(offer("t", Vec::new(), &FixArgs::default()).unwrap(), 0);
+        // no_fix: never prompt, even when the tests run on a terminal.
+        let fix = FixArgs {
+            fix: true,
+            no_fix: true,
+            ..FixArgs::default()
+        };
+        // Not a terminal under cargo test: listed, nothing applied.
+        assert_eq!(offer("t", sample(), &fix).unwrap(), 0);
+        // Everything small: only the summary line without --details.
+        assert_eq!(offer("t", sample(), &fix).unwrap(), 0);
+        let details = FixArgs {
+            fix: true,
+            no_fix: true,
+            details: true,
+            ..FixArgs::default()
+        };
+        assert_eq!(offer("t", sample(), &details).unwrap(), 0);
+        // A dry run checks every pick and changes nothing.
+        let dry = FixArgs {
+            dry_run: true,
+            no_fix: true,
+            details: true,
+            ..FixArgs::default()
+        };
+        assert_eq!(offer("t", sample(), &dry).unwrap(), 0);
+        let dry_sel = FixArgs {
+            dry_run: true,
+            details: true,
+            select: Some("1".into()),
+            ..FixArgs::default()
+        };
+        assert_eq!(offer("t", sample(), &dry_sel).unwrap(), 0);
+        let bad = FixArgs {
+            select: Some("99".into()),
+            details: true,
+            ..FixArgs::default()
+        };
+        assert!(offer("t", sample(), &bad).is_err());
     }
 }
