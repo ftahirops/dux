@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{channel, Receiver, Sender};
+
 use std::sync::Arc;
 
 /// A folder is walked again at most this often.
@@ -28,10 +29,10 @@ const MIN_FILE_RATE: f64 = (1 << 20) as f64;
 /// A rescan rewrites the snapshot only when the folder changed this much.
 const PATCH_MIN: u64 = 64 << 20;
 
+/// One look at what is being written, sent to the rescan thread.
 struct Request {
-    mount: String,
-    folder: String,
-    writer: String,
+    growing: Vec<String>,
+    now: i64,
 }
 
 struct Done {
@@ -41,89 +42,23 @@ struct Done {
     result: anyhow::Result<(DirNode, Vec<FoundFile>)>,
 }
 
-pub struct Rescanner {
-    live: crate::live::Sampler,
-    last_look: i64,
+/// Files being written right now (`dux io`), for the rescan thread.
+pub type WritingFn = Box<dyn FnMut() -> Vec<crate::live::FileIo> + Send>;
+
+/// The rescan thread's own state: the /proc scan of files being written
+/// and the walk both run there, never on the sentinel's main loop.
+struct Looker {
+    writing: WritingFn,
     walked: HashMap<String, i64>,
-    alerted: HashMap<String, i64>,
-    /// Each folder's size at the last full walk: (snapshot time, bytes).
-    /// Patches change the snapshot, so growth is measured from here.
-    baseline: HashMap<String, (i64, u64)>,
-    tx: Sender<Request>,
-    rx: Receiver<Done>,
-    busy: bool,
-    dir: PathBuf,
-    last_request: i64,
 }
 
-impl Rescanner {
-    pub fn new(snapshot_dir: PathBuf) -> Rescanner {
-        let (tx, req_rx) = channel::<Request>();
-        let (done_tx, rx) = channel::<Done>();
-        let _ = std::thread::Builder::new()
-            .name("dux-rescan".into())
-            .spawn(move || {
-                // Lowest CPU and I/O priority, like the full walks.
-                // SAFETY: setpriority/ioprio_set on the calling thread.
-                unsafe {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-                    libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
-                }
-                for r in req_rx {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        crate::walker::walk_with(
-                            &r.folder,
-                            1,
-                            crate::gather::report_walk_options(None),
-                        )
-                    }))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the rescan panicked")))
-                    .map(|(t, f)| (t.root, f));
-                    if done_tx
-                        .send(Done {
-                            mount: r.mount,
-                            folder: r.folder,
-                            writer: r.writer,
-                            result,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            });
-        Rescanner {
-            live: crate::live::Sampler::writers_only(MIN_FILE_RATE),
-            last_look: 0,
-            walked: HashMap::new(),
-            alerted: HashMap::new(),
-            baseline: HashMap::new(),
-            tx,
-            rx,
-            busy: false,
-            dir: snapshot_dir,
-            last_request: 0,
-        }
-    }
-
-    /// `growing`: mounts that grow fast now. Starts at most one rescan.
-    pub fn tick(&mut self, growing: &[String], now: i64) {
-        if growing.is_empty()
-            || self.busy
-            || now - self.last_look < LOOK_EVERY
-            || now - self.last_request < ANY_GAP
-        {
-            return;
-        }
-        self.last_look = now;
-        let live = self.live.sample();
-        // The folder of each growing file, on a growing disk, biggest growth first.
+impl Looker {
+    /// The folder to rescan: the fastest-growing file's folder on a growing
+    /// disk, not walked within `MIN_GAP`. (folder, mount, writer).
+    fn pick(&mut self, growing: &[String], now: i64) -> Option<(String, String, String)> {
+        let writing = (self.writing)();
         let mut best: Option<(f64, String, String, String)> = None;
-        for f in live
-            .writing
-            .iter()
-            .filter(|f| f.growth_bps >= MIN_FILE_RATE)
-        {
+        for f in writing.iter().filter(|f| f.growth_bps >= MIN_FILE_RATE) {
             let Some((folder, _)) = f.path.rsplit_once('/') else {
                 continue;
             };
@@ -152,29 +87,133 @@ impl Rescanner {
                 ));
             }
         }
-        if let Some((_, folder, mount, writer)) = best {
-            self.walked.insert(folder.clone(), now);
-            self.walked.retain(|_, t| now - *t < 3600);
-            if self
-                .tx
-                .send(Request {
-                    mount,
-                    folder,
-                    writer,
-                })
-                .is_ok()
-            {
-                self.busy = true;
-                self.last_request = now;
+        let (_, folder, mount, writer) = best?;
+        self.walked.insert(folder.clone(), now);
+        self.walked.retain(|_, t| now - *t < 3600);
+        Some((folder, mount, writer))
+    }
+}
+
+pub struct Rescanner {
+    last_look: i64,
+    alerted: HashMap<String, i64>,
+    /// Each folder's size at the last full walk: (snapshot time, bytes).
+    /// Patches change the snapshot, so growth is measured from here.
+    baseline: HashMap<String, (i64, u64)>,
+    tx: Option<Sender<Request>>,
+    rx: Receiver<Option<Done>>,
+    busy: bool,
+    dir: PathBuf,
+    last_request: i64,
+    /// Growth that makes an alert (`ALERT_BYTES`; smaller in tests).
+    alert_bytes: u64,
+}
+
+impl Rescanner {
+    pub fn new(snapshot_dir: PathBuf) -> Rescanner {
+        let mut live = crate::live::Sampler::writers_only(MIN_FILE_RATE);
+        Rescanner::with_writing(snapshot_dir, Box::new(move || live.sample().writing))
+    }
+
+    /// With a given source of files being written (tests).
+    pub fn with_writing(snapshot_dir: PathBuf, writing: WritingFn) -> Rescanner {
+        let (tx, req_rx) = channel::<Request>();
+        let (done_tx, rx) = channel::<Option<Done>>();
+        let mut looker = Looker {
+            writing,
+            walked: HashMap::new(),
+        };
+        let spawned = crate::util::spawn_named("dux-rescan", move || {
+            // Lowest CPU and I/O priority, like the full walks.
+            // SAFETY: setpriority/ioprio_set on the calling thread.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
             }
+            for r in req_rx {
+                // A panic in the look or the walk is caught: the thread goes
+                // on and the main loop always gets an answer.
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (folder, mount, writer) = looker.pick(&r.growing, r.now)?;
+                    let result = crate::walker::walk_with(
+                        &folder,
+                        1,
+                        crate::gather::report_walk_options(None),
+                    )
+                    .map(|(t, f)| (t.root, f));
+                    Some(Done {
+                        mount,
+                        folder,
+                        writer,
+                        result,
+                    })
+                }))
+                .unwrap_or_else(|p| {
+                    tracing::error!("the rescan panicked: {}", crate::util::panic_text(&*p));
+                    None
+                });
+                if done_tx.send(done).is_err() {
+                    return;
+                }
+            }
+        });
+        if let Err(e) = &spawned {
+            tracing::warn!("cannot start the rescan thread: {e}");
         }
+        Rescanner {
+            last_look: 0,
+            alerted: HashMap::new(),
+            baseline: HashMap::new(),
+            tx: spawned.is_ok().then_some(tx),
+            rx,
+            busy: false,
+            dir: snapshot_dir,
+            last_request: 0,
+            alert_bytes: ALERT_BYTES,
+        }
+    }
+
+    /// `growing`: mounts that grow fast now. Asks the rescan thread to look
+    /// at what is being written and rescan at most one folder.
+    pub fn tick(&mut self, growing: &[String], now: i64) {
+        if growing.is_empty()
+            || self.busy
+            || now - self.last_look < LOOK_EVERY
+            || now - self.last_request < ANY_GAP
+        {
+            return;
+        }
+        self.last_look = now;
+        let Some(tx) = &self.tx else { return };
+        if tx
+            .send(Request {
+                growing: growing.to_vec(),
+                now,
+            })
+            .is_ok()
+        {
+            self.busy = true;
+        } else {
+            self.tx = None;
+        }
+    }
+
+    /// Whether a look or rescan is in progress.
+    #[cfg(test)]
+    pub fn busy(&self) -> bool {
+        self.busy
     }
 
     /// A finished rescan: patch it into the snapshot; an alert if the folder
     /// grew by `ALERT_BYTES` or more since the snapshot.
-    pub fn collect(&mut self, host: &str, now: i64) -> Option<Alert> {
+    /// `now` is the monotonic clock (for the alert gap); `wall` is compared
+    /// with the snapshot's own time.
+    pub fn collect(&mut self, host: &str, now: i64, wall: i64) -> Option<Alert> {
         let done = self.rx.try_recv().ok()?;
         self.busy = false;
+        // A look that found nothing to rescan.
+        let done = done?;
+        self.last_request = now;
         let (node, found) = match done.result {
             Ok(x) => x,
             Err(e) => {
@@ -206,9 +245,9 @@ impl Rescanner {
             })
             .or_insert((at, old))
             .1;
-        self.baseline.retain(|_, (t, _)| now - *t < 3 * 3600);
+        self.baseline.retain(|_, (t, _)| wall - *t < 3 * 3600);
         let grew = after.saturating_sub(base);
-        if grew < ALERT_BYTES {
+        if grew < self.alert_bytes {
             return None;
         }
         let key = format!("growing:{}", done.folder);
@@ -216,7 +255,7 @@ impl Rescanner {
             return None;
         }
         self.alerted.insert(key.clone(), now);
-        let mins = ((now - at).max(60)) / 60;
+        let mins = ((wall - at).max(60)) / 60;
         Some(Alert {
             severity: Severity::Warning,
             title: format!(
@@ -424,6 +463,123 @@ mod tests {
             mount_of(&folder, &[root.clone(), "/".into()]),
             Some(root.as_str())
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn writing(path: &str, bps: f64) -> crate::live::FileIo {
+        crate::live::FileIo {
+            path: path.into(),
+            pid: 42,
+            process: "logger".into(),
+            unit: "app.service".into(),
+            growth_bps: bps,
+            ..Default::default()
+        }
+    }
+
+    fn wait_collect(r: &mut Rescanner, now: i64, wall: i64) -> Option<Alert> {
+        for _ in 0..500 {
+            if !r.busy() {
+                return None;
+            }
+            if let Some(a) = r.collect("h", now, wall) {
+                return Some(a);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the rescan did not finish");
+    }
+
+    #[test]
+    fn tick_rescans_the_folder_being_written_off_the_main_loop_and_alerts_on_growth() {
+        let d = std::env::temp_dir().join(format!("dux-rescan-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("data/logs")).unwrap();
+        std::fs::write(d.join("data/logs/a.log"), vec![b'x'; 10_000]).unwrap();
+        let root = d.to_string_lossy().into_owned();
+        let snaps = d.join("snaps");
+        rescan_all(&root, &snaps, 1, None).unwrap();
+        let file = format!("{root}/data/logs/a.log");
+        let files = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            writing(&file, 50.0 * (1 << 20) as f64),
+            writing("/elsewhere/x.log", 99.0 * (1 << 20) as f64),
+            writing(&format!("{root}/top.log"), 80.0 * (1 << 20) as f64),
+            writing(&format!("{root}/data/slow.log"), 1.0),
+        ]));
+        let f2 = files.clone();
+        let mut r =
+            Rescanner::with_writing(snaps.clone(), Box::new(move || f2.lock().unwrap().clone()));
+        r.alert_bytes = 1 << 20;
+        // Nothing growing: nothing asked.
+        r.tick(&[], 1000);
+        assert!(!r.busy());
+        std::fs::write(&file, vec![b'x'; 3 << 20]).unwrap();
+        r.tick(std::slice::from_ref(&root), 1000);
+        assert!(r.busy());
+        // Only one at a time.
+        r.tick(std::slice::from_ref(&root), 1100);
+        let wall = crate::util::now_secs();
+        let a = wait_collect(&mut r, 1001, wall).expect("grew 3 MiB over a 1 MiB limit");
+        assert_eq!(a.key, format!("growing:{root}/data/logs"));
+        assert!(
+            a.body.contains("logger (pid 42, app.service)"),
+            "{}",
+            a.body
+        );
+        // Within the gaps nothing new is asked; after them the same folder
+        // is not walked again within a minute, and the alert waits 10 min.
+        r.tick(std::slice::from_ref(&root), 1010);
+        assert!(!r.busy());
+        r.tick(std::slice::from_ref(&root), 1040);
+        assert!(r.busy());
+        assert!(wait_collect(&mut r, 1041, wall).is_none());
+        // A minute later it is walked again; the alert stays quiet.
+        r.tick(std::slice::from_ref(&root), 1100);
+        assert!(wait_collect(&mut r, 1101, wall).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_panicking_look_is_caught_and_the_thread_goes_on() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let mut r = Rescanner::with_writing(
+            std::env::temp_dir(),
+            Box::new(move || {
+                if c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    panic!("boom");
+                }
+                Vec::new()
+            }),
+        );
+        r.tick(&["/".into()], 100);
+        assert!(wait_collect(&mut r, 101, 0).is_none());
+        r.tick(&["/".into()], 200);
+        assert!(r.busy(), "the thread still takes work");
+        assert!(wait_collect(&mut r, 201, 0).is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn snapshot_roots_are_found_by_name() {
+        let d = std::env::temp_dir().join(format!("dux-rescan-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("srv/app/logs")).unwrap();
+        let root = d.join("srv").to_string_lossy().into_owned();
+        let snaps = d.join("snaps");
+        rescan_all(&root, &snaps, 1, None).unwrap();
+        let folder = format!("{root}/app/logs");
+        assert_eq!(snapshot_root_for(&folder, &snaps), Some(root.clone()));
+        assert_eq!(snapshot_root_for("/nowhere/x", &snaps), None);
+        assert!(rescan_folder(&folder, &snaps).unwrap().is_some());
+        // Not inside that snapshot: nothing to patch.
+        assert!(
+            rescan_folder_in(&root, &d.join("snaps").to_string_lossy(), &snaps)
+                .unwrap()
+                .is_none()
+        );
+        assert!(containing_mount("/").is_some());
+        assert_eq!(mount_of("/x/y", &["/a".into()]), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

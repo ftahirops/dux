@@ -203,18 +203,27 @@ impl Settings {
         };
         let dur = |k: &str, d: Duration| -> Result<Duration> {
             match get(k) {
-                Some(v) => Ok(Duration::from_secs(
-                    crate::util::parse_duration(&v).with_context(|| format!("{k}={v}"))? as u64,
-                )),
+                Some(v) => {
+                    let n = crate::util::parse_duration(&v).with_context(|| format!("{k}={v}"))?;
+                    anyhow::ensure!(
+                        n <= crate::config::MAX_DURATION_SECS,
+                        "{k}={v} is longer than a year"
+                    );
+                    Ok(Duration::from_secs(n as u64))
+                }
                 None => Ok(d),
             }
         };
+        // Range-checked (spec CFG-3): a negative, NaN or huge value is an
+        // error naming the setting, never silently cast.
         let num = |k: &str, d: f64| -> Result<f64> {
             match get(k) {
-                Some(v) => v.parse().with_context(|| format!("{k}={v}")),
+                Some(v) => crate::config::check_number(k, &v)
+                    .map_err(|why| anyhow::anyhow!("{k}={v}: {why}")),
                 None => Ok(d),
             }
         };
+        num("DUX_NOTIFY_TIMEOUT", 10.0)?;
         s.interval = dur("DUX_SENTINEL_INTERVAL", s.interval)?;
         s.fast_interval = dur("DUX_SENTINEL_FAST_INTERVAL", s.fast_interval)?;
         s.warn_pct = pct("DUX_WARN_PCT", s.warn_pct)?;
@@ -256,7 +265,7 @@ impl Settings {
             s.walk_trigger_bytes =
                 parse_bytes(&v).with_context(|| format!("DUX_WALK_TRIGGER={v}"))?;
         }
-        s.walk_threads = (num("DUX_WALK_THREADS", s.walk_threads as f64)? as usize).clamp(1, 16);
+        s.walk_threads = num("DUX_WALK_THREADS", s.walk_threads as f64)? as usize;
         s.auto = crate::auto::Policy::from_raw(&get)?;
         if get("DUX_AUTO_CLEANUP_LEVEL").is_some_and(|v| v != "0") {
             // AUTO-1: the old level setting never turns the new cleanup on.
@@ -299,6 +308,11 @@ impl Settings {
         anyhow::ensure!(
             s.walk_every >= Duration::from_secs(1),
             "DUX_WALK_EVERY must be at least 1s"
+        );
+        // Growth needs a minute of history inside the window.
+        anyhow::ensure!(
+            s.window >= Duration::from_secs(60),
+            "DUX_BURST_WINDOW must be at least 1m"
         );
         Ok(s)
     }
@@ -386,9 +400,18 @@ pub fn tmpfs_contents(path: &str, used: u64, n: usize) -> String {
 /// Processes holding deleted files under `path` open or mapped, as
 /// "name (pid N)", the most files first.
 fn deleted_holders(path: &str, n: usize) -> Vec<String> {
+    deleted_holders_in(std::path::Path::new("/proc"), path, n)
+}
+
+/// `deleted_holders` over a given /proc; stops after 5 s with what it found.
+fn deleted_holders_in(proc_root: &std::path::Path, path: &str, n: usize) -> Vec<String> {
     let prefix = format!("{}/", path.trim_end_matches('/'));
     let mut found: Vec<(usize, String)> = Vec::new();
-    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+    let start = std::time::Instant::now();
+    for e in std::fs::read_dir(proc_root).into_iter().flatten().flatten() {
+        if start.elapsed() >= Duration::from_secs(5) {
+            break;
+        }
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
@@ -506,14 +529,29 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
 /// every check (in the snapshot folder).
 pub const STATUS_FILE: &str = "status.json";
 
-/// Write the status report atomically.
-fn write_status(dir: &std::path::Path, v: &serde_json::Value) {
-    let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join(format!("{STATUS_FILE}.new"));
-    if std::fs::write(&tmp, v.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(STATUS_FILE));
+/// Write the status report atomically and durably (fsync, rename).
+fn write_status(dir: &std::path::Path, v: &serde_json::Value) -> Result<()> {
+    crate::util::write_atomic(&dir.join(STATUS_FILE), v.to_string().as_bytes())
+}
+
+/// How old a status report is, in seconds. When it was written in this
+/// boot, the monotonic clock is used, so a wall clock step (NTP, a manual
+/// date) neither hides a stopped sentinel nor makes a running one look dead.
+/// Readers (`/api/v1/health`, `/metrics`) should use this.
+#[allow(dead_code)] // for api.rs health_json; wired up outside this module
+pub fn status_age(v: &serde_json::Value, wall_now: i64) -> i64 {
+    let same_boot = v["boot_id"]
+        .as_str()
+        .is_some_and(|b| !b.is_empty() && b == crate::util::boot_id());
+    match v["mono"].as_i64() {
+        Some(m) if same_boot => crate::util::mono_secs() - m,
+        _ => wall_now - v["t"].as_i64().unwrap_or(0),
     }
 }
+
+/// A status report older than this means the sentinel stopped (two missed
+/// minutes plus the slowest check).
+pub const STATUS_STALE_SECS: i64 = 180;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Usage {
@@ -547,6 +585,9 @@ impl Usage {
 static STATVFS_IN_FLIGHT: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Usage checks allowed to hang at once (each holds one thread).
+pub const MAX_HUNG_STATVFS: usize = 8;
+
 /// Filesystem usage, but never blocking for more than 3 seconds: a dead NFS
 /// or CIFS server makes statvfs hang forever, and one hung mount must not stop
 /// alerts for every other disk.
@@ -566,6 +607,11 @@ pub fn statvfs_within(path: &str, limit: std::time::Duration) -> Result<Usage> {
             // A concurrent caller is already checking this mount; skip this
             // round rather than report a false "not responding".
             anyhow::bail!("{path}: another usage check is already running");
+        }
+        // Each hung check holds a thread; never hold more than a few, so
+        // dead network mounts cannot use up the unit's TasksMax.
+        if flight.len() >= MAX_HUNG_STATVFS {
+            anyhow::bail!("{path} is not checked: {} other usage checks are not responding (network filesystems may be down)", flight.len());
         }
         flight.push((path.to_string(), std::time::Instant::now()));
     }
@@ -759,6 +805,21 @@ impl Sampler {
         self.peaks.remove(path)
     }
 
+    /// Forget a mount that is gone.
+    pub fn forget(&mut self, path: &str) {
+        self.peaks.remove(path);
+        self.recent.remove(path);
+        self.spike_sent.remove(&format!("spike:{path}"));
+    }
+
+    /// Whether any state is kept for `path` (tests).
+    #[cfg(test)]
+    fn knows(&self, path: &str) -> bool {
+        self.peaks.contains_key(path)
+            || self.recent.contains_key(path)
+            || self.spike_sent.contains_key(&format!("spike:{path}"))
+    }
+
     /// A level reached by a spike that already went back down (spec RT-3):
     /// alerted once per mount per 10 minutes, and only when no alert at that
     /// level is active already.
@@ -825,6 +886,48 @@ pub struct Sentinel {
     /// own and always alerts once, whatever the "worse" rule says).
     past_wall: std::collections::HashSet<String>,
     was_readonly: HashMap<String, bool>,
+    /// Critical alerts sent in the last hour (their own, higher cap).
+    crit_sent: VecDeque<i64>,
+    crit_suppressed: usize,
+    /// Alert state changed since it was last saved.
+    dirty: bool,
+}
+
+/// Critical alerts per hour at most (all mounts and probes together), or
+/// `max_alerts_per_hour` when that is higher. Criticals are exempt from the
+/// normal cap, but a flapping disk or a flood of probe findings must still
+/// not page someone hundreds of times an hour.
+pub const CRITICAL_MAX_PER_HOUR: usize = 100;
+
+/// Where the alert state is kept between restarts (in the state folder).
+pub const ALERT_STATE_FILE: &str = "alert-state.json";
+
+/// Alert keys that belong to one mount (`kind:<mount path>`).
+const MOUNT_KINDS: [&str; 7] = [
+    "space",
+    "inodes",
+    "fill",
+    "burst",
+    "readonly",
+    "unresponsive",
+    "spike",
+];
+
+fn level_name(l: Level) -> &'static str {
+    match l {
+        Level::Ok => "ok",
+        Level::Warning => "warning",
+        Level::Critical => "critical",
+    }
+}
+
+fn level_from(s: &str) -> Option<Level> {
+    match s {
+        "ok" => Some(Level::Ok),
+        "warning" => Some(Level::Warning),
+        "critical" => Some(Level::Critical),
+        _ => None,
+    }
 }
 
 fn hours_text(h: f64) -> String {
@@ -855,7 +958,163 @@ impl Sentinel {
             wall_eligible: Default::default(),
             past_wall: Default::default(),
             was_readonly: HashMap::new(),
+            crit_sent: VecDeque::new(),
+            crit_suppressed: 0,
+            dirty: false,
         }
+    }
+
+    /// Forget everything about a mount that is gone (spec MON-1: only real,
+    /// mounted filesystems): its history and its alert conditions, so a
+    /// stale alert does not stay active in status.json and /metrics.
+    pub fn forget_mount(&mut self, path: &str) {
+        self.history.remove(path);
+        self.was_readonly.remove(path);
+        self.last_wall.remove(path);
+        let mine = |k: &str| {
+            k.split_once(':')
+                .is_some_and(|(kind, p)| p == path && MOUNT_KINDS.contains(&kind))
+        };
+        let before = self.conds.len();
+        self.conds.retain(|k, _| !mine(k));
+        self.past_wall.retain(|k| !mine(k));
+        self.wall_eligible.retain(|k| !mine(k));
+        if self.conds.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// Mount paths named by alert conditions (`space:/data` ...).
+    pub fn mount_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .conds
+            .keys()
+            .filter_map(|k| k.split_once(':'))
+            .filter(|(kind, _)| MOUNT_KINDS.contains(kind))
+            .map(|(_, p)| p.to_string())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Mounts this sentinel keeps any per-mount state for (tests).
+    #[cfg(test)]
+    fn knows_mount(&self, path: &str) -> bool {
+        self.history.contains_key(path)
+            || self.was_readonly.contains_key(path)
+            || self.last_wall.contains_key(path)
+            || self
+                .conds
+                .keys()
+                .any(|k| k.split_once(':').is_some_and(|(_, p)| p == path))
+    }
+
+    /// Save the alert state, so a restart does not send every active alert
+    /// again (spec MON-10). Times are stored as wall time: the monotonic
+    /// clock starts again at each boot.
+    pub fn save_state(&mut self, dir: &std::path::Path, mono: i64, wall: i64) -> Result<()> {
+        let to_wall = |t: i64| wall - (mono - t).max(0);
+        let conds: serde_json::Map<String, serde_json::Value> = self
+            .conds
+            .iter()
+            .map(|(k, c)| {
+                (
+                    k.clone(),
+                    serde_json::json!({
+                        "level": level_name(c.level),
+                        "last_sent": to_wall(c.last_sent),
+                        "last_value": if c.last_value.is_finite() { c.last_value } else { 0.0 },
+                    }),
+                )
+            })
+            .collect();
+        let v = serde_json::json!({
+            "version": 1,
+            "t": wall,
+            "conds": conds,
+            "sent": self.sent.iter().map(|t| to_wall(*t)).collect::<Vec<_>>(),
+            "crit_sent": self.crit_sent.iter().map(|t| to_wall(*t)).collect::<Vec<_>>(),
+            "walls": self.walls.iter().map(|t| to_wall(*t)).collect::<Vec<_>>(),
+            "last_wall": self.last_wall.iter().map(|(k, t)| (k.clone(), serde_json::json!(to_wall(*t)))).collect::<serde_json::Map<_, _>>(),
+            "past_wall": self.past_wall.iter().collect::<Vec<_>>(),
+        });
+        crate::util::write_atomic(&dir.join(ALERT_STATE_FILE), v.to_string().as_bytes())?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Load the saved alert state. A missing file is a fresh start; a
+    /// damaged one is logged and ignored. Returns the conditions loaded.
+    pub fn load_state(&mut self, dir: &std::path::Path, mono: i64, wall: i64) -> usize {
+        let p = dir.join(ALERT_STATE_FILE);
+        let text = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+            Err(e) => {
+                tracing::warn!("alert state not loaded from {}: {e}", p.display());
+                return 0;
+            }
+        };
+        let v: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) if v["version"].as_i64() == Some(1) && v["conds"].is_object() => v,
+            _ => {
+                tracing::warn!(
+                    "alert state in {} is damaged; starting fresh (active alerts may be sent again)",
+                    p.display()
+                );
+                return 0;
+            }
+        };
+        // Never in the future: a clock that went back counts as "just now".
+        let from_wall = |w: i64| mono - (wall - w).max(0);
+        let recent = |key: &str| -> VecDeque<i64> {
+            let mut d: VecDeque<i64> = v[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_i64())
+                .map(from_wall)
+                .filter(|t| mono - t < 3600)
+                .collect();
+            d.make_contiguous().sort_unstable();
+            d
+        };
+        self.sent = recent("sent");
+        self.crit_sent = recent("crit_sent");
+        self.walls = recent("walls");
+        if let Some(m) = v["last_wall"].as_object() {
+            for (k, t) in m {
+                if let Some(t) = t.as_i64() {
+                    self.last_wall.insert(k.clone(), from_wall(t));
+                }
+            }
+        }
+        if let Some(a) = v["past_wall"].as_array() {
+            self.past_wall
+                .extend(a.iter().filter_map(|x| x.as_str().map(str::to_string)));
+        }
+        let mut n = 0;
+        for (k, c) in v["conds"].as_object().into_iter().flatten() {
+            let (Some(level), Some(sent), Some(value)) = (
+                c["level"].as_str().and_then(level_from),
+                c["last_sent"].as_i64(),
+                c["last_value"].as_f64(),
+            ) else {
+                continue;
+            };
+            self.conds.insert(
+                k.clone(),
+                CondState {
+                    level,
+                    last_sent: from_wall(sent),
+                    last_value: value,
+                    lower_since: None,
+                },
+            );
+            n += 1;
+        }
+        n
     }
 
     /// Bytes per second over the window, using the oldest sample in it.
@@ -883,6 +1142,24 @@ impl Sentinel {
     ///   a threshold cannot flap.
     #[allow(clippy::too_many_arguments)]
     fn judge(
+        &mut self,
+        key: String,
+        level: Level,
+        value: f64,
+        worse: Worse,
+        title: String,
+        body: String,
+        now: i64,
+    ) -> Option<Alert> {
+        let a = self.judge_inner(key, level, value, worse, title, body, now);
+        if a.is_some() {
+            self.dirty = true;
+        }
+        a
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn judge_inner(
         &mut self,
         key: String,
         level: Level,
@@ -1073,7 +1350,7 @@ impl Sentinel {
         } else {
             format!("{name} is {pct:.0}% full")
         };
-        if let Some(mut a) = self.judge(
+        if let Some(a) = self.judge(
             key,
             lvl,
             pct,
@@ -1082,11 +1359,8 @@ impl Sentinel {
             size_line.clone(),
             now,
         ) {
-            // A tmpfs is in RAM: walking it costs milliseconds, so say what
-            // fills it (spec MON-11). Only when an alert is actually sent.
-            if m.fstype == "tmpfs" && lvl != Level::Ok {
-                a.body.push_str(&tmpfs_contents(&path, u.used, 5));
-            }
+            // A tmpfs alert says what fills it (spec MON-11): the caller adds
+            // that off the main loop (`needs_contents`, `tmpfs_contents`).
             out.push(a);
         }
 
@@ -1231,12 +1505,19 @@ impl Sentinel {
         while self.walls.front().is_some_and(|&t| now - t >= 3600) {
             self.walls.pop_front();
         }
+        while self.crit_sent.front().is_some_and(|&t| now - t >= 3600) {
+            self.crit_sent.pop_front();
+        }
+        let crit_cap = CRITICAL_MAX_PER_HOUR.max(self.settings.max_alerts_per_hour);
         let mut out = Vec::new();
         for mut a in alerts {
-            // Criticals always go out; others respect the hourly cap.
-            if a.severity != Severity::Critical
-                && self.sent.len() >= self.settings.max_alerts_per_hour
-            {
+            // Criticals have their own, higher cap; others the normal one.
+            if a.severity == Severity::Critical {
+                if self.crit_sent.len() >= crit_cap {
+                    self.crit_suppressed += 1;
+                    continue;
+                }
+            } else if self.sent.len() >= self.settings.max_alerts_per_hour {
                 self.suppressed += 1;
                 continue;
             }
@@ -1246,6 +1527,17 @@ impl Sentinel {
                     self.suppressed
                 ));
                 self.suppressed = 0;
+            }
+            if self.crit_suppressed > 0 {
+                a.body.push_str(&format!(
+                    "\n({} critical alerts were held back by the hourly limit)",
+                    self.crit_suppressed
+                ));
+                self.crit_suppressed = 0;
+            }
+            self.dirty = true;
+            if a.severity == Severity::Critical {
+                self.crit_sent.push_back(now);
             }
             self.sent.push_back(now);
             let mut wall = false;
@@ -1288,10 +1580,6 @@ pub fn hostname() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown-host".to_string())
-}
-
-fn now_secs() -> i64 {
-    crate::util::now_secs()
 }
 
 fn mounts(settings: &Settings) -> Result<Vec<Mount>> {
@@ -1373,160 +1661,338 @@ pub fn snapshot_report(settings: &Settings) -> Result<String> {
     Ok(s)
 }
 
-/// Run until stopped. With `once`, take one sample, alert on thresholds
-/// (growth needs history, so it is skipped) and exit.
-pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
-    use crate::attrib::{self, WalkScheduler, Writers};
-    let host = hostname();
-    tracing::info!(
-        channels = ?cfg.channels(),
-        interval_s = settings.interval.as_secs(),
-        warn_pct = settings.warn_pct,
-        crit_pct = settings.crit_pct,
-        walk = settings.walk,
-        "dux sentinel started"
-    );
-    let mut mount_list = mounts(&settings)?;
-    let walk_mounts = |ms: &[Mount]| -> Vec<String> {
-        ms.iter()
-            .filter(|m| attrib::walkable(&m.fstype))
-            .map(|m| m.path.clone())
-            .collect()
-    };
-    let mut sched = (settings.walk && !once && !cfg.dry_run).then(|| {
-        let mut s = WalkScheduler::new(
-            settings.walk_every.as_secs() as i64,
-            settings.walk_min_gap.as_secs() as i64,
-            settings.walk_trigger_bytes,
-            settings.walk_threads,
-            Some(settings.snapshot_dir.clone()),
-        );
-        s.load_snapshots(&walk_mounts(&mount_list));
-        s
-    });
-    let mut writers = Writers::default();
-    let mut sampler = Sampler::default();
-    let mut hot_mounts: HashMap<String, bool> = HashMap::new();
-    let journal_rx = (!once).then(crate::journal::follow);
-    // Rescan where it grows (spec RT-7): only where walks are on.
-    let mut rescanner = (sched.is_some() && !once)
-        .then(|| crate::rescan::Rescanner::new(settings.snapshot_dir.clone()));
-    let mut limiter = crate::journal::Limiter::default();
-    let mut last_status = 0i64;
-    let mut last_writers = 0i64;
-    let mut next_check: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    let mut latency = crate::probes::Latency::default();
-    let disks = crate::probes::physical_disks();
-    let (mut last_probe, mut last_smart, mut last_regrow) = (0i64, 0i64, 0i64);
-    let mut last_auto: HashMap<String, i64> = HashMap::new();
-    let auto_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut auto_checked: Option<crate::auto::Policy> = None;
-    // Growth per mount over at least a minute, for /metrics.
-    let mut rate_prev: HashMap<String, (i64, u64)> = HashMap::new();
-    let mut rates: HashMap<String, f64> = HashMap::new();
-    let started = now_secs();
-    let mut sentinel = Sentinel::new(settings, host.clone());
-    let mut last_mount_refresh = now_secs();
-    for h in hidden_by_sandbox() {
-        tracing::warn!(
-            "{h} is a mount only inside this service (sandbox); walks and snapshots cannot see what is there"
-        );
-    }
-    crate::util::systemd_notify("READY=1\nSTATUS=watching free space and inodes");
-    // Live reload (spec CFG-2, CFG-3): an edited config applies within one
-    // tick; a broken one is logged with its line and the last good one stays.
-    let mut cfg_now = cfg.clone();
-    let watch = cfg.loaded.files.clone();
-    let mut stamp = crate::config::stamp(&watch);
-    loop {
-        let now = now_secs();
-        if !once && !watch.is_empty() {
-            let st = crate::config::stamp(&watch);
-            if st != stamp {
-                stamp = st;
-                match NotifyConfig::load_checked(&cfg.loaded.path) {
-                    Ok((mut c, s)) => {
-                        c.dry_run = cfg.dry_run;
-                        let walk_changed = s.walk != sentinel.settings.walk
-                            || s.walk_every != sentinel.settings.walk_every
-                            || s.walk_min_gap != sentinel.settings.walk_min_gap
-                            || s.walk_trigger_bytes != sentinel.settings.walk_trigger_bytes
-                            || s.walk_threads != sentinel.settings.walk_threads
-                            || s.snapshot_dir != sentinel.settings.snapshot_dir;
-                        sentinel.settings = s;
-                        cfg_now = c;
-                        next_check.clear();
-                        last_mount_refresh = 0;
-                        if walk_changed {
-                            let st = &sentinel.settings;
-                            sched = (st.walk && !cfg_now.dry_run).then(|| {
-                                let mut w = WalkScheduler::new(
-                                    st.walk_every.as_secs() as i64,
-                                    st.walk_min_gap.as_secs() as i64,
-                                    st.walk_trigger_bytes,
-                                    st.walk_threads,
-                                    Some(st.snapshot_dir.clone()),
-                                );
-                                if let Ok(ms) = mounts(st) {
-                                    w.load_snapshots(&walk_mounts(&ms));
-                                }
-                                w
-                            });
-                            // The rescanner writes into the snapshot dir too;
-                            // recreate it so it follows a changed location.
-                            rescanner = sched
-                                .is_some()
-                                .then(|| crate::rescan::Rescanner::new(st.snapshot_dir.clone()));
-                        }
-                        tracing::info!(
-                            channels = ?cfg_now.channels(),
-                            "configuration reloaded"
+pub type MountsFn = Box<dyn FnMut(&Settings) -> Result<Vec<Mount>>>;
+pub type StatvfsFn = Box<dyn FnMut(&str) -> Result<Usage>>;
+pub type DeliverFn = Box<dyn FnMut(&NotifyConfig, Decision, i64)>;
+
+/// What the daemon touches outside itself. `Hooks::system` is the real
+/// machine; tests give their own mounts, usage and delivery.
+pub struct Hooks {
+    pub mounts: MountsFn,
+    pub statvfs: StatvfsFn,
+    /// Hand one admitted alert to the channels: (config, decision, wall time).
+    pub deliver: DeliverFn,
+    /// Read the host's journal, /proc, /sys, cgroups and SMART.
+    pub host_probes: bool,
+}
+
+impl Hooks {
+    pub fn system(once: bool) -> Hooks {
+        Hooks {
+            mounts: Box::new(mounts),
+            statvfs: Box::new(statvfs),
+            deliver: Box::new(move |cfg, d, wall| {
+                if once || cfg.dry_run {
+                    let r = notify::send(cfg, &d.alert, d.wall, wall);
+                    if cfg.dry_run {
+                        println!(
+                            "{}\n  would send to: {:?}{}",
+                            notify::plain_text(&d.alert),
+                            r.skipped,
+                            if d.wall { " (including wall)" } else { "" }
                         );
                     }
-                    Err(e) => {
-                        tracing::error!(
-                            "configuration not applied, keeping the last good one: {e:#}"
-                        );
-                    }
+                } else {
+                    notify::send_async(cfg, d.alert, d.wall, wall);
                 }
+            }),
+            host_probes: true,
+        }
+    }
+}
+
+/// The sentinel's main loop state. `tick` does one round; `run` calls it
+/// every 2 s. Every schedule uses the monotonic clock (`mono`); wall time is
+/// only for what people read and what is stored across restarts.
+pub struct Daemon {
+    hooks: Hooks,
+    once: bool,
+    base_cfg: NotifyConfig,
+    cfg: NotifyConfig,
+    watch: Vec<std::path::PathBuf>,
+    stamp: Vec<(std::path::PathBuf, Option<std::time::SystemTime>, u64)>,
+    host: String,
+    pub sentinel: Sentinel,
+    mount_list: Vec<Mount>,
+    sched: Option<crate::attrib::WalkScheduler>,
+    writers: crate::attrib::Writers,
+    sampler: Sampler,
+    hot_mounts: HashMap<String, bool>,
+    journal_rx: Option<std::sync::mpsc::Receiver<crate::journal::Event>>,
+    rescanner: Option<crate::rescan::Rescanner>,
+    limiter: crate::journal::Limiter,
+    last_status: i64,
+    last_writers: i64,
+    last_probe: i64,
+    last_smart: i64,
+    last_regrow: i64,
+    last_mount_refresh: i64,
+    next_check: HashMap<String, i64>,
+    latency: crate::probes::Latency,
+    disks: Vec<String>,
+    last_auto: HashMap<String, i64>,
+    auto_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    auto_checked: Option<crate::auto::Policy>,
+    /// Growth per mount over at least a minute, for /metrics.
+    rate_prev: HashMap<String, (i64, u64)>,
+    rates: HashMap<String, f64>,
+    started: i64,
+    smart: crate::util::Worker<Vec<crate::probes::Finding>>,
+    /// Slow work off the main loop; its results are alerts ready to send
+    /// (tmpfs contents added, attribution, regrowth).
+    slow: crate::util::Worker<Vec<Alert>>,
+    /// The last status write failed (logged once until it works again).
+    status_failing: bool,
+    state_failing: bool,
+    last_pet: std::time::Instant,
+    boot_id: String,
+}
+
+/// How often status.json is rewritten.
+pub const STATUS_EVERY: i64 = 5;
+
+impl Daemon {
+    /// Set up from the loaded config. `mono`/`wall`: the clocks now.
+    pub fn new(
+        cfg: &NotifyConfig,
+        settings: Settings,
+        once: bool,
+        mut hooks: Hooks,
+        mono: i64,
+        wall: i64,
+    ) -> Result<Daemon> {
+        use crate::attrib::WalkScheduler;
+        let host = if hooks.host_probes {
+            hostname()
+        } else {
+            "test-host".to_string()
+        };
+        let mount_list = (hooks.mounts)(&settings)?;
+        let sched = (settings.walk && !once && !cfg.dry_run).then(|| {
+            let mut s = WalkScheduler::new(
+                settings.walk_every.as_secs() as i64,
+                settings.walk_min_gap.as_secs() as i64,
+                settings.walk_trigger_bytes,
+                settings.walk_threads,
+                Some(settings.snapshot_dir.clone()),
+            );
+            s.load_snapshots_async(&walk_mounts(&mount_list));
+            s
+        });
+        // Rescan where it grows (spec RT-7): only where walks are on.
+        let rescanner = (sched.is_some() && hooks.host_probes)
+            .then(|| crate::rescan::Rescanner::new(settings.snapshot_dir.clone()));
+        let journal_rx = (!once && hooks.host_probes).then(crate::journal::follow);
+        let disks = if hooks.host_probes {
+            crate::probes::physical_disks()
+        } else {
+            Vec::new()
+        };
+        let persist = !once && !cfg.dry_run;
+        let mut sentinel = Sentinel::new(settings, host.clone());
+        if persist {
+            let n = sentinel.load_state(&sentinel.settings.snapshot_dir.clone(), mono, wall);
+            if n > 0 {
+                tracing::info!(conditions = n, "alert state restored");
             }
         }
-        let cfg = &cfg_now;
-        if now - last_mount_refresh >= 60 {
-            if let Ok(ms) = mounts(&sentinel.settings) {
-                mount_list = ms;
-                // Forget hot state for mounts that no longer exist; otherwise
-                // one old hot mount keeps the 2 s writer scan running forever.
-                hot_mounts.retain(|p, _| mount_list.iter().any(|m| &m.path == p));
+        let mut d = Daemon {
+            hooks,
+            once,
+            base_cfg: cfg.clone(),
+            cfg: cfg.clone(),
+            watch: cfg.loaded.files.clone(),
+            stamp: crate::config::stamp(&cfg.loaded.files),
+            host,
+            sentinel,
+            mount_list,
+            sched,
+            writers: Default::default(),
+            sampler: Sampler::default(),
+            hot_mounts: HashMap::new(),
+            journal_rx,
+            rescanner,
+            limiter: Default::default(),
+            last_status: 0,
+            last_writers: 0,
+            last_probe: 0,
+            last_smart: 0,
+            last_regrow: 0,
+            last_mount_refresh: mono,
+            next_check: HashMap::new(),
+            latency: Default::default(),
+            disks,
+            last_auto: HashMap::new(),
+            auto_busy: Default::default(),
+            auto_checked: None,
+            rate_prev: HashMap::new(),
+            rates: HashMap::new(),
+            started: wall,
+            smart: crate::util::Worker::new("dux-smart", 1),
+            slow: crate::util::Worker::new("dux-slow", 32),
+            status_failing: false,
+            state_failing: false,
+            last_pet: std::time::Instant::now(),
+            boot_id: crate::util::boot_id(),
+        };
+        // Restored conditions of mounts that are gone now.
+        let live: Vec<String> = d.mount_list.iter().map(|m| m.path.clone()).collect();
+        for p in d.sentinel.mount_paths() {
+            if !live.contains(&p) {
+                d.forget(&p);
             }
-            last_mount_refresh = now;
         }
+        Ok(d)
+    }
+
+    fn persist(&self) -> bool {
+        !self.once && !self.cfg.dry_run
+    }
+
+    /// Tell systemd the loop is alive, between slow steps too, at most
+    /// every few seconds. A step that hangs stops the pets and the watchdog
+    /// restarts the service, as it should.
+    fn pet(&mut self) {
+        if self.last_pet.elapsed() >= Duration::from_secs(5) {
+            crate::util::systemd_notify("WATCHDOG=1");
+            self.last_pet = std::time::Instant::now();
+        }
+    }
+
+    /// Forget all per-mount state of a mount that is gone.
+    fn forget(&mut self, path: &str) {
+        self.sentinel.forget_mount(path);
+        self.sampler.forget(path);
+        self.next_check.remove(path);
+        self.rate_prev.remove(path);
+        self.rates.remove(path);
+        self.last_auto.remove(path);
+        self.hot_mounts.remove(path);
+        if let Some(s) = self.sched.as_mut() {
+            s.forget(path);
+        }
+    }
+
+    /// Live reload (spec CFG-2, CFG-3): an edited config applies within one
+    /// tick; a broken one is logged with its line and the last good one stays.
+    fn reload_if_changed(&mut self) {
+        use crate::attrib::WalkScheduler;
+        if self.once || self.watch.is_empty() {
+            return;
+        }
+        let st = crate::config::stamp(&self.watch);
+        if st == self.stamp {
+            return;
+        }
+        self.stamp = st;
+        match NotifyConfig::load_checked(&self.base_cfg.loaded.path) {
+            Ok((mut c, s)) => {
+                c.dry_run = self.base_cfg.dry_run;
+                let old = &self.sentinel.settings;
+                let walk_changed = s.walk != old.walk
+                    || s.walk_every != old.walk_every
+                    || s.walk_min_gap != old.walk_min_gap
+                    || s.walk_trigger_bytes != old.walk_trigger_bytes
+                    || s.walk_threads != old.walk_threads
+                    || s.snapshot_dir != old.snapshot_dir;
+                self.sentinel.settings = s;
+                self.cfg = c;
+                self.next_check.clear();
+                self.last_mount_refresh = i64::MIN / 2;
+                if walk_changed {
+                    let st = &self.sentinel.settings;
+                    self.sched = (st.walk && !self.cfg.dry_run).then(|| {
+                        let mut w = WalkScheduler::new(
+                            st.walk_every.as_secs() as i64,
+                            st.walk_min_gap.as_secs() as i64,
+                            st.walk_trigger_bytes,
+                            st.walk_threads,
+                            Some(st.snapshot_dir.clone()),
+                        );
+                        w.load_snapshots_async(&walk_mounts(&self.mount_list));
+                        w
+                    });
+                    // The rescanner writes into the snapshot dir too;
+                    // recreate it so it follows a changed location.
+                    self.rescanner = (self.sched.is_some() && self.hooks.host_probes)
+                        .then(|| crate::rescan::Rescanner::new(st.snapshot_dir.clone()));
+                }
+                tracing::info!(channels = ?self.cfg.channels(), "configuration reloaded");
+            }
+            Err(e) => {
+                tracing::error!("configuration not applied, keeping the last good one: {e:#}");
+            }
+        }
+    }
+
+    /// The mounts now; per-mount state of mounts that left is dropped.
+    fn refresh_mounts(&mut self, mono: i64) {
+        if mono - self.last_mount_refresh < 60 {
+            return;
+        }
+        self.last_mount_refresh = mono;
+        let Ok(ms) = (self.hooks.mounts)(&self.sentinel.settings) else {
+            return;
+        };
+        let gone: Vec<String> = self
+            .mount_list
+            .iter()
+            .map(|m| m.path.clone())
+            .chain(self.sentinel.mount_paths())
+            .filter(|p| !ms.iter().any(|m| &m.path == p))
+            .collect();
+        for p in gone {
+            self.forget(&p);
+        }
+        self.mount_list = ms;
+    }
+
+    /// One round of the main loop.
+    pub fn tick(&mut self, mono: i64, wall: i64) {
+        self.reload_if_changed();
+        self.refresh_mounts(mono);
+        let now = mono;
+        let host = self.host.clone();
         let mut alerts = Vec::new();
+        // Results of slow work finished since the last round.
+        while let Some(findings) = self.smart.try_recv() {
+            for f in findings {
+                alerts.extend(self.sentinel.feed(f, false, now));
+            }
+        }
+        let mut ready: Vec<Alert> = Vec::new();
+        while let Some(a) = self.slow.try_recv() {
+            ready.extend(a);
+        }
         let mut used: Vec<(String, u64)> = Vec::new();
         let mut pcts: Vec<(String, f64)> = Vec::new();
         let mut seen_remote: Vec<(u64, u64, u64, u64)> = Vec::new();
         // Write failures and filesystem errors from the journal (spec RT-4).
-        if let Some(rx) = &journal_rx {
+        if let Some(rx) = &self.journal_rx {
             while let Ok(e) = rx.try_recv() {
-                alerts.extend(limiter.alert(&e, &host, now));
+                alerts.extend(self.limiter.alert(&e, &host, now));
             }
         }
         let mut any_fast = false;
+        let mount_list = self.mount_list.clone();
         for m in &mount_list {
             // Adaptive checks (spec MON-1): every `interval` while a disk is
             // healthy, every `fast_interval` once it is past a warning level.
             // Between them, local disks are sampled every 2 s (RT-1) and a
             // disk filling fast is judged at once (RT-2).
-            let due = !next_check.get(&m.path).is_some_and(|t| now < *t);
+            let due = !self.next_check.get(&m.path).is_some_and(|t| now < *t);
             if !due && is_remote(&m.fstype) {
                 continue;
             }
-            let r = statvfs(&m.path);
+            let r = (self.hooks.statvfs)(&m.path);
+            // A hung network mount takes up to 3 s to give up on.
+            self.pet();
+            let warn_pct = self.sentinel.settings.warn_pct;
             if !due {
                 match &r {
                     Ok(u) => {
-                        sampler.sample(&m.path, u, now, sentinel.settings.warn_pct);
-                        if !sampler.fast(&m.path) {
+                        self.sampler.sample(&m.path, u, now, warn_pct);
+                        if !self.sampler.fast(&m.path) {
                             continue;
                         }
                     }
@@ -1545,35 +2011,35 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                     // Another mount of the same remote filesystem: report it once.
                 }
                 Ok(u) => {
-                    if attrib::walkable(&m.fstype) {
+                    if crate::attrib::walkable(&m.fstype) {
                         used.push((m.path.clone(), u.used));
                     }
                     pcts.push((m.path.clone(), u.used_pct()));
-                    match rate_prev.get(&m.path).copied() {
+                    match self.rate_prev.get(&m.path).copied() {
                         Some((t0, u0)) if now - t0 >= 60 => {
-                            rates.insert(
+                            self.rates.insert(
                                 m.path.clone(),
                                 (u.used as f64 - u0 as f64) / (now - t0) as f64,
                             );
-                            rate_prev.insert(m.path.clone(), (now, u.used));
+                            self.rate_prev.insert(m.path.clone(), (now, u.used));
                         }
                         None => {
-                            rate_prev.insert(m.path.clone(), (now, u.used));
+                            self.rate_prev.insert(m.path.clone(), (now, u.used));
                         }
                         _ => {}
                     }
                     if !is_remote(&m.fstype) {
-                        sampler.sample(&m.path, &u, now, sentinel.settings.warn_pct);
-                        any_fast |= sampler.fast(&m.path);
-                        if let Some(p) = sampler.take(&m.path) {
-                            let active = sentinel.level_of(&format!("space:{}", m.path));
-                            let w = writers.recent_summary(3, now);
-                            if let Some(a) = sampler.spike_alert(
+                        self.sampler.sample(&m.path, &u, now, warn_pct);
+                        any_fast |= self.sampler.fast(&m.path);
+                        if let Some(p) = self.sampler.take(&m.path) {
+                            let active = self.sentinel.level_of(&format!("space:{}", m.path));
+                            let w = self.writers.recent_summary(3, now);
+                            if let Some(a) = self.sampler.spike_alert(
                                 &m.path,
                                 &p,
                                 &u,
                                 active,
-                                &sentinel.settings,
+                                &self.sentinel.settings,
                                 &host,
                                 &w,
                                 now,
@@ -1582,29 +2048,36 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                             }
                         }
                     }
-                    alerts.extend(sentinel.observe(m, &u, now));
-                    let hot = u.used_pct() >= sentinel.settings.warn_pct
-                        || u.inode_pct()
-                            .is_some_and(|p| p >= sentinel.settings.inode_warn_pct);
-                    hot_mounts.insert(m.path.clone(), hot);
-                    let every = if hot {
-                        sentinel.settings.fast_interval
-                    } else {
-                        sentinel.settings.interval
-                    };
-                    next_check.insert(m.path.clone(), now + every.as_secs().max(1) as i64);
-                    alerts.extend(sentinel.feed(responding(&m.path, None), false, now));
+                    for a in self.sentinel.observe(m, &u, now) {
+                        if needs_contents(m, &a) {
+                            self.add_contents(m, u.used, a, &mut ready);
+                        } else {
+                            alerts.push(a);
+                        }
+                    }
+                    let st = &self.sentinel.settings;
+                    let hot = u.used_pct() >= st.warn_pct
+                        || u.inode_pct().is_some_and(|p| p >= st.inode_warn_pct);
+                    self.hot_mounts.insert(m.path.clone(), hot);
+                    let every = if hot { st.fast_interval } else { st.interval };
+                    self.next_check
+                        .insert(m.path.clone(), now + every.as_secs().max(1) as i64);
+                    alerts.extend(self.sentinel.feed(responding(&m.path, None), false, now));
                 }
                 Err(e) => {
                     // Reschedule even on failure; otherwise a mount whose
                     // statvfs errors is retried every loop forever.
-                    next_check.insert(
+                    self.next_check.insert(
                         m.path.clone(),
-                        now + sentinel.settings.interval.as_secs().max(1) as i64,
+                        now + self.sentinel.settings.interval.as_secs().max(1) as i64,
                     );
                     let msg = format!("{e:#}");
                     if msg.contains("not responding") {
-                        alerts.extend(sentinel.feed(responding(&m.path, Some(&msg)), false, now));
+                        alerts.extend(self.sentinel.feed(
+                            responding(&m.path, Some(&msg)),
+                            false,
+                            now,
+                        ));
                     } else {
                         tracing::debug!("skipping {}: {msg}", m.path);
                     }
@@ -1612,63 +2085,145 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
             }
         }
         // Rescan where it grows (spec RT-7, INT-4): disks filling fast or
-        // growing 1 MiB/s or more over the last 20+ s.
-        if let Some(r) = rescanner.as_mut() {
+        // growing 1 MiB/s or more over the last 20+ s. The look at what is
+        // being written and the walk run on the rescan thread.
+        if let Some(r) = self.rescanner.as_mut() {
             let growing: Vec<String> = mount_list
                 .iter()
-                .filter(|m| !is_remote(&m.fstype) && attrib::walkable(&m.fstype))
+                .filter(|m| !is_remote(&m.fstype) && crate::attrib::walkable(&m.fstype))
                 .filter(|m| {
-                    sampler.fast(&m.path)
-                        || sampler.rate(&m.path).is_some_and(|r| r >= (1 << 20) as f64)
+                    self.sampler.fast(&m.path)
+                        || self
+                            .sampler
+                            .rate(&m.path)
+                            .is_some_and(|r| r >= (1 << 20) as f64)
                 })
                 .map(|m| m.path.clone())
                 .collect();
             r.tick(&growing, now);
-            alerts.extend(r.collect(&host, now));
+            alerts.extend(r.collect(&host, now, wall));
         }
-        // Writers per unit: every minute, every 2 s while a disk is past its
-        // warning level or filling fast (spec RT-5), so short jobs are seen.
-        let hot_any = any_fast || hot_mounts.values().any(|h| *h);
-        if now - last_writers >= if hot_any { 2 } else { 60 } {
-            writers.sample(now);
-            last_writers = now;
-        }
-        if now - last_probe >= 60 {
-            last_probe = now;
-            let mut findings = crate::probes::ext4_errors("/sys");
-            if let Ok(t) = std::fs::read_to_string("/proc/mdstat") {
-                findings.extend(crate::probes::mdstat(&t));
+        if self.hooks.host_probes {
+            // Writers per unit: every minute, every 2 s while a disk is past
+            // its warning level or filling fast (spec RT-5).
+            let hot_any = any_fast || self.hot_mounts.values().any(|h| *h);
+            if now - self.last_writers >= if hot_any { 2 } else { 60 } {
+                self.writers.sample(now);
+                self.last_writers = now;
             }
-            let mut doubling = Vec::new();
-            if let Ok(t) = std::fs::read_to_string("/proc/diskstats") {
-                doubling.extend(latency.sample(&t, 50.0, 250.0));
-            }
-            if let Ok(t) = std::fs::read_to_string("/proc/pressure/io") {
-                doubling.extend(crate::probes::psi("io", &t, 30.0, 60.0));
-            }
-            if let Ok(t) = std::fs::read_to_string("/proc/pressure/memory") {
-                doubling.extend(crate::probes::psi("memory", &t, 20.0, 50.0));
-            }
-            if now - last_smart >= 3600 {
-                last_smart = now;
-                findings.extend(crate::probes::smart(&disks));
-            }
-            for f in findings {
-                alerts.extend(sentinel.feed(f, false, now));
-            }
-            for f in doubling {
-                alerts.extend(sentinel.feed(f, true, now));
+            if now - self.last_probe >= 60 {
+                self.last_probe = now;
+                alerts.extend(self.probe(now));
             }
         }
-        // Automatic cleanup (spec 4.5): only when the user enabled and
-        // approved it, per disk at its start level, never in a dry run.
-        // Once per policy: approved folders the sandboxed service cannot change.
-        if sentinel.settings.auto.enabled && auto_checked.as_ref() != Some(&sentinel.settings.auto)
+        self.pet();
+        alerts.extend(self.auto(&pcts, now, &host));
+        if now - self.last_regrow >= 60 {
+            self.last_regrow = now;
+            let dir = self.sentinel.settings.snapshot_dir.clone();
+            let h = host.clone();
+            let job = move || crate::auto::regrowth(&dir, &h, wall);
+            if self.once {
+                alerts.extend(job());
+            } else if !self.slow.submit(job) {
+                // Busy: try again next round.
+                self.last_regrow = now - 60;
+            }
+        }
+        self.walks(&alerts, &used, now, &host);
+        alerts.extend(ready);
+        let decisions = self.sentinel.admit(alerts, now);
+        let sent_any = !decisions.is_empty();
+        for d in decisions {
+            (self.hooks.deliver)(&self.cfg, d, wall);
+        }
+        // Saved right after an alert went out (a crash then must not send
+        // it again), otherwise with the status report.
+        if self.persist()
+            && self.sentinel.dirty
+            && (sent_any || now - self.last_status >= STATUS_EVERY)
         {
-            auto_checked = Some(sentinel.settings.auto.clone());
-            let ro = crate::auto::unwritable(&sentinel.settings.auto);
+            self.save_state(mono, wall);
+        }
+        if self.persist() && now - self.last_status >= STATUS_EVERY {
+            self.last_status = now;
+            self.write_status(mono, wall);
+        }
+        crate::util::systemd_notify("WATCHDOG=1");
+        self.last_pet = std::time::Instant::now();
+    }
+
+    /// Say what fills a tmpfs (spec MON-11): a walk of it and a /proc scan
+    /// for deleted files held open, on the slow worker. The alert goes out
+    /// when that is done (next round), or as it is if the worker is busy.
+    fn add_contents(&mut self, m: &Mount, used: u64, mut a: Alert, ready: &mut Vec<Alert>) {
+        let path = m.path.clone();
+        if self.once {
+            a.body.push_str(&tmpfs_contents(&path, used, 5));
+            ready.push(a);
+            return;
+        }
+        let mut job_alert = a.clone();
+        let submitted = self.slow.submit(move || {
+            // The alert goes out even if listing the contents fails.
+            let extra = std::panic::catch_unwind(|| tmpfs_contents(&path, used, 5));
+            job_alert.body.push_str(&extra.unwrap_or_default());
+            vec![job_alert]
+        });
+        if !submitted {
+            ready.push(a);
+        }
+    }
+
+    /// Health probes, once a minute: quick reads of /sys and /proc inline,
+    /// SMART (up to 20 s a disk) on its own worker, hourly.
+    fn probe(&mut self, now: i64) -> Vec<Alert> {
+        let mut out = Vec::new();
+        let mut findings = crate::probes::ext4_errors("/sys");
+        if let Ok(t) = std::fs::read_to_string("/proc/mdstat") {
+            findings.extend(crate::probes::mdstat(&t));
+        }
+        let mut doubling = Vec::new();
+        if let Ok(t) = std::fs::read_to_string("/proc/diskstats") {
+            doubling.extend(self.latency.sample(&t, 50.0, 250.0));
+        }
+        if let Ok(t) = std::fs::read_to_string("/proc/pressure/io") {
+            doubling.extend(crate::probes::psi("io", &t, 30.0, 60.0));
+        }
+        if let Ok(t) = std::fs::read_to_string("/proc/pressure/memory") {
+            doubling.extend(crate::probes::psi("memory", &t, 20.0, 50.0));
+        }
+        if now - self.last_smart >= 3600 && !self.disks.is_empty() {
+            let disks = self.disks.clone();
+            if self.once {
+                findings.extend(crate::probes::smart(&disks));
+                self.last_smart = now;
+            } else if self.smart.pending() == 0
+                && self.smart.submit(move || crate::probes::smart(&disks))
+            {
+                self.last_smart = now;
+            }
+        }
+        for f in findings {
+            out.extend(self.sentinel.feed(f, false, now));
+        }
+        for f in doubling {
+            out.extend(self.sentinel.feed(f, true, now));
+        }
+        out
+    }
+
+    /// Automatic cleanup (spec 4.5): only when the user enabled and
+    /// approved it, per disk at its start level, never in a dry run.
+    fn auto(&mut self, pcts: &[(String, f64)], now: i64, host: &str) -> Vec<Alert> {
+        let mut out = Vec::new();
+        let auto = self.sentinel.settings.auto.clone();
+        // Once per policy: approved folders the sandboxed service cannot change.
+        if auto.enabled && self.auto_checked.as_ref() != Some(&auto) {
+            self.auto_checked = Some(auto.clone());
+            let ro = crate::auto::unwritable(&auto);
             if !ro.is_empty() {
-                alerts.push(Alert {
+                out.push(Alert {
                     severity: Severity::Warning,
                     title: "automatic cleanup cannot change its approved folders".into(),
                     body: format!(
@@ -1676,130 +2231,226 @@ pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
                         ro.join(", ")
                     ),
                     key: "auto:readonly".into(),
-                    host: host.clone(),
+                    host: host.to_string(),
                 });
             }
         }
-        let auto = &sentinel.settings.auto;
-        if auto.enabled && !cfg.dry_run {
-            for (mp, pct) in &pcts {
-                let due = now - last_auto.get(mp).copied().unwrap_or(0) >= 600;
-                if *pct >= auto.start_pct
-                    && due
-                    && !auto_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
-                    last_auto.insert(mp.clone(), now);
-                    let (cfg2, pol, host2, mp2) =
-                        (cfg.clone(), auto.clone(), host.clone(), mp.clone());
-                    let dir = sentinel.settings.snapshot_dir.clone();
-                    let busy = auto_busy.clone();
-                    let job = move || {
-                        // Always clear `auto_busy`, even if the run panics,
-                        // so automatic cleanup is not disabled until restart.
-                        struct Reset(std::sync::Arc<std::sync::atomic::AtomicBool>);
-                        impl Drop for Reset {
-                            fn drop(&mut self) {
-                                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
-                            }
-                        }
-                        let _reset = Reset(busy);
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::auto::run_live(&cfg2, &pol, &host2, &mp2, &dir);
-                        }));
-                    };
-                    if once {
-                        job();
-                    } else if std::thread::Builder::new()
-                        .name("dux-auto".into())
-                        .spawn(job)
-                        .is_err()
-                    {
-                        auto_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !auto.enabled || self.cfg.dry_run {
+            return out;
+        }
+        for (mp, pct) in pcts {
+            let due = now - self.last_auto.get(mp).copied().unwrap_or(0) >= 600;
+            if *pct < auto.start_pct
+                || !due
+                || self
+                    .auto_busy
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                continue;
+            }
+            self.last_auto.insert(mp.clone(), now);
+            let (cfg2, pol, host2, mp2) =
+                (self.cfg.clone(), auto.clone(), host.to_string(), mp.clone());
+            let dir = self.sentinel.settings.snapshot_dir.clone();
+            let busy = self.auto_busy.clone();
+            let job = move || {
+                // Always clear `auto_busy`, even if the run panics, so
+                // automatic cleanup is not disabled until restart.
+                struct Reset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
-            }
-        }
-        if now - last_regrow >= 60 {
-            last_regrow = now;
-            alerts.extend(crate::auto::regrowth(
-                &sentinel.settings.snapshot_dir,
-                &host,
-                now,
-            ));
-        }
-        if let Some(s) = sched.as_mut() {
-            for a in &alerts {
-                // Only disk alerts name a mount to walk (not enospc:<unit>...).
-                if let Some((kind, mount)) = a.key.split_once(':') {
-                    if matches!(kind, "space" | "inodes" | "fill" | "burst" | "spike") {
-                        s.note_alert(mount, a.severity);
-                    }
-                }
-            }
-            s.poll(now, &used);
-            if let Some((mount, reason, tree, changes)) = s.collect(now) {
-                let used_now = used.iter().find(|(m, _)| *m == mount).map(|(_, u)| *u);
-                if let Some(a) =
-                    attrib::attribution_alert(&host, &mount, reason, &tree, &changes, used_now, &{
-                        let w = writers.summary(3);
-                        if w.is_empty() {
-                            writers.recent_summary(3, now)
-                        } else {
-                            w
-                        }
-                    })
-                {
-                    alerts.push(a);
-                }
-                drop(tree);
-                attrib::WalkScheduler::release_memory();
-            }
-        }
-        for d in sentinel.admit(alerts, now) {
-            if once || cfg.dry_run {
-                let r = notify::send(cfg, &d.alert, d.wall, now);
-                if cfg.dry_run {
-                    println!(
-                        "{}\n  would send to: {:?}{}",
-                        notify::plain_text(&d.alert),
-                        r.skipped,
-                        if d.wall { " (including wall)" } else { "" }
+                let _reset = Reset(busy);
+                if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::auto::run_live(&cfg2, &pol, &host2, &mp2, &dir);
+                })) {
+                    tracing::error!(
+                        "automatic cleanup panicked: {}",
+                        crate::util::panic_text(&*p)
                     );
                 }
-            } else {
-                notify::send_async(cfg, d.alert, d.wall, now);
+            };
+            if self.once {
+                job();
+            } else if crate::util::spawn_named("dux-auto", job).is_err() {
+                tracing::warn!("cannot start automatic cleanup: no thread");
+                self.auto_busy
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        if !cfg.dry_run && !once && now - last_status >= 5 {
-            last_status = now;
-            let alerts: Vec<serde_json::Value> = sentinel
-                .active()
-                .into_iter()
-                .map(|(k, s)| serde_json::json!({"key": k, "severity": s}))
-                .collect();
-            write_status(
-                &sentinel.settings.snapshot_dir,
-                &serde_json::json!({
-                    "t": now, "started": started, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
-                    "host": host, "check_every": sentinel.settings.interval.as_secs(),
-                    "check_every_when_warning": sentinel.settings.fast_interval.as_secs(),
-                    "alerts": alerts, "growth_bytes_per_second": rates,
-                    "automatic_cleanup": sentinel.settings.auto.enabled,
-                }),
-            );
+        out
+    }
+
+    /// Background walks: early on disk alerts, and the attribution alert
+    /// for a finished walk (it may scan /proc for deleted files: slow
+    /// worker).
+    fn walks(&mut self, alerts: &[Alert], used: &[(String, u64)], now: i64, host: &str) {
+        let Some(s) = self.sched.as_mut() else {
+            return;
+        };
+        for a in alerts {
+            // Only disk alerts name a mount to walk (not enospc:<unit>...).
+            if let Some((kind, mount)) = a.key.split_once(':') {
+                if matches!(kind, "space" | "inodes" | "fill" | "burst" | "spike") {
+                    s.note_alert(mount, a.severity);
+                }
+            }
         }
-        crate::util::systemd_notify("WATCHDOG=1");
+        s.poll(now, used);
+        let Some((mount, reason, tree, changes)) = s.collect(now) else {
+            return;
+        };
+        let used_now = used.iter().find(|(m, _)| *m == mount).map(|(_, u)| *u);
+        let w = self.writers.summary(3);
+        let w = if w.is_empty() {
+            self.writers.recent_summary(3, now)
+        } else {
+            w
+        };
+        let host = host.to_string();
+        let job = move || {
+            let a = crate::attrib::attribution_alert(
+                &host, &mount, reason, &tree, &changes, used_now, &w,
+            );
+            drop(tree);
+            crate::attrib::WalkScheduler::release_memory();
+            a.into_iter().collect()
+        };
+        if !self.slow.submit(job) {
+            tracing::warn!("background worker busy; a walk's attribution alert is skipped");
+        }
+    }
+
+    fn save_state(&mut self, mono: i64, wall: i64) {
+        let dir = self.sentinel.settings.snapshot_dir.clone();
+        match self.sentinel.save_state(&dir, mono, wall) {
+            Ok(()) => self.state_failing = false,
+            Err(e) => {
+                if !self.state_failing {
+                    tracing::error!(
+                        "alert state not saved (active alerts may repeat after a restart): {e:#}"
+                    );
+                }
+                self.state_failing = true;
+            }
+        }
+    }
+
+    fn status_json(&self, mono: i64, wall: i64) -> serde_json::Value {
+        let st = &self.sentinel.settings;
+        let alerts: Vec<serde_json::Value> = self
+            .sentinel
+            .active()
+            .into_iter()
+            .map(|(k, s)| serde_json::json!({"key": k, "severity": s}))
+            .collect();
+        serde_json::json!({
+            "t": wall, "mono": mono, "boot_id": self.boot_id,
+            "stale_after": STATUS_STALE_SECS,
+            "started": self.started, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
+            "host": self.host, "check_every": st.interval.as_secs(),
+            "check_every_when_warning": st.fast_interval.as_secs(),
+            "alerts": alerts, "growth_bytes_per_second": self.rates,
+            "automatic_cleanup": st.auto.enabled,
+        })
+    }
+
+    fn write_status(&mut self, mono: i64, wall: i64) {
+        let v = self.status_json(mono, wall);
+        match write_status(&self.sentinel.settings.snapshot_dir, &v) {
+            Ok(()) => {
+                if self.status_failing {
+                    tracing::info!("status report written again");
+                }
+                self.status_failing = false;
+            }
+            Err(e) => {
+                // Once, not every 5 s; health checks see the report go stale.
+                if !self.status_failing {
+                    tracing::error!(
+                        "status report not written (health and /metrics go stale): {e:#}"
+                    );
+                }
+                self.status_failing = true;
+            }
+        }
+    }
+
+    /// The next sleep: every 2 s (RT-1); each disk is judged only when due.
+    pub fn period(&self) -> Duration {
+        let st = &self.sentinel.settings;
+        st.fast_interval.min(st.interval).min(SAMPLE_EVERY)
+    }
+}
+
+/// A tmpfs space alert (not a recovery) says what fills it.
+fn needs_contents(m: &Mount, a: &Alert) -> bool {
+    m.fstype == "tmpfs"
+        && a.key == format!("space:{}", m.path)
+        && matches!(a.severity, Severity::Warning | Severity::Critical)
+}
+
+fn walk_mounts(ms: &[Mount]) -> Vec<String> {
+    ms.iter()
+        .filter(|m| crate::attrib::walkable(&m.fstype))
+        .map(|m| m.path.clone())
+        .collect()
+}
+
+/// Main-loop rounds that may panic in a row before the daemon gives up
+/// (and systemd restarts it).
+const MAX_PANICS: u32 = 5;
+
+/// Run until stopped. With `once`, take one sample, alert on thresholds
+/// (growth needs history, so it is skipped) and exit.
+pub fn run(cfg: &NotifyConfig, settings: Settings, once: bool) -> Result<()> {
+    tracing::info!(
+        channels = ?cfg.channels(),
+        interval_s = settings.interval.as_secs(),
+        warn_pct = settings.warn_pct,
+        crit_pct = settings.crit_pct,
+        walk = settings.walk,
+        "dux sentinel started"
+    );
+    let mut d = Daemon::new(
+        cfg,
+        settings,
+        once,
+        Hooks::system(once),
+        crate::util::mono_secs(),
+        crate::util::now_secs(),
+    )?;
+    for h in hidden_by_sandbox() {
+        tracing::warn!(
+            "{h} is a mount only inside this service (sandbox); walks and snapshots cannot see what is there"
+        );
+    }
+    crate::util::systemd_notify("READY=1\nSTATUS=watching free space and inodes");
+    let mut panics = 0;
+    loop {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.tick(crate::util::mono_secs(), crate::util::now_secs())
+        }));
+        match r {
+            Ok(()) => panics = 0,
+            Err(p) => {
+                panics += 1;
+                tracing::error!(
+                    "the main loop panicked ({panics} in a row): {}",
+                    crate::util::panic_text(&*p)
+                );
+                anyhow::ensure!(
+                    panics < MAX_PANICS,
+                    "the main loop panicked {panics} times in a row; stopping"
+                );
+            }
+        }
         if once {
             return Ok(());
         }
-        // Tick every 2 s (RT-1); each disk is judged only when due.
-        std::thread::sleep(
-            sentinel
-                .settings
-                .fast_interval
-                .min(sentinel.settings.interval)
-                .min(SAMPLE_EVERY),
-        );
+        std::thread::sleep(d.period());
     }
 }
 
@@ -2307,5 +2958,468 @@ mod tests {
         );
         drop(f);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // ------------------------------------------------------------ daemon
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const T0: i64 = crate::util::MONO_BASE + 10_000;
+    const W0: i64 = 1_800_000_000;
+
+    #[derive(Clone, Default)]
+    struct Fake {
+        mounts: Rc<RefCell<Vec<Mount>>>,
+        usage: Rc<RefCell<HashMap<String, Usage>>>,
+        checks: Rc<RefCell<Vec<String>>>,
+        sent: Rc<RefCell<Vec<(Severity, String, i64)>>>,
+    }
+
+    impl Fake {
+        fn hooks(&self) -> Hooks {
+            let (m, u, c, s) = (
+                self.mounts.clone(),
+                self.usage.clone(),
+                self.checks.clone(),
+                self.sent.clone(),
+            );
+            Hooks {
+                mounts: Box::new(move |_| Ok(m.borrow().clone())),
+                statvfs: Box::new(move |p| {
+                    c.borrow_mut().push(p.to_string());
+                    u.borrow()
+                        .get(p)
+                        .copied()
+                        .ok_or_else(|| anyhow::anyhow!("no such mount"))
+                }),
+                deliver: Box::new(move |_, d, wall| {
+                    s.borrow_mut().push((d.alert.severity, d.alert.key, wall))
+                }),
+                host_probes: false,
+            }
+        }
+        fn set(&self, path: &str, pct: u64) {
+            if !self.mounts.borrow().iter().any(|m| m.path == path) {
+                self.mounts.borrow_mut().push(mount(path));
+            }
+            self.usage.borrow_mut().insert(path.into(), at_pct(pct));
+        }
+        fn remove(&self, path: &str) {
+            self.mounts.borrow_mut().retain(|m| m.path != path);
+            self.usage.borrow_mut().remove(path);
+        }
+        fn keys(&self) -> Vec<String> {
+            self.sent
+                .borrow()
+                .iter()
+                .map(|(_, k, _)| k.clone())
+                .collect()
+        }
+    }
+
+    fn tmpdir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("dux-daemon-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn quiet(dir: &std::path::Path) -> Settings {
+        Settings {
+            walk: false,
+            snapshot_dir: dir.to_path_buf(),
+            ..Settings::default()
+        }
+    }
+
+    fn daemon(f: &Fake, dir: &std::path::Path, mono: i64, wall: i64) -> Daemon {
+        Daemon::new(
+            &NotifyConfig::default(),
+            quiet(dir),
+            false,
+            f.hooks(),
+            mono,
+            wall,
+        )
+        .unwrap()
+    }
+
+    fn status(dir: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(STATUS_FILE)).unwrap()).unwrap()
+    }
+
+    fn active_keys(dir: &std::path::Path) -> Vec<String> {
+        status(dir)["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["key"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_wall_clock_step_back_does_not_stop_checks() {
+        let dir = tmpdir("clock");
+        let f = Fake::default();
+        f.set("/data", 50);
+        let mut d = daemon(&f, &dir, T0, W0);
+        d.tick(T0, W0);
+        assert!(f.sent.borrow().is_empty());
+        // Free space shrinks (reserved blocks, not a fast writer, so it is
+        // judged at the next regular check); then the wall clock is set
+        // back a day (NTP, a manual date). Schedules run on the monotonic
+        // clock: the next check is still due a minute later.
+        f.usage.borrow_mut().insert(
+            "/data".into(),
+            Usage {
+                avail: 5 * GIB,
+                ..at_pct(50)
+            },
+        );
+        let back = W0 - 86_400;
+        for i in 1..=31 {
+            d.tick(T0 + 2 * i, back + 2 * i);
+        }
+        let sent = f.sent.borrow().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1, "space:/data");
+        assert_eq!(sent[0].2, back + 60, "people see the wall time");
+        let s = status(&dir);
+        assert_eq!(s["t"].as_i64(), Some(back + 60));
+        assert_eq!(s["mono"].as_i64(), Some(T0 + 60));
+        // A step forward does not make every timer fire either.
+        let checks = f.checks.borrow().len();
+        d.tick(T0 + 64, W0 + 30 * 86_400);
+        assert_eq!(f.checks.borrow().len(), checks + 1, "one 2 s sample");
+        assert_eq!(f.sent.borrow().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mount_that_leaves_takes_its_state_and_alerts_with_it() {
+        let dir = tmpdir("prune");
+        let f = Fake::default();
+        f.set("/", 40);
+        f.set("/data", 96);
+        let mut d = daemon(&f, &dir, T0, W0);
+        d.tick(T0, W0);
+        assert!(f.keys().contains(&"space:/data".to_string()));
+        assert!(active_keys(&dir).contains(&"space:/data".to_string()));
+        for i in 1..=35 {
+            d.tick(T0 + 2 * i, W0 + 2 * i);
+        }
+        assert!(d.rates.contains_key("/data") && d.sampler.knows("/data"));
+        f.remove("/data");
+        d.tick(T0 + 130, W0 + 130);
+        assert_eq!(active_keys(&dir), Vec::<String>::new());
+        assert!(!d.sentinel.knows_mount("/data"));
+        assert!(!d.sampler.knows("/data"));
+        assert!(!d.next_check.contains_key("/data"));
+        assert!(!d.rates.contains_key("/data") && !d.rate_prev.contains_key("/data"));
+        assert!(!d.hot_mounts.contains_key("/data"));
+        assert!(d.sentinel.knows_mount("/"), "the others stay");
+        // No recovery alert for a mount that is simply gone.
+        assert_eq!(f.sent.borrow().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_does_not_send_active_alerts_again() {
+        let dir = tmpdir("persist");
+        let f = Fake::default();
+        f.set("/data", 96);
+        let mut d = daemon(&f, &dir, T0, W0);
+        d.tick(T0, W0);
+        assert_eq!(f.keys(), vec!["space:/data"]);
+        assert!(dir.join(ALERT_STATE_FILE).exists());
+        drop(d);
+        // Restarted (a new boot even: the monotonic clock is different).
+        let mut d = daemon(&f, &dir, crate::util::MONO_BASE + 50, W0 + 30);
+        d.tick(crate::util::MONO_BASE + 50, W0 + 30);
+        assert_eq!(f.keys().len(), 1, "not sent again: {:?}", f.keys());
+        assert_eq!(active_keys(&dir), vec!["space:/data"]);
+        // Clearing still works across the restart (after the 2 min hold).
+        f.set("/data", 50);
+        for i in 1..=80 {
+            d.tick(crate::util::MONO_BASE + 50 + 2 * i, W0 + 30 + 2 * i);
+        }
+        let sent = f.sent.borrow().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1].0, Severity::Recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_alert_state_is_ignored() {
+        let dir = tmpdir("corrupt");
+        let f = Fake::default();
+        f.set("/data", 96);
+        for junk in ["{not json", "[]", r#"{"version":9,"conds":{}}"#] {
+            std::fs::write(dir.join(ALERT_STATE_FILE), junk).unwrap();
+            f.sent.borrow_mut().clear();
+            let mut d = daemon(&f, &dir, T0, W0);
+            d.tick(T0, W0);
+            assert_eq!(f.keys(), vec!["space:/data"], "fresh start for {junk}");
+        }
+        // A saved condition of a mount that is gone is dropped at start.
+        let mut s = Sentinel::new(quiet(&dir), "h".into());
+        s.observe(&mount("/old"), &at_pct(97), T0);
+        s.save_state(&dir, T0, W0).unwrap();
+        let d = daemon(&f, &dir, T0, W0);
+        assert!(!d.sentinel.knows_mount("/old"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_times_survive_a_reboot_and_a_clock_set_back() {
+        let dir = tmpdir("times");
+        let mut s = Sentinel::new(quiet(&dir), "h".into());
+        let a = s.observe(&mount("/"), &at_pct(90), T0);
+        s.admit(a, T0);
+        s.save_state(&dir, T0 + 100, W0 + 100).unwrap();
+        // New boot, monotonic clock near its start; wall moved on 50 s.
+        let mut r = Sentinel::new(quiet(&dir), "h".into());
+        let m = crate::util::MONO_BASE + 5;
+        assert_eq!(r.load_state(&dir, m, W0 + 150), 1);
+        assert_eq!(r.conds["space:/"].last_sent, m - 150);
+        assert_eq!(r.sent.len(), 1);
+        // Wall clock set back below the saved time: counts as just now.
+        let mut r = Sentinel::new(quiet(&dir), "h".into());
+        r.load_state(&dir, m, W0 - 1000);
+        assert_eq!(r.conds["space:/"].last_sent, m);
+        assert_eq!(r.level_of("space:/"), Level::Warning);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_edits_apply_live_and_broken_ones_are_ignored() {
+        let dir = tmpdir("reload");
+        let toml = dir.join("dux.toml");
+        let write = |warn: &str, walk: bool| {
+            std::fs::write(
+                &toml,
+                format!(
+                    "[disk]\nwarn_pct = {warn}\n[attribution]\nenabled = {walk}\nsnapshot_dir = \"{}\"\n",
+                    dir.display()
+                ),
+            )
+            .unwrap();
+        };
+        write("80", false);
+        let (cfg, st) = NotifyConfig::load_checked(&toml).unwrap();
+        let f = Fake::default();
+        // Not a real folder: the walk this test switches on finds nothing.
+        f.set("/nonexistent-dux-test", 82);
+        let mut d = Daemon::new(&cfg, st, false, f.hooks(), T0, W0).unwrap();
+        d.tick(T0, W0);
+        assert_eq!(f.keys(), vec!["space:/nonexistent-dux-test"]);
+        // Raised to 90: the warning clears after the hold.
+        write("90.0", false);
+        d.tick(T0 + 2, W0 + 2);
+        assert_eq!(d.sentinel.settings.warn_pct, 90.0);
+        assert!(d.sched.is_none());
+        // Broken: logged, the last good one stays.
+        std::fs::write(&toml, "[disk]\nwarn_pct = \"lots\"\n").unwrap();
+        d.tick(T0 + 4, W0 + 4);
+        assert_eq!(d.sentinel.settings.warn_pct, 90.0);
+        std::fs::write(&toml, "[disk]\nwarn_pct = 97\ncrit_pct = 95\n").unwrap();
+        d.tick(T0 + 6, W0 + 6);
+        assert_eq!(
+            d.sentinel.settings.warn_pct, 90.0,
+            "warn above crit refused"
+        );
+        // Walks switched on: the scheduler follows.
+        write("90", true);
+        d.tick(T0 + 8, W0 + 8);
+        assert!(d.sched.is_some());
+        for i in 5..=70 {
+            d.tick(T0 + 2 * i, W0 + 2 * i);
+        }
+        let sent = f.sent.borrow().clone();
+        assert_eq!(sent.last().unwrap().0, Severity::Recovered, "{sent:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tmpfs_alert_lists_its_contents_from_the_worker() {
+        let dir = tmpdir("tmpfs-worker");
+        let shm = dir.join("shm");
+        std::fs::create_dir_all(&shm).unwrap();
+        std::fs::write(shm.join("blob"), vec![1u8; 2 << 20]).unwrap();
+        let path = shm.to_string_lossy().into_owned();
+        let f = Fake::default();
+        f.mounts.borrow_mut().push(Mount {
+            path: path.clone(),
+            fstype: "tmpfs".into(),
+            device: "tmpfs".into(),
+            dev_id: "0:9".into(),
+        });
+        f.usage.borrow_mut().insert(path.clone(), at_pct(96));
+        let mut d = daemon(&f, &dir, T0, W0);
+        d.tick(T0, W0);
+        // The walk runs on the worker; the alert goes out when it is done.
+        let mut t = T0;
+        while f.sent.borrow().is_empty() && t < T0 + 200 {
+            std::thread::sleep(Duration::from_millis(20));
+            t += 2;
+            d.tick(t, W0 + t - T0);
+        }
+        assert_eq!(f.keys(), vec![format!("space:{path}")]);
+        assert_eq!(d.slow.pending(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_write_errors_are_reported_and_age_uses_the_monotonic_clock() {
+        let dir = tmpdir("status");
+        // The snapshot dir is a file: every write fails, the loop goes on.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, "x").unwrap();
+        let f = Fake::default();
+        f.set("/", 10);
+        let mut d = daemon(&f, &blocker, T0, W0);
+        d.tick(T0, W0);
+        assert!(d.status_failing);
+        d.sentinel.settings.snapshot_dir = dir.clone();
+        d.tick(T0 + 6, W0 + 6);
+        assert!(!d.status_failing);
+        let s = status(&dir);
+        assert_eq!(s["stale_after"].as_i64(), Some(STATUS_STALE_SECS));
+        // Written in this boot: age from the monotonic clock, whatever
+        // the wall clock says.
+        let mut v = s.clone();
+        v["mono"] = serde_json::json!(crate::util::mono_secs() - 7);
+        let age = status_age(&v, 0);
+        assert!((7..=9).contains(&age), "{age}");
+        v["boot_id"] = serde_json::json!("another-boot");
+        assert_eq!(status_age(&v, W0 + 6 + 40), 40);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn criticals_have_their_own_hourly_cap() {
+        let mut s = Sentinel::new(Settings::default(), "h".into());
+        let crit = |i: usize| Alert {
+            severity: Severity::Critical,
+            title: "t".into(),
+            body: String::new(),
+            key: format!("x:{i}"),
+            host: "h".into(),
+        };
+        let d = s.admit((0..150).map(crit).collect(), 0);
+        assert_eq!(d.len(), CRITICAL_MAX_PER_HOUR);
+        let d = s.admit(vec![crit(999)], 3600);
+        assert_eq!(d.len(), 1);
+        assert!(d[0]
+            .alert
+            .body
+            .contains("50 critical alerts were held back"));
+    }
+
+    #[test]
+    fn hung_usage_checks_are_capped() {
+        // Fill the in-flight table as if checks hung.
+        let fake: Vec<String> = (0..MAX_HUNG_STATVFS)
+            .map(|i| format!("/hung-test-{i}"))
+            .collect();
+        {
+            let mut f = STATVFS_IN_FLIGHT.lock().unwrap();
+            for p in &fake {
+                f.push((p.clone(), std::time::Instant::now()));
+            }
+        }
+        let e = statvfs_within("/", Duration::from_secs(3)).unwrap_err();
+        STATVFS_IN_FLIGHT
+            .lock()
+            .unwrap()
+            .retain(|(p, _)| !fake.contains(p));
+        assert!(format!("{e:#}").contains("not responding"), "{e:#}");
+        assert!(statvfs("/").is_ok());
+    }
+
+    #[test]
+    fn deleted_holders_are_found_in_a_given_proc() {
+        let root = tmpdir("fakeproc");
+        let proc_root = root.join("proc");
+        let mk = |pid: &str, comm: &str, links: &[&str], maps: &str| {
+            let p = proc_root.join(pid);
+            std::fs::create_dir_all(p.join("fd")).unwrap();
+            std::fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(p.join("maps"), maps).unwrap();
+            for (i, l) in links.iter().enumerate() {
+                std::os::unix::fs::symlink(l, p.join("fd").join(i.to_string())).unwrap();
+            }
+        };
+        mk(
+            "10",
+            "postgres",
+            &["/dev/shm/a (deleted)", "/dev/shm/b (deleted)"],
+            "",
+        );
+        mk(
+            "11",
+            "chrome",
+            &["/dev/shm/c"],
+            "7f00-7f10 rw-s 0 00:1 9 /dev/shm/.org.chromium.x (deleted)\n",
+        );
+        mk("12", "other", &["/tmp/x (deleted)"], "");
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        let who = deleted_holders_in(&proc_root, "/dev/shm", 3);
+        assert_eq!(who, vec!["postgres (pid 10)", "chrome (pid 11)"]);
+        assert_eq!(deleted_holders_in(&proc_root, "/dev/shm/", 1).len(), 1);
+        assert!(deleted_holders_in(&root.join("none"), "/dev/shm", 3).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn numeric_settings_are_range_checked() {
+        for (k, v) in [
+            ("DUX_MAX_ALERTS_PER_HOUR", "-1"),
+            ("DUX_MAX_ALERTS_PER_HOUR", "NaN"),
+            ("DUX_WORSEN_PCT", "-5"),
+            ("DUX_WORSEN_PCT", "inf"),
+            ("DUX_FILL_WARN_HOURS", "0"),
+            ("DUX_WALL_MAX_PER_HOUR", "1e9"),
+            ("DUX_WALK_THREADS", "0"),
+            ("DUX_NOTIFY_TIMEOUT", "0"),
+            ("DUX_NOTIFY_TIMEOUT", "600"),
+            ("DUX_BURST_WINDOW", "30s"),
+            ("DUX_EASE_AFTER", "1000d"),
+            ("DUX_WARN_PCT", "NaN"),
+        ] {
+            let mut c = NotifyConfig::default();
+            c.raw.insert(k.into(), v.into());
+            let e = Settings::from_config(&c).unwrap_err();
+            assert!(format!("{e:#}").contains(k), "{k}={v}: {e:#}");
+        }
+        let mut c = NotifyConfig::default();
+        c.raw.insert("DUX_NOTIFY_TIMEOUT".into(), "120".into());
+        c.raw.insert("DUX_WALK_THREADS".into(), "16".into());
+        assert_eq!(Settings::from_config(&c).unwrap().walk_threads, 16);
+    }
+
+    #[test]
+    fn the_main_loop_period_and_the_once_mode() {
+        let dir = tmpdir("once");
+        let f = Fake::default();
+        f.set("/data", 96);
+        let mut d = Daemon::new(
+            &NotifyConfig::default(),
+            quiet(&dir),
+            true,
+            f.hooks(),
+            T0,
+            W0,
+        )
+        .unwrap();
+        assert_eq!(d.period(), SAMPLE_EVERY);
+        d.tick(T0, W0);
+        assert_eq!(f.keys(), vec!["space:/data"]);
+        assert!(
+            !dir.join(ALERT_STATE_FILE).exists() && !dir.join(STATUS_FILE).exists(),
+            "--once leaves the daemon's state alone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

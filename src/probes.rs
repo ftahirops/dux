@@ -208,15 +208,26 @@ pub fn psi(kind: &str, text: &str, warn: f64, crit: f64) -> Option<Finding> {
 
 /// SMART overall health, only for real disks and only if smartctl exists.
 pub fn smart(devices: &[String]) -> Vec<Finding> {
-    let mut out = Vec::new();
-    for d in devices {
-        let Ok(o) = crate::util::command("smartctl")
+    smart_with(devices, &mut |d| {
+        crate::util::command("smartctl")
             .args(["-H", "-A", d])
             .capped_output(std::time::Duration::from_secs(20), 1 << 20)
-        else {
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    })
+}
+
+/// `smart` with the smartctl output for a device given by `read` (None:
+/// smartctl cannot run, so the rest is skipped too).
+pub fn smart_with(
+    devices: &[String],
+    read: &mut dyn FnMut(&str) -> Option<String>,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for d in devices {
+        let Some(text) = read(d) else {
             return out;
         };
-        let text = String::from_utf8_lossy(&o.stdout);
         if text.contains("Unavailable") || text.contains("QEMU") || text.contains("Unknown USB") {
             continue;
         }
@@ -355,5 +366,54 @@ mod tests {
         let t = "  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       8\n";
         assert_eq!(attr(t, "Reallocated_Sector_Ct"), Some(8));
         assert_eq!(attr(t, "Current_Pending_Sector"), None);
+    }
+
+    #[test]
+    fn smart_verdicts_from_smartctl_output() {
+        let outs: std::collections::HashMap<&str, &str> = [
+            ("/dev/sda", "SMART overall-health self-assessment test result: PASSED\n  5 Reallocated_Sector_Ct 0x0033 100 100 010 Pre-fail Always - 0\n"),
+            ("/dev/sdb", "SMART overall-health self-assessment test result: PASSED\n  5 Reallocated_Sector_Ct 0x0033 100 100 010 Pre-fail Always - 12\n"),
+            ("/dev/nvme0n1", "SMART Health Status: OK\nPercentage Used: 85%\n"),
+            ("/dev/sdc", "SMART overall-health self-assessment test result: FAILED!\n"),
+            ("/dev/sdd", "Smartctl open device: /dev/sdd failed: No such device\n"),
+            ("/dev/sde", "Device: QEMU HARDDISK\n"),
+        ]
+        .into_iter()
+        .collect();
+        let devs: Vec<String> = [
+            "/dev/sda",
+            "/dev/sdb",
+            "/dev/nvme0n1",
+            "/dev/sdc",
+            "/dev/sdd",
+            "/dev/sde",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let f = smart_with(&devs, &mut |d| outs.get(d).map(|s| s.to_string()));
+        let lv: Vec<(&str, Level)> = f.iter().map(|x| (x.key.as_str(), x.level)).collect();
+        assert_eq!(
+            lv,
+            vec![
+                ("smart:/dev/sda", Level::Ok),
+                ("smart:/dev/sdb", Level::Critical),
+                ("smart:/dev/nvme0n1", Level::Warning),
+                ("smart:/dev/sdc", Level::Critical),
+            ]
+        );
+        assert!(f[2].body.contains("wear 85%"), "{}", f[2].body);
+        assert!(f[0].title.contains("healthy"));
+        // smartctl missing: nothing, and nothing more is tried.
+        let mut n = 0;
+        assert!(smart_with(&devs, &mut |_| {
+            n += 1;
+            None
+        })
+        .is_empty());
+        assert_eq!(n, 1);
+        // The real one never panics, with or without disks.
+        let _ = physical_disks();
+        assert!(smart(&[]).is_empty());
     }
 }

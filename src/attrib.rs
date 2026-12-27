@@ -451,8 +451,46 @@ pub enum Reason {
 pub struct WalkDone {
     pub mount: String,
     pub reason: Reason,
-    /// The tree and the files reports need (saved in snapshot v2).
-    pub tree: anyhow::Result<(Tree, Vec<crate::walker::FoundFile>)>,
+    /// The tree (its snapshot, with the files reports need, was already
+    /// saved by the walk thread when one was due).
+    pub tree: anyhow::Result<Tree>,
+    /// Whether a snapshot was saved.
+    pub saved: bool,
+}
+
+/// After a walk, on the walk thread: save the snapshot (when due), keeping
+/// the previous one as .prev for `dux where`, and append the history line.
+/// Big snapshots take seconds to write; the main loop never waits for it.
+fn save_walk(
+    dir: &Path,
+    mount: &str,
+    tree: &Tree,
+    found: &[crate::walker::FoundFile],
+    due: bool,
+) -> bool {
+    let mut saved = false;
+    if due {
+        // Link, not rename: if saving the new one fails (a full disk), the
+        // current snapshot is still there.
+        let cur = crate::snapshot::file_for(dir, mount);
+        let prev = cur.with_extension("prev.snap");
+        if cur.exists() {
+            let _ = std::fs::remove_file(&prev);
+            if let Err(e) = std::fs::hard_link(&cur, &prev) {
+                tracing::warn!("keeping the previous snapshot failed: {e}");
+            }
+        }
+        match crate::snapshot::save_full(dir, tree, found) {
+            Ok((p, n)) => {
+                tracing::info!(path = %p.display(), bytes = n, "saved folder snapshot");
+                saved = true;
+            }
+            Err(e) => tracing::warn!("saving snapshot failed: {e:#}"),
+        }
+    }
+    let top = walker::largest_at_depth(&tree.root, 2, 20);
+    let _ = crate::snapshot::append_history(dir, tree, &top);
+    saved
 }
 
 pub struct WalkScheduler {
@@ -472,6 +510,8 @@ pub struct WalkScheduler {
     tx: Sender<WalkDone>,
     rx: Receiver<WalkDone>,
     seed: u64,
+    /// Saved snapshots being loaded off the main loop.
+    loaded: Option<Receiver<(String, Tree)>>,
 }
 
 /// Filesystems worth walking: local block filesystems, not network or memory.
@@ -517,19 +557,71 @@ impl WalkScheduler {
             tx,
             rx,
             seed: std::process::id() as u64 ^ crate::util::now_secs() as u64,
+            loaded: None,
         }
     }
 
-    /// Load saved snapshots so the first diff after a restart has a baseline.
-    pub fn load_snapshots(&mut self, mounts: &[String]) {
+    /// Load saved snapshots so the first diff after a restart has a
+    /// baseline, on a thread of its own: decoding big snapshots
+    /// takes seconds and must not hold up the sentinel's main loop (its
+    /// watchdog). Each one is taken in by the next `poll` or `collect`,
+    /// unless a newer walk already finished.
+    pub fn load_snapshots_async(&mut self, mounts: &[String]) {
         let Some(dir) = self.snapshot_dir.clone() else {
             return;
         };
-        for m in mounts {
-            if let Ok(Some(t)) = crate::snapshot::load(&dir, m) {
-                self.prev.insert(m.clone(), Arc::new(pruned(&t)));
+        let (tx, rx) = channel();
+        let mounts = mounts.to_vec();
+        let started = crate::util::spawn_named("dux-snapload", move || {
+            for m in mounts {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::snapshot::load(&dir, &m)
+                }));
+                if let Ok(Ok(Some(t))) = r {
+                    if tx.send((m, pruned(&t))).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        match started {
+            Ok(_) => self.loaded = Some(rx),
+            Err(e) => tracing::warn!("cannot load snapshots in the background: {e}"),
+        }
+    }
+
+    fn take_loaded(&mut self) {
+        let Some(rx) = &self.loaded else { return };
+        loop {
+            match rx.try_recv() {
+                Ok((m, t)) => {
+                    self.prev.entry(m).or_insert_with(|| Arc::new(t));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.loaded = None;
+                    return;
+                }
             }
         }
+    }
+
+    /// Forget everything about a mount that is gone.
+    pub fn forget(&mut self, mount: &str) {
+        self.prev.remove(mount);
+        self.last_start.remove(mount);
+        self.next_baseline.remove(mount);
+        self.used_at_last_walk.remove(mount);
+        self.last_snapshot.remove(mount);
+        self.pending_alert.remove(mount);
+    }
+
+    /// Mounts with any state (tests).
+    #[cfg(test)]
+    pub fn known(&self, mount: &str) -> bool {
+        self.prev.contains_key(mount)
+            || self.last_start.contains_key(mount)
+            || self.pending_alert.contains_key(mount)
     }
 
     fn jitter(&mut self, secs: i64) -> i64 {
@@ -553,6 +645,7 @@ impl WalkScheduler {
 
     /// Start at most one walk if one is due. `used` is statvfs used bytes per mount.
     pub fn poll(&mut self, now: i64, used: &[(String, u64)]) {
+        self.take_loaded();
         if self.running.is_some() {
             return;
         }
@@ -600,27 +693,45 @@ impl WalkScheduler {
         self.running = Some(mount.clone());
         let tx = self.tx.clone();
         let threads = self.threads;
-        let spawned = std::thread::Builder::new()
-            .name("dux-walk".into())
-            .spawn(move || {
-                // Lowest CPU and I/O priority for the walk thread only.
-                // SAFETY: setpriority/ioprio_set on the calling thread.
-                unsafe {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-                    libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
-                }
-                // Always report back, even if the walk panics, so the
-                // scheduler is never left waiting for a walk that died.
-                let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    walker::walk_with(&mount, threads, crate::gather::report_walk_options(None))
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("the walk thread panicked")));
-                let _ = tx.send(WalkDone {
-                    mount,
-                    reason,
-                    tree,
-                });
+        let save_dir = self.snapshot_dir.clone();
+        let save_due = self
+            .last_snapshot
+            .get(&mount)
+            .is_none_or(|t| now - t >= self.snapshot_every_secs);
+        let spawned = crate::util::spawn_named("dux-walk", move || {
+            // Lowest CPU and I/O priority for the walk thread only.
+            // SAFETY: setpriority/ioprio_set on the calling thread.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+            }
+            // Always report back, even if the walk panics, so the
+            // scheduler is never left waiting for a walk that died.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (t, found) =
+                    walker::walk_with(&mount, threads, crate::gather::report_walk_options(None))?;
+                let saved = save_dir
+                    .as_deref()
+                    .is_some_and(|d| save_walk(d, &mount, &t, &found, save_due));
+                anyhow::Ok((t, saved))
+            }))
+            .unwrap_or_else(|p| {
+                Err(anyhow::anyhow!(
+                    "the walk thread panicked: {}",
+                    crate::util::panic_text(&*p)
+                ))
             });
+            let (tree, saved) = match r {
+                Ok((t, saved)) => (Ok(t), saved),
+                Err(e) => (Err(e), false),
+            };
+            let _ = tx.send(WalkDone {
+                mount,
+                reason,
+                tree,
+                saved,
+            });
+        });
         if let Err(e) = spawned {
             tracing::warn!("cannot start a walk thread: {e}");
             self.running = None;
@@ -629,10 +740,11 @@ impl WalkScheduler {
 
     /// Collect a finished walk, if any: returns (mount, reason, tree, changes vs previous).
     pub fn collect(&mut self, now: i64) -> Option<(String, Reason, Arc<Tree>, Vec<Change>)> {
+        self.take_loaded();
         let done = self.rx.try_recv().ok()?;
         self.running = None;
-        let (tree, found) = match done.tree {
-            Ok((t, f)) => (Arc::new(t), f),
+        let tree = match done.tree {
+            Ok(t) => Arc::new(t),
             Err(e) => {
                 tracing::warn!(mount = %done.mount, "walk failed: {e:#}");
                 return None;
@@ -649,31 +761,8 @@ impl WalkScheduler {
                 )
             })
             .unwrap_or_default();
-        if let Some(dir) = &self.snapshot_dir {
-            let due = now - self.last_snapshot.get(&done.mount).copied().unwrap_or(0)
-                >= self.snapshot_every_secs;
-            if due {
-                // Keep the previous snapshot as .prev for `dux where`. Link,
-                // not rename: if saving the new one fails (a full disk), the
-                // current snapshot is still there.
-                let cur = crate::snapshot::file_for(dir, &done.mount);
-                let prev = cur.with_extension("prev.snap");
-                if cur.exists() {
-                    let _ = std::fs::remove_file(&prev);
-                    if let Err(e) = std::fs::hard_link(&cur, &prev) {
-                        tracing::warn!("keeping the previous snapshot failed: {e}");
-                    }
-                }
-                match crate::snapshot::save_full(dir, &tree, &found) {
-                    Ok((p, n)) => {
-                        tracing::info!(path = %p.display(), bytes = n, "saved folder snapshot");
-                        self.last_snapshot.insert(done.mount.clone(), now);
-                    }
-                    Err(e) => tracing::warn!("saving snapshot failed: {e:#}"),
-                }
-            }
-            let top = walker::largest_at_depth(&tree.root, 2, 20);
-            let _ = crate::snapshot::append_history(dir, &tree, &top);
+        if done.saved {
+            self.last_snapshot.insert(done.mount.clone(), now);
         }
         tracing::info!(
             mount = %done.mount,
@@ -1001,5 +1090,72 @@ mod tests {
         s.poll(700, &[(m.clone(), 0)]);
         assert!(s.running());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn collect_one(s: &mut WalkScheduler, now: i64) -> (String, Reason, Arc<Tree>, Vec<Change>) {
+        for _ in 0..500 {
+            if let Some(x) = s.collect(now) {
+                return x;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("walk did not finish");
+    }
+
+    #[test]
+    fn the_walk_thread_saves_the_snapshot_and_a_restart_loads_it_in_the_background() {
+        let d = std::env::temp_dir().join(format!("dux-sched-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let snaps = d.join("snaps");
+        std::fs::create_dir_all(d.join("data/sub")).unwrap();
+        std::fs::write(d.join("data/sub/f"), vec![1u8; 300_000]).unwrap();
+        let m = d.join("data").to_string_lossy().into_owned();
+        let mut s = WalkScheduler::new(3600, 600, 1 << 30, 1, Some(snaps.clone()));
+        s.poll(0, &[(m.clone(), 0)]);
+        collect_one(&mut s, 1);
+        assert!(
+            crate::snapshot::file_for(&snaps, &m).is_file(),
+            "saved by the walk thread"
+        );
+        assert!(snaps.join("history.jsonl").is_file());
+        // A new scheduler (a restart) takes the saved one as its baseline.
+        let mut r = WalkScheduler::new(3600, 600, 1 << 30, 1, Some(snaps.clone()));
+        r.load_snapshots_async(&[m.clone(), "/not/a/mount".into()]);
+        for _ in 0..200 {
+            r.take_loaded();
+            if r.known(&m) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(r.known(&m));
+        r.poll(10, &[(m.clone(), 0)]);
+        let (_, reason, _, changes) = collect_one(&mut r, 11);
+        assert_eq!(reason, Reason::Startup);
+        assert!(changes.is_empty(), "nothing grew");
+        // A mount that is gone is forgotten.
+        r.note_alert(&m, Severity::Warning);
+        r.forget(&m);
+        assert!(!r.known(&m));
+        // Without a snapshot folder there is nothing to load.
+        let mut n = WalkScheduler::new(3600, 600, 1 << 30, 1, None);
+        n.load_snapshots_async(std::slice::from_ref(&m));
+        assert!(n.loaded.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_walk_is_reported_and_the_scheduler_goes_on() {
+        let mut s = WalkScheduler::new(3600, 600, 1 << 30, 1, None);
+        let gone = "/definitely/not/here/dux".to_string();
+        s.poll(0, &[(gone.clone(), 0)]);
+        for _ in 0..200 {
+            if !s.running() {
+                break;
+            }
+            assert!(s.collect(1).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!s.running());
     }
 }
