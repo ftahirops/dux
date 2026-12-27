@@ -1547,4 +1547,148 @@ mod tests {
         );
         std::fs::remove_dir_all(&d).unwrap();
     }
+
+    #[test]
+    fn in_use_paths_cover_their_folders_but_not_whole_homes() {
+        let u = InUse {
+            paths: vec![
+                "/srv/app/current".into(),
+                "/home".into(),
+                "/var/www/site".into(),
+            ],
+            web_roots: vec!["/var/www/site".into()],
+        };
+        assert!(u.uses("/srv/app"), "something in use inside");
+        assert!(u.uses("/srv/app/current"), "the path itself");
+        assert!(
+            u.uses("/var/www/site/wp-content/cache"),
+            "inside a web root"
+        );
+        assert!(
+            !u.uses("/home/alice/proj"),
+            "/home itself never covers a project"
+        );
+        assert!(!u.uses("/opt/other"));
+    }
+
+    #[test]
+    fn only_old_anonymous_unused_volumes_are_offered() {
+        let now = 1_000 * DAY;
+        let anon = |c: char| c.to_string().repeat(64);
+        let vol = |name: String, links: u32, created: i64| crate::docker::Volume {
+            name,
+            size: 10 << 20,
+            links,
+            created,
+            ..Default::default()
+        };
+        let r = crate::docker::Report {
+            volumes: vec![
+                vol(anon('a'), 0, now - 40 * DAY),
+                vol(anon('b'), 0, now - 3 * DAY),
+                vol(anon('c'), 0, 0),
+                vol(anon('d'), 2, now - 90 * DAY),
+                vol("pgdata".into(), 0, now - 90 * DAY),
+            ],
+            ..Default::default()
+        };
+        let s = volume_suggestions(&r, now);
+        assert_eq!(
+            s.len(),
+            2,
+            "{:?}",
+            s.iter().map(|x| &x.title).collect::<Vec<_>>()
+        );
+        assert!(s[0].title.contains("aaaaaaaaaaaa (40 days old)"));
+        assert_eq!(s[0].safety, Safety::Risky);
+        assert!(s[1].item.is_none() && s[1].title.contains("1 unused named volumes"));
+        assert!(volume_suggestions(&crate::docker::Report::default(), now).is_empty());
+    }
+
+    #[test]
+    fn version_helpers_and_shell_quoting() {
+        assert_eq!(
+            split_version("chromium-1091"),
+            ("chromium".into(), "1091".into())
+        );
+        assert_eq!(split_version("1.2.3"), (String::new(), "1.2.3".into()));
+        assert_eq!(split_version("chrome"), ("chrome".into(), String::new()));
+        assert_eq!(cmp_version("1.10", "1.9"), std::cmp::Ordering::Greater);
+        assert_eq!(cmp_version("2_0-1", "2.0.1"), std::cmp::Ordering::Equal);
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(path_of("/", "x"), "/x");
+        assert_eq!(path_of("/a", "x"), "/a/x");
+        assert!(name_may_match(b"backup_2026.zip"));
+        assert!(name_may_match(b"site.j01"));
+        assert!(!name_may_match(b"main.rs"));
+        let r = |d: &str, n: &str| file_rule(d.as_bytes(), n.as_bytes());
+        assert_eq!(r("/srv/x", ".DS_Store"), Some(FileRule::Junk));
+        assert_eq!(r("/srv/x", "core"), Some(FileRule::Junk));
+        assert_eq!(r("/srv/x", "a.rej"), Some(FileRule::Junk));
+        assert_eq!(r("/srv/x", "replay_pid7.log"), Some(FileRule::Junk));
+        assert_eq!(r("/var/www", "installer.php"), Some(FileRule::Installer));
+        assert_eq!(
+            r("/var/log/app", "x.old"),
+            None,
+            "/var/log is the log rules' job"
+        );
+        assert_eq!(r("/srv/db", "x.pgdump"), Some(FileRule::Dump));
+        assert_eq!(
+            r("/var/www/wp-content/updraft", "backup_2026-01-01-db.gz"),
+            Some(FileRule::CmsBackup)
+        );
+        assert_eq!(
+            r(
+                "/var/www/administrator/components/com_akeeba/backup",
+                "site.j01"
+            ),
+            Some(FileRule::CmsBackup)
+        );
+        assert_eq!(
+            r("/var/www/wp-snapshots", "a_archive.daf"),
+            Some(FileRule::CmsBackup)
+        );
+        assert_eq!(r("/srv/x", "plain.log"), None);
+        assert_eq!(series_key("/b/site-2026-01-02.sql.gz"), "/b/site---.sql");
+    }
+
+    #[test]
+    fn ci_folders_and_credential_scans() {
+        let d = std::env::temp_dir().join(format!("dux-cat-ci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let runner = d.join("actions-runner");
+        std::fs::create_dir_all(runner.join("_work/repo/src")).unwrap();
+        std::fs::create_dir_all(runner.join("_work/_temp")).unwrap();
+        std::fs::write(runner.join(".runner"), b"{}").unwrap();
+        assert!(ci_dir(&runner.join("_work/repo")));
+        assert!(!ci_dir(&runner.join("_work/_temp")), "reserved");
+        assert!(ci_dir(Path::new("/var/lib/jenkins/workspace/job")));
+        assert!(ci_dir(Path::new("/home/u/.jenkins/workspace/job")));
+        assert!(ci_dir(Path::new("/home/gitlab-runner/builds/abc/0")));
+        assert!(!ci_dir(Path::new("/srv/work/repo")));
+        let ws = runner.join("_work/repo");
+        assert!(!ci_workspace_has_credentials(&ws));
+        std::fs::write(ws.join("src/.env"), b"K=V").unwrap();
+        assert!(ci_workspace_has_credentials(&ws), "found one level down");
+        std::fs::remove_file(ws.join("src/.env")).unwrap();
+        for i in 0..210 {
+            std::fs::write(ws.join(format!("f{i}")), b"").unwrap();
+        }
+        assert!(
+            ci_workspace_has_credentials(&ws),
+            "too many entries: fail safe"
+        );
+        assert!(known_dir(&runner.join("_work/repo")));
+        assert!(!known_dir(Path::new("/var/lib/docker/tmp")));
+        // tmp_aged counts only old files and skips service-private folders.
+        let t = d.join("tmp");
+        std::fs::create_dir_all(t.join("systemd-private-x")).unwrap();
+        std::fs::write(t.join("fresh"), vec![1u8; 8192]).unwrap();
+        std::fs::write(t.join("systemd-private-x/old"), vec![1u8; 8192]).unwrap();
+        let now = crate::util::now_secs();
+        assert_eq!(tmp_aged(&t.to_string_lossy(), 10, now), 0);
+        assert!(tmp_aged(&t.to_string_lossy(), 10, now + 20 * DAY) >= 8192);
+        assert!(tmp_aged(&t.to_string_lossy(), 10, now + 20 * DAY) < 16384);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

@@ -19,3 +19,5 @@ pub mod validate;
 
 #[cfg(test)]
 mod tests_coverage;
+#[cfg(test)]
+mod tests_safety;

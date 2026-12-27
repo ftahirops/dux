@@ -11,16 +11,25 @@ pub const MAX_REL_BYTES: usize = 512;
 
 pub fn validate_str(text: &str, origin: OriginKind) -> Result<CleanerDef, Vec<String>> {
     let table: toml::Table = toml::from_str(text).map_err(|e| {
-        let line = e
-            .span()
-            .map(|sp| text[..sp.start.min(text.len())].matches('\n').count() + 1)
-            .unwrap_or(0);
+        let line = e.span().map(|sp| line_of(text, sp.start)).unwrap_or(0);
         vec![format!(
             "TOML parse error at line {line}: {}",
             e.message().trim_end()
         )]
     })?;
     validate_table(&table, origin)
+}
+
+/// 1-based line of byte offset `at` (counted on bytes, so an offset inside
+/// a multi-byte character can never panic).
+fn line_of(text: &str, at: usize) -> usize {
+    text.as_bytes()
+        .get(..at.min(text.len()))
+        .unwrap_or_default()
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
 pub fn validate_table(t: &toml::Table, origin: OriginKind) -> Result<CleanerDef, Vec<String>> {
@@ -787,5 +796,17 @@ minimum_bytes = 0
             join_rel(Path::new("/base"), "a/b").unwrap(),
             Path::new("/base/a/b")
         );
+    }
+
+    #[test]
+    fn error_lines_never_split_a_multibyte_character() {
+        // Offset 1 is inside "é" (2 bytes): str slicing there would panic.
+        assert_eq!(line_of("é\nb", 1), 1);
+        assert_eq!(line_of("a\nb", 2), 2);
+        assert_eq!(line_of("a\nb", 99), 2);
+        assert_eq!(line_of("", 0), 1);
+        // A real parse error after non-ASCII text reports its line.
+        let errs = validate_str("name = \"ü\"\nid = = 1\n", OriginKind::Local).unwrap_err();
+        assert!(errs[0].contains("line 2"), "{errs:?}");
     }
 }

@@ -467,4 +467,94 @@ mod tests {
             assert!(!crate::catalog::known_dir(Path::new(p)));
         }
     }
+
+    #[test]
+    fn strict_sizes_cover_every_unit_and_reject_the_rest() {
+        for (t, want) in [
+            ("0B", 0u64),
+            ("12", 12),
+            ("1kB", 1_000),
+            ("1KB", 1_000),
+            ("2MB", 2_000_000),
+            ("1.5GB", 1_500_000_000),
+            ("1TB", 1_000_000_000_000),
+            ("1KiB", 1024),
+            ("1MiB", 1 << 20),
+            ("1GiB", 1 << 30),
+            ("1TiB", 1 << 40),
+            (" 3 MB ", 3_000_000),
+        ] {
+            assert_eq!(parse_strict_bytes(t), Ok(want), "{t}");
+        }
+        for bad in ["", "  ", "5PB", "x5MB", "-1B", "1e400B", "NaNB"] {
+            assert!(parse_strict_bytes(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn df_rows_accept_numbers_or_strings_and_reject_malformed_rows() {
+        let num = r#"[{"Type":"Images","TotalCount":3,"Active":1,"Reclaimable":5}]"#;
+        let rows = parse_docker_df(num).unwrap();
+        assert_eq!((rows[0].total_count, rows[0].active), (3, 1));
+        assert_eq!(rows[0].reclaimable_bytes, 5);
+        for bad in [
+            "",
+            "   \n  ",
+            "[1, 2",
+            "{not json}",
+            "\"text\"",
+            r#"[{"TotalCount":1,"Active":0,"Reclaimable":"1B"}]"#,
+            r#"[{"Type":"Images","TotalCount":-1,"Active":0,"Reclaimable":"1B"}]"#,
+            r#"[{"Type":"Images","TotalCount":"x","Active":0,"Reclaimable":"1B"}]"#,
+            r#"[{"Type":"Images","TotalCount":1,"Active":0,"Reclaimable":-5}]"#,
+            r#"[{"Type":"Images","TotalCount":1,"Active":0,"Reclaimable":true}]"#,
+            r#"[{"Type":"Images","TotalCount":1,"Active":0}]"#,
+            "7",
+        ] {
+            assert!(parse_docker_df(bad).is_err(), "{bad}");
+        }
+        // Blank lines inside JSONL are skipped.
+        let jl = "{\"Type\":\"Build Cache\",\"TotalCount\":\"2\",\"Active\":\"0\",\"Reclaimable\":\"1kB\"}\n\n";
+        assert_eq!(parse_docker_df(jl).unwrap().len(), 1);
+        // A runtime error never shows an estimate.
+        let p = plan_docker_like_df(&def_for("docker_runtime_preview"), "garbage");
+        assert_eq!(p.status, Status::Blocked);
+        assert_eq!(p.reason, Some(Reason::VisibilityUnknown));
+        assert_eq!(p.native_bytes, Some(0));
+        let bk = plan_buildkit_df(&def_for("buildkit_runtime_preview"), jl);
+        assert_eq!(bk.status, Status::Eligible);
+        assert_eq!((bk.native_items, bk.native_bytes), (2, Some(1000)));
+    }
+
+    #[test]
+    fn cri_image_screening_covers_refs_digests_and_bad_sizes() {
+        let ps = r#"{"containers":[{"imageRef":"sha256:ref"},{"image":"by-string"}]}"#;
+        let imgs = r#"{"images":[
+            {"id":"sha256:ref","size":1},
+            {"id":"x","repoTags":["by-string"],"size":2},
+            {"id":"y","repoDigests":["by-string"],"size":3},
+            {"id":"z","size":4}
+        ]}"#;
+        assert_eq!(unused_cri_images(imgs, ps), Ok((1, 4)));
+        let ok_ps = r#"{"containers":[]}"#;
+        for bad in [
+            r#"{"nope":[]}"#,
+            r#"{"images":[{"id":"a","size":-1}]}"#,
+            r#"{"images":[{"id":"a","size":"big"}]}"#,
+            r#"{"images":[{"id":"a"}]}"#,
+            r#"{"images":[{"id":"a","size":18446744073709551615},{"id":"b","size":1}]}"#,
+        ] {
+            assert!(unused_cri_images(bad, ok_ps).is_err(), "{bad}");
+        }
+        assert!(unused_cri_images(imgs, "{").is_err());
+        assert!(unused_cri_images(imgs, r#"{"x":1}"#).is_err());
+        let none = plan_cri_images(
+            &def_for("containerd_runtime_preview"),
+            r#"{"images":[]}"#,
+            ok_ps,
+        );
+        assert_eq!(none.status, Status::Blocked);
+        assert_eq!(none.reason, Some(Reason::Retained));
+        assert!(short("a\u{7}b").contains("a b"));
+    }
 }

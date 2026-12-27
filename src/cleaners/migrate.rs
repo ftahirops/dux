@@ -6,9 +6,9 @@
 
 use super::preview::{InstancePlan, Status};
 use super::schema::RuleSafety;
-use crate::cleanup::{Action, Item, Provenance};
+use crate::cleanup::{Action, Item, PlannedFile, Provenance};
 use crate::fix::{Safety, Suggestion};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Cleaner IDs whose shadow parity and containment have been reviewed for
 /// optional legacy `dux fix` replacement.
@@ -117,17 +117,35 @@ pub fn plan_to_suggestion(p: &InstancePlan) -> Option<Suggestion> {
     if p.report_only || p.status != Status::Eligible || p.native_program.is_some() {
         return None;
     }
-    let bytes = p.eligible_bytes()?;
-    let mut paths: Vec<PathBuf> = p
+    // Each file keeps the identity it was planned with: `cleanup::apply`
+    // refuses a file replaced or changed since (same name, other inode, size
+    // or mtime). Never-listed places are dropped here because migration runs
+    // after the legacy never filter.
+    // An unknown estimate never migrates (fail closed).
+    p.eligible_bytes()?;
+    let kept: Vec<&super::preview::FileItem> = p
         .files
         .iter()
-        .filter(|f| f.include)
-        .map(|f| f.path.clone())
+        .filter(|f| f.include && !crate::catalog::never(&f.path.to_string_lossy()))
         .collect();
-    paths.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-    if paths.is_empty() {
+    if kept.is_empty() {
         return None;
     }
+    let bytes = kept
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.allocated))?;
+    let mut paths: Vec<PlannedFile> = kept
+        .iter()
+        .map(|f| PlannedFile {
+            path: f.path.clone(),
+            dev: f.dev,
+            ino: f.ino,
+            mtime: f.mtime,
+            size: f.size,
+            single_link: true,
+        })
+        .collect();
+    paths.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
     let item = Item {
         level: 4,
         what: format!("{} [{}]", p.summary, p.id),
@@ -135,7 +153,9 @@ pub fn plan_to_suggestion(p: &InstancePlan) -> Option<Suggestion> {
         frees: bytes,
         provenance: Provenance::Unprovenanced,
     };
-    let safety = legacy_safety(p.safety);
+    // Never SAFE: a selective batch is picked by number only (never by
+    // `safe`, `all`, --apply-safe or --apply-all), so it is at least CAUTION.
+    let safety = legacy_safety(p.safety).max(Safety::Caution);
     Some(Suggestion {
         safety,
         title: item.what.clone(),
@@ -186,6 +206,7 @@ mod tests {
     use crate::cleaners::preview::FileItem;
     use crate::cleaners::schema::OriginKind;
     use crate::cleanup::Item as CItem;
+    use std::path::PathBuf;
 
     fn legacy_cargo() -> Suggestion {
         let p = "/home/alice/.cargo/registry/cache";
@@ -341,5 +362,100 @@ mod tests {
         );
         assert!(reviewed_migrations(&off.migrate, off.enabled).is_empty());
         // Rollback with enabled=false via apply helper is covered by reviewed_migrations.
+    }
+
+    #[test]
+    fn a_migrated_plan_is_never_safe_and_carries_planned_identities() {
+        let mut p = new_plan(Status::Eligible);
+        p.safety = RuleSafety::Safe;
+        p.files[0].dev = 7;
+        p.files[0].ino = 70;
+        p.files[0].mtime = 1234;
+        p.files[0].size = 99;
+        // A never-listed file that slipped into a plan is dropped.
+        p.files.push(FileItem {
+            path: PathBuf::from("/home/alice/.cargo/registry/cache/state.sqlite"),
+            include: true,
+            ino: 3,
+            ..p.files[0].clone()
+        });
+        let s = plan_to_suggestion(&p).unwrap();
+        assert_eq!(s.safety, Safety::Caution, "--apply-safe must never pick it");
+        assert_eq!(s.frees, 50 << 20);
+        match &s.item.as_ref().unwrap().action {
+            Action::RemoveFiles { paths } => {
+                assert_eq!(paths.len(), 1);
+                assert_eq!(
+                    (paths[0].dev, paths[0].ino, paths[0].mtime, paths[0].size),
+                    (7, 70, 1234, 99)
+                );
+                assert!(paths[0].single_link);
+            }
+            other => panic!("{other:?}"),
+        }
+        let picked = crate::fix::choose("safe", std::slice::from_ref(&s)).unwrap();
+        assert!(picked.is_empty(), "--apply-safe picks nothing");
+        let picked = crate::fix::choose("all", std::slice::from_ref(&s)).unwrap();
+        assert!(picked.is_empty(), "--apply-all picks nothing");
+        assert_eq!(crate::fix::choose("1", &[s]).unwrap(), vec![0]);
+        // RISKY stays RISKY.
+        p.safety = RuleSafety::Risky;
+        assert_eq!(plan_to_suggestion(&p).unwrap().safety, Safety::Risky);
+        // Nothing left after the never filter: no suggestion.
+        let mut only_never = new_plan(Status::Eligible);
+        only_never.files.truncate(1);
+        only_never.files[0].path = PathBuf::from("/var/lib/mysql/x.crate");
+        assert!(plan_to_suggestion(&only_never).is_none());
+        // An unknown size estimate never migrates.
+        let mut unknown = new_plan(Status::Eligible);
+        unknown.estimate = crate::cleaners::preview::Estimate::Unknown;
+        assert!(plan_to_suggestion(&unknown).is_none());
+        // Native and report-only plans never migrate.
+        let mut native = new_plan(Status::Eligible);
+        native.native_program = Some("cargo".into());
+        assert!(plan_to_suggestion(&native).is_none());
+    }
+
+    #[test]
+    fn flags_parse_fail_closed_and_legacy_shape_is_recognised() {
+        let bad = parse_flags_str("not [ toml");
+        assert!(!bad.enabled && bad.migrate.is_empty());
+        assert_eq!(parse_flags_str("x = 1\n"), CleanerFlags::default());
+        let f = parse_flags_str("[cleaners]\nenabled = \"yes\"\nmigrate = [\"a\", 3]\n");
+        assert!(!f.enabled, "a non-bool enabled fails closed");
+        assert_eq!(f.migrate, vec!["a".to_string()]);
+        let d = std::env::temp_dir().join(format!("dux-migrate-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(
+            flags_from_config(&d.join("absent.toml")),
+            CleanerFlags::default()
+        );
+        assert!(
+            !flags_from_config(&d).enabled,
+            "unreadable config fails closed"
+        );
+        std::fs::write(
+            d.join("dux.toml"),
+            "[cleaners]\nmigrate = [\"builtin.cargo-downloads\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            flags_from_config(&d.join("dux.toml")).migrate,
+            vec!["builtin.cargo-downloads".to_string()]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+        let mut other = legacy_cargo();
+        other.category = Some(crate::catalog::LEFTOVERS);
+        assert!(!is_legacy_cargo_suggestion(&other));
+        let mut no_item = legacy_cargo();
+        no_item.item = None;
+        assert!(!is_legacy_cargo_suggestion(&no_item));
+        let mut run = legacy_cargo();
+        run.item.as_mut().unwrap().action = Action::Run {
+            program: "cargo".into(),
+            args: vec![],
+        };
+        assert!(!is_legacy_cargo_suggestion(&run));
     }
 }

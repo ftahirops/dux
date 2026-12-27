@@ -8,9 +8,10 @@
 //! fingerprint/revision or instance identity changed (edited/removed rule,
 //! broader scope), pending selection is refused (scope_changed).
 
-use super::preview::{self, ExecStatus, ExecuteReport, InstancePlan, Reason, Status};
+use super::preview::{self, ExecStatus, ExecuteReport, FileItem, InstancePlan, Reason, Status};
 use super::schema::{OriginKind, RuleSafety};
 use serde_json::json;
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +158,24 @@ pub fn run_cleaner_apply(
         }
     };
 
+    // The cleaner lock is held from before the fresh snapshot to the last
+    // unlink, so no other dux run can change what was just re-planned.
+    let _guard = match preview::exec_guard() {
+        Ok(g) => g,
+        Err(e) => {
+            audit(audit_record(
+                preview_plan,
+                now,
+                decision,
+                "refused",
+                0,
+                0,
+                0,
+                1,
+            ));
+            return Err(format!("{e} ({})", Reason::LockHeld.as_str()));
+        }
+    };
     let fresh_plans = collect_fresh();
     let matches: Vec<usize> = fresh_plans
         .iter()
@@ -219,13 +238,31 @@ pub fn run_cleaner_apply(
         ));
         return Err(e);
     }
+    // Consent covers exactly what was previewed: the fresh plan may only
+    // select a subset of it, never a new or replaced file or package.
+    let exec = match bind_to_preview(preview_plan, fresh) {
+        Ok(p) => p,
+        Err(e) => {
+            audit(audit_record(
+                preview_plan,
+                now,
+                decision,
+                "revoked",
+                0,
+                0,
+                0,
+                1,
+            ));
+            return Err(e);
+        }
+    };
 
-    let rep = if fresh.native_program.is_some() {
-        let mut recheck_wrap = || native_recheck(fresh);
-        preview::execute_native(fresh, true, brake_path, &mut recheck_wrap, apply_one)
+    let rep = if exec.native_program.is_some() {
+        let mut recheck_wrap = || native_recheck(preview_plan);
+        preview::execute_native_locked(&exec, true, brake_path, &mut recheck_wrap, apply_one)
     } else {
-        preview::execute_files(
-            fresh,
+        preview::execute_files_locked(
+            &exec,
             false, // local rules are manual-only and NEVER bulk
             true,
             now,
@@ -235,7 +272,7 @@ pub fn run_cleaner_apply(
         )
     };
     audit(audit_record(
-        fresh,
+        &exec,
         now,
         decision,
         exec_status_str(rep.status),
@@ -245,6 +282,82 @@ pub fn run_cleaner_apply(
         rep.errors.len(),
     ));
     Ok(rep)
+}
+
+/// The plan to execute: the confirmed preview, narrowed to what the fresh
+/// plan still selects. Refused (scope_changed) when the fresh plan selects
+/// any file or package the preview did not show with the same identity
+/// (path, device, inode, mtime, size; package name and version), or when
+/// its policy (rating, action, retention, activity rules) differs.
+pub fn bind_to_preview(
+    preview: &InstancePlan,
+    fresh: &InstancePlan,
+) -> Result<InstancePlan, String> {
+    let changed = |what: &str| {
+        Err(format!(
+            "{what} changed since the confirmed preview ({})",
+            Reason::ScopeChanged.as_str()
+        ))
+    };
+    if fresh.origin != preview.origin
+        || fresh.safety != preview.safety
+        || fresh.category != preview.category
+        || fresh.report_only != preview.report_only
+        || fresh.base_dir != preview.base_dir
+        || fresh.activity != preview.activity
+        || fresh.choice_group != preview.choice_group
+    {
+        return changed("rule policy");
+    }
+    if fresh.native_program != preview.native_program || fresh.native_args != preview.native_args {
+        return changed("the native command");
+    }
+    if fresh.min_age_days != preview.min_age_days
+        || fresh.min_bytes != preview.min_bytes
+        || fresh.series_keep != preview.series_keep
+    {
+        return changed("retention");
+    }
+    let mut exec = preview.clone();
+    if preview.native_program.is_some() {
+        let shown: HashSet<&(String, Option<String>)> = preview.packages.iter().collect();
+        if fresh.packages.iter().any(|p| !shown.contains(p)) {
+            return changed("the package set");
+        }
+        exec.packages = fresh.packages.clone();
+        exec.native_items = fresh.native_items.min(preview.native_items);
+        return Ok(exec);
+    }
+    let ident = |f: &FileItem| (f.path.clone(), f.dev, f.ino, f.mtime, f.size);
+    let shown: HashSet<_> = preview
+        .files
+        .iter()
+        .filter(|f| f.include)
+        .map(ident)
+        .collect();
+    let now: HashSet<_> = fresh
+        .files
+        .iter()
+        .filter(|f| f.include)
+        .map(ident)
+        .collect();
+    if let Some(extra) = now.iter().find(|k| !shown.contains(*k)) {
+        return Err(format!(
+            "the fresh plan selects {} that the confirmed preview did not show ({})",
+            extra.0.display(),
+            Reason::ScopeChanged.as_str()
+        ));
+    }
+    for f in exec.files.iter_mut() {
+        if f.include && !now.contains(&ident(f)) {
+            f.include = false;
+            f.reason = Some(Reason::ScopeChanged);
+        }
+    }
+    if !exec.files.iter().any(|f| f.include) {
+        return changed("every selected file");
+    }
+    Ok(exec)
 }
 
 #[cfg(test)]
@@ -391,8 +504,10 @@ mod tests {
             &tmp.join("brake-none"),
             &mut || Ok(crate::cleaners::activity::ProcessTable::default()),
             &mut |it| {
-                if let crate::cleanup::Action::Remove { path } = &it.action {
-                    std::fs::remove_file(path)?;
+                if let crate::cleanup::Action::RemoveFiles { paths } = &it.action {
+                    for f in paths {
+                        std::fs::remove_file(&f.path)?;
+                    }
                 }
                 Ok(())
             },
