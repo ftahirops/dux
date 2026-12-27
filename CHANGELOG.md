@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0 (unreleased)
+## 1.3.0 (2026-12-27)
 
 - **Disk map** (view 2): a WinDirStat-style block map of the current folder; block area is its share; click or Enter opens a folder, Esc or a click on the frame goes up; the selected block's contents are listed underneath (spec UI-10). Views are now 1 Disk usage, 2 Disk map, 3 Activity, 4 Usage by group, 5 Cleanup, 6 History.
 - **Multi-select everywhere**: Space, `a`, `c` on Disk usage, Disk map, Logs, Docker and Projects, one key acts on all picked. Logs: `r` picks all rotated logs, `A` cleans picked. Docker: `A` removes picked. Projects: `A` cleans build output of picked. Disk usage and Disk map: `x` deletes picked files and folders, RISKY with typed `delete`, refused for system, never-touch, mount points, other filesystems and open files, audited (spec UI-11).

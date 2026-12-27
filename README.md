@@ -33,13 +33,24 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 `--fresh` walks the disk now.
 
 `dux --version` shows the exact release and commit (for example
-`dux 1.2.3 (<commit>)`).
+`dux 1.3.0 (<commit>)`).
 
-> **Release 1.2.3**, built to the approved specification
+> **Release 1.3.0**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md) and cleaner development spec
 > [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64
 > (`.deb`, `.rpm`, static musl binary). Platforms that embed dux: see
 > [docs/INTEGRATION.md](docs/INTEGRATION.md).
+
+## What is new in 1.3
+
+- **Disk map** (view 2): the disk as WinDirStat-style blocks; click a block
+  to open it, see what it holds underneath.
+- **Multi-select and bulk actions** on Disk usage, Disk map, Logs, Docker and
+  Projects; delete picked files and folders (typed `delete`, checked again).
+- **No waiting for scans:** numbers update at once after an action; only the
+  changed folder is rescanned, in the background.
+- **Projects that make sense:** a git repository is one project; fixtures and
+  vendored code never count; projects grouped by folder.
 
 ## What is new in 1.2.3
 
