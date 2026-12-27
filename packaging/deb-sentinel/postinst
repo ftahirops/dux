@@ -9,6 +9,9 @@ case "$1" in
             install -m 0600 /usr/share/dux/dux.toml.example /etc/dux/dux.toml
             echo "dux: created /etc/dux/dux.toml. Set up alerts with: dux setup"
         fi
+        # Each local disk's quarantine folder (dux undo), writable by the
+        # sandboxed sentinel so expired entries go on time.
+        /usr/bin/dux undo --prepare-service >/dev/null 2>&1 || true
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload || true
             systemctl enable dux-sentinel.service >/dev/null 2>&1 || true

@@ -413,6 +413,13 @@ fn open_base(mount: &Path, create: bool) -> Result<OwnedFd> {
     Ok(b)
 }
 
+/// Create (when missing) the quarantine folder of `mount`, with the same
+/// checks as every use: real folder, same filesystem, this user's, mode 700.
+pub fn ensure_base(mount: &Path) -> Result<PathBuf> {
+    open_base(mount, true)?;
+    Ok(mount.join(DIR_NAME))
+}
+
 // ----------------------------------------------------------- manifest ----
 
 /// One moved file or folder.
