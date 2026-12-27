@@ -538,7 +538,6 @@ fn write_status(dir: &std::path::Path, v: &serde_json::Value) -> Result<()> {
 /// boot, the monotonic clock is used, so a wall clock step (NTP, a manual
 /// date) neither hides a stopped sentinel nor makes a running one look dead.
 /// Readers (`/api/v1/health`, `/metrics`) should use this.
-#[allow(dead_code)] // for api.rs health_json; wired up outside this module
 pub fn status_age(v: &serde_json::Value, wall_now: i64) -> i64 {
     let same_boot = v["boot_id"]
         .as_str()

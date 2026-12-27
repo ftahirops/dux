@@ -1872,21 +1872,28 @@ fn real_main() -> Result<()> {
         Some(Cmd::Auto { op, path, config }) => {
             let (_, s) = notify::NotifyConfig::load_checked(&config)?;
             let dir = s.snapshot_dir.clone();
-            let mut st = auto::State::load(&dir);
+            let st = auto::State::load(&dir);
             match (op.as_str(), path) {
                 ("keep" | "unkeep", Some(p)) => {
                     let p = protect::normalize(&std::path::absolute(&p)?.to_string_lossy());
-                    if op == "keep" {
-                        if !st.keep.contains(&p) {
-                            st.keep.push(p.clone());
+                    let keep = op == "keep";
+                    // Under the state lock, so a cleanup running now sees it
+                    // and its own save cannot drop it.
+                    auto::State::update(&dir, |st| {
+                        if keep {
+                            if !st.keep.contains(&p) {
+                                st.keep.push(p.clone());
+                            }
+                            st.announced.remove(&p);
+                        } else {
+                            st.keep.retain(|k| *k != p);
                         }
-                        st.announced.remove(&p);
+                    })?;
+                    if keep {
                         println!("automatic cleanup will not delete {p}");
                     } else {
-                        st.keep.retain(|k| *k != p);
                         println!("{p} may be cleaned automatically again");
                     }
-                    st.save(&dir)?;
                 }
                 ("keep" | "unkeep", None) => anyhow::bail!("dux auto {op} PATH"),
                 ("allow", _) => println!("{}", auto::apply_dropin(&s.auto)?),

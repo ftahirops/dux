@@ -331,6 +331,7 @@ impl State {
 
     /// Write the whole state (under the lock). For a change to part of it
     /// use `update`, which cannot lose what another process wrote meanwhile.
+    #[cfg(test)]
     pub fn save(&self, dir: &Path) -> Result<()> {
         let _l = lock(dir)?;
         self.write(dir)

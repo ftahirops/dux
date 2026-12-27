@@ -185,10 +185,11 @@ pub fn health_json(dir: &Path, now: i64) -> Value {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
     {
         Some(mut v) => {
-            let age = now - v["t"].as_i64().unwrap_or(0);
+            // Monotonic when the status is from this boot, so a wall-clock
+            // step does not make a live sentinel look stopped.
+            let age = crate::sentinel::status_age(&v, now);
             v["age_seconds"] = json!(age);
-            // Two missed minutes (plus the slowest check) means it stopped.
-            v["running"] = json!(age <= 180);
+            v["running"] = json!((0..=crate::sentinel::STATUS_STALE_SECS).contains(&age));
             v
         }
         None => {
