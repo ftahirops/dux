@@ -418,6 +418,47 @@ pub const SETTINGS: &[Setting] = &[
         "/var/lib/dux/sentinel",
         "Where folder snapshots and history are kept",
     ),
+    // [storage] pools, RAID, quotas, thin pools, network shares (MON-8).
+    s(
+        "storage",
+        "probes",
+        "DUX_STORAGE_PROBES",
+        Bool,
+        "true",
+        "Check ZFS pools, btrfs device errors, hardware RAID and LVM thin pools",
+    ),
+    s(
+        "storage",
+        "every",
+        "DUX_STORAGE_EVERY",
+        Duration,
+        "5m",
+        "How often (at least 1m); each tool has a 15 s cap",
+    ),
+    s(
+        "storage",
+        "quota_alerts",
+        "DUX_QUOTA_ALERTS",
+        Bool,
+        "true",
+        "Alert when a user, group or project nears its hard quota (only where quotas are on)",
+    ),
+    s(
+        "storage",
+        "quota_pct",
+        "DUX_QUOTA_PCT",
+        Percent,
+        "90",
+        "...at this share of the hard limit",
+    ),
+    s(
+        "storage",
+        "remote_top",
+        "DUX_REMOTE_TOP",
+        Bool,
+        "true",
+        "When a network share fills, name its biggest top-level folders (10 s look, never a full walk)",
+    ),
     // [auto] automatic cleanup (spec 4.5): off unless turned on here or in
     // `dux setup`, with the folders it may touch and each kind of action approved.
     s(

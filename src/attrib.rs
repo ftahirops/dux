@@ -858,10 +858,22 @@ pub fn attribution_alert(
                     crate::util::human(total as i64),
                     lines.join("\n  ")
                 )),
-                None if gap >= (2u64 << 30).max(used / 20) => body.push_str(&format!(
-                    "{} used but not found in any file (hidden under a mount point, a filesystem snapshot or reserved space)\n",
-                    crate::util::human(gap as i64)
-                )),
+                None if gap >= (2u64 << 30).max(used / 20) => {
+                    // Name this disk's snapshots and reserved blocks when known.
+                    let why = crate::storage::explain_gap(mount);
+                    if why.is_empty() {
+                        body.push_str(&format!(
+                            "{} used but not found in any file (hidden under a mount point, a filesystem snapshot or reserved space)\n",
+                            crate::util::human(gap as i64)
+                        ));
+                    } else {
+                        body.push_str(&format!(
+                            "{} used but not found in any file:\n  {}\n",
+                            crate::util::human(gap as i64),
+                            why.join("\n  ")
+                        ));
+                    }
+                }
                 None => {}
             }
         }

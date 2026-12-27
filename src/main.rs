@@ -24,6 +24,7 @@ mod rescan;
 mod sentinel;
 mod setup;
 mod snapshot;
+mod storage;
 mod ui;
 mod util;
 mod walker;
@@ -953,7 +954,14 @@ fn real_main() -> Result<()> {
                     inode_folders: 200,
                     files: 50,
                 };
-                return run_analyze(&p, threads, &o);
+                // The analyze document plus `storage` (pools, RAID,
+                // quotas, snapshots, thin pools, reserved blocks).
+                let g = gather::gather(&p, threads, None);
+                let (doc, res) = analyze_output(&g, &p, &o);
+                let mut v: serde_json::Value = serde_json::from_str(&doc)?;
+                v["storage"] = storage::to_json(&storage::collect(storage::Want::ALL));
+                println!("{v}");
+                return res;
             }
             let fs = sentinel::statvfs(&p)?;
             let mut writers = attrib::Writers::default();
@@ -1116,7 +1124,22 @@ fn real_main() -> Result<()> {
             }
             let gap = fs.used.saturating_sub(tree.root.total_bytes);
             if gap >= (1u64 << 30) {
-                println!("\n {}note:{} {} more is used than all files add up to (deleted-but-open files, or another mount hides files)", c.yellow, c.reset, human(gap as i64));
+                println!("\n {}note:{} {} more is used than all files add up to (deleted-but-open files, snapshots, or another mount hides files)", c.yellow, c.reset, human(gap as i64));
+            }
+            // Pools, RAID, quotas, this disk's snapshots and reserved blocks.
+            let quota_pct = notify::NotifyConfig::load_checked(Path::new(notify::DEFAULT_CONFIG))
+                .map(|(_, s)| s.storage.quota_pct)
+                .unwrap_or(90.0);
+            let sto = storage::doctor_lines(
+                &storage::collect(storage::Want::ALL),
+                &storage_mount(&p),
+                quota_pct,
+            );
+            if !sto.is_empty() {
+                head("STORAGE");
+                for l in sto {
+                    println!("   {l}");
+                }
             }
             let w = writers.summary(5);
             if !w.is_empty() {
@@ -1140,7 +1163,8 @@ fn real_main() -> Result<()> {
                 .max_by_key(|m| m.len())
                 .unwrap_or("/")
                 .to_string();
-            print!("{}", where_report(&abs, &fs, &dir, top, json)?);
+            let used = sentinel::statvfs(&fs).ok().map(|u| u.used);
+            print!("{}", where_report_used(&abs, &fs, &dir, top, json, used)?);
         }
         Some(Cmd::Rescan {
             path,
@@ -2221,7 +2245,40 @@ fn real_main() -> Result<()> {
 
 /// `dux where`: the folder `abs` on filesystem `fs`, from the snapshot of
 /// `fs` in `dir` (and what grew since the snapshot before it), as text.
+#[cfg(test)]
 fn where_report(abs: &str, fs: &str, dir: &Path, top: usize, json: bool) -> Result<String> {
+    where_report_used(abs, fs, dir, top, json, None)
+}
+
+/// The filesystem a folder is on (longest mount path holding it).
+fn storage_mount(p: &str) -> String {
+    sentinel::parse_mountinfo(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+        .into_iter()
+        .map(|m| m.path)
+        .filter(|m| m == "/" || p == m || p.starts_with(&format!("{m}/")))
+        .max_by_key(|m| m.len())
+        .unwrap_or_else(|| "/".into())
+}
+
+/// Space the filesystem uses beyond the files in its snapshot (`used`:
+/// statvfs now), when it is big enough to explain: 1 GiB and 5 %.
+fn where_gap(used: Option<u64>, files: u64) -> Option<u64> {
+    let used = used?;
+    let gap = used.saturating_sub(files);
+    (gap >= (1u64 << 30).max(used / 20)).then_some(gap)
+}
+
+/// `where_report`, and when `abs` is the filesystem itself and `used` (its
+/// usage now) is well above what its files add up to, why: its snapshots
+/// and reserved blocks (or the usual suspects when none is known).
+fn where_report_used(
+    abs: &str,
+    fs: &str,
+    dir: &Path,
+    top: usize,
+    json: bool,
+    used: Option<u64>,
+) -> Result<String> {
     use std::fmt::Write as _;
     let mut out = String::new();
     macro_rules! outln {
@@ -2248,6 +2305,11 @@ fn where_report(abs: &str, fs: &str, dir: &Path, top: usize, json: bool) -> Resu
     };
     let node = node.with_context(|| format!("{abs} is not in the snapshot of {fs} (taken {} ago); it may be newer, or on another filesystem", util::ago(cur.started_at)))?;
     let base = abs.trim_end_matches('/');
+    let gap = if std::ptr::eq(node, &cur.root) {
+        where_gap(used, cur.root.total_bytes)
+    } else {
+        None
+    };
     let inside = |p: &str| base.is_empty() || p == base || p.starts_with(&format!("{base}/"));
     let changes: Vec<walker::Change> = prev
         .as_ref()
@@ -2282,6 +2344,8 @@ fn where_report(abs: &str, fs: &str, dir: &Path, top: usize, json: bool) -> Resu
                 "folders": rows.iter().map(|(p, b)| serde_json::json!({"path": p, "bytes": b})).collect::<Vec<_>>(),
                 "previous_at": prev.as_ref().map(|(_, t)| *t),
                 "changes": changes.iter().take(top).map(|c| serde_json::json!({"path": c.path, "before": c.before, "after": c.after, "delta": c.delta()})).collect::<Vec<_>>(),
+                "unaccounted_bytes": gap,
+                "unaccounted": gap.map(|_| storage::explain_gap(&fs)),
             })
         );
         return Ok(out);
@@ -2329,6 +2393,23 @@ fn where_report(abs: &str, fs: &str, dir: &Path, top: usize, json: bool) -> Resu
                 format!("{sign}{}", util::human_magnitude(c.delta())),
                 util::shorten_middle(&c.path, width.saturating_sub(14))
             );
+        }
+    }
+    if let Some(gap) = gap {
+        outln!(
+            out,
+            "\n{} more is used than the files add up to:",
+            human(gap as i64)
+        );
+        let why = storage::explain_gap(&fs);
+        if why.is_empty() {
+            outln!(
+                out,
+                "  deleted files still open (dux leaks), or files hidden under another mount"
+            );
+        }
+        for l in why {
+            outln!(out, "  {l}");
         }
     }
     Ok(out)
