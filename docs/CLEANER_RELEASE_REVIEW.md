@@ -16,6 +16,8 @@ src/cleaners/migrate.rs lines 121–134 reduces selected files to paths. src/cle
 
 ## 3. Local confirmation differs from the requested baseline (C04/C07)
 
+**Resolved 2026-12-27:** the owner approved the revised contract: non-interactive `--confirm <exact target path>` stays allowed (docs/CLEANER_SPEC.md). Items 1 and 2 were fixed in 1.2.3.
+
 src/main.rs lines 666–685 allow a noninteractive --confirm path. The revised repository specification permits this. Draft 1 requires interactive confirmation. Enforce a terminal for local execution or explicitly approve the revised contract. Ensure RISKY always requires warning and typed confirmation.
 
 ## 4. Release evidence (C11)
