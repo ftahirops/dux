@@ -33,6 +33,47 @@ pub struct Server {
     last_refresh: Mutex<Option<std::time::Instant>>,
     /// Live I/O for the Activity view, sampled at most once a second.
     live: Mutex<(crate::live::Sampler, Option<std::time::Instant>, Value)>,
+    /// /api/inside answers by (kind, name), kept INSIDE_TTL: each is a walk.
+    inside_cache: Mutex<std::collections::HashMap<(String, String), (std::time::Instant, Value)>>,
+    /// Held while /api/inside walks, so only one such walk runs at a time.
+    inside_walk: Mutex<()>,
+}
+
+/// Whole time a client gets to send its request (slow senders included).
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Longest a single response write may block on a client not reading.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections handled at once; more are closed at once.
+const MAX_CONNECTIONS: u64 = 16;
+/// How long an /api/inside answer is reused.
+const INSIDE_TTL: Duration = Duration::from_secs(60);
+/// Most /api/inside answers kept.
+const INSIDE_CACHE_MAX: usize = 256;
+
+/// Counts a connection as active for as long as it lives, so a handler
+/// that panics still gives its slot back.
+struct ActiveSlot(Arc<AtomicU64>);
+
+impl ActiveSlot {
+    /// A slot, or None when `max` connections are already active.
+    fn take(active: &Arc<AtomicU64>, max: u64) -> Option<ActiveSlot> {
+        let mut n = active.load(Ordering::SeqCst);
+        loop {
+            if n >= max {
+                return None;
+            }
+            match active.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(ActiveSlot(active.clone())),
+                Err(now) => n = now,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A fresh 128-bit token. Fails instead of returning a guessable one when
@@ -105,7 +146,70 @@ impl Server {
             progress: Arc::new(AtomicU64::new(0)),
             last_refresh: Mutex::new(None),
             live: Mutex::new((crate::live::Sampler::default(), None, Value::Null)),
+            inside_cache: Mutex::new(std::collections::HashMap::new()),
+            inside_walk: Mutex::new(()),
         })
+    }
+
+    /// What fills a container's writable layer or a volume (by name, only
+    /// those in the current scan). Answers are reused for a minute and only
+    /// one walk runs at a time; a second caller is told to retry.
+    fn inside(&self, kind: &str, name: &str) -> Value {
+        let key = (kind.to_string(), name.to_string());
+        if let Some((t, v)) = self
+            .inside_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
+            if t.elapsed() < INSIDE_TTL {
+                return v.clone();
+            }
+        }
+        let Ok(_walking) = self.inside_walk.try_lock() else {
+            return json!({"error": "busy measuring another folder; try again in a moment", "busy": true});
+        };
+        let v = self.inside_uncached(kind, name);
+        let mut c = self
+            .inside_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        c.retain(|_, (t, _)| t.elapsed() < INSIDE_TTL);
+        if c.len() >= INSIDE_CACHE_MAX {
+            c.clear();
+        }
+        c.insert(key, (std::time::Instant::now(), v.clone()));
+        v
+    }
+
+    fn inside_uncached(&self, kind: &str, name: &str) -> Value {
+        let g = self.snapshot();
+        let r = g.as_ref().and_then(|g| g.docker.as_ref());
+        let res = match (kind, r) {
+            ("container", Some(r)) => r
+                .containers
+                .iter()
+                .find(|c| c.name == name)
+                .ok_or_else(|| anyhow::anyhow!("no such container"))
+                .and_then(|c| {
+                    let d = crate::docker::upper_dir(c.runtime, &c.id)?;
+                    let v = crate::docker::inside(&d, 8)?;
+                    Ok((v.clone(), crate::docker::layer_advice(c, &v)))
+                }),
+            ("volume", Some(r)) => r
+                .volumes
+                .iter()
+                .find(|v| v.name == name)
+                .ok_or_else(|| anyhow::anyhow!("no such volume"))
+                .and_then(|v| Ok((crate::docker::inside(&v.mountpoint, 8)?, None))),
+            _ => Err(anyhow::anyhow!("unknown target")),
+        };
+        match res {
+            Ok((v, advice)) => {
+                json!({"rows": v.iter().map(|(p, b)| json!({"path": p, "bytes": b})).collect::<Vec<_>>(), "advice": advice})
+            }
+            Err(e) => json!({"error": format!("{e:#}")}),
+        }
     }
 
     /// Activity: disk I/O now and who writes, as `dux io --json` shows it.
@@ -193,7 +297,7 @@ pub fn state_json(g: Option<&Gathered>, walking: bool, progress: u64) -> Value {
         json!({
             "root_dir": d.root_dir,
             "images_total": d.images_total(), "writable_total": d.writable_total(), "logs_total": d.logs_total(),
-            "volumes_total": d.volumes_total(), "build_cache": d.build_cache, "build_cache_reclaimable": d.build_cache_reclaimable,
+            "volumes_total": d.volumes_total(), "build_cache": d.build_cache, "build_cache_reclaimable": d.build_cache_reclaimable, "build_cache_old": d.build_cache_old,
             "stacks": d.stacks().iter().map(|s| json!({
                 "name": s.name, "working_dir": s.working_dir, "config_files": s.config_files, "running": s.running,
                 "containers": s.containers.iter().map(|&c| d.containers[c].name.clone()).collect::<Vec<_>>(),
@@ -233,11 +337,27 @@ struct Request {
 }
 
 fn read_request(s: &mut TcpStream) -> Option<Request> {
-    s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    read_request_within(s, REQUEST_DEADLINE)
+}
+
+/// Read one request, which must arrive in full within `deadline` (not
+/// just one read at a time: a client trickling a byte every few seconds
+/// would otherwise hold a connection slot forever).
+fn read_request_within(s: &mut TcpStream, deadline: Duration) -> Option<Request> {
+    let end = std::time::Instant::now() + deadline;
+    // Each read may wait only for what is left of the deadline.
+    let read = |s: &mut TcpStream, buf: &mut [u8]| -> Option<usize> {
+        let left = end.checked_duration_since(std::time::Instant::now())?;
+        if left.is_zero() {
+            return None;
+        }
+        s.set_read_timeout(Some(left)).ok()?;
+        s.read(buf).ok()
+    };
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let head_end = loop {
-        let n = s.read(&mut tmp).ok()?;
+        let n = read(s, &mut tmp)?;
         if n == 0 {
             return None;
         }
@@ -272,7 +392,7 @@ fn read_request(s: &mut TcpStream) -> Option<Request> {
     // connection) but never used.
     let mut got = buf.len() - (head_end + 4);
     while got < len {
-        let n = s.read(&mut tmp).ok()?;
+        let n = read(s, &mut tmp)?;
         if n == 0 {
             break;
         }
@@ -306,6 +426,7 @@ fn respond(s: &mut TcpStream, code: &str, ctype: &str, body: &[u8]) {
 }
 
 fn handle(srv: &Arc<Server>, mut s: TcpStream) {
+    let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
     let Some(req) = read_request(&mut s) else {
         return;
     };
@@ -431,34 +552,8 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream) {
             // Only containers and volumes in the current scan, by name.
             let kind = query_param(&req.query, "kind").unwrap_or_default();
             let name = percent_decode(&query_param(&req.query, "name").unwrap_or_default());
-            let g = srv.snapshot();
-            let r = g.as_ref().and_then(|g| g.docker.as_ref());
-            let res = match (kind.as_str(), r) {
-                ("container", Some(r)) => r
-                    .containers
-                    .iter()
-                    .find(|c| c.name == name)
-                    .ok_or_else(|| anyhow::anyhow!("no such container"))
-                    .and_then(|c| {
-                        let d = crate::docker::upper_dir(c.runtime, &c.id)?;
-                        let v = crate::docker::inside(&d, 8)?;
-                        Ok((v.clone(), crate::docker::layer_advice(c, &v)))
-                    }),
-                ("volume", Some(r)) => r
-                    .volumes
-                    .iter()
-                    .find(|v| v.name == name)
-                    .ok_or_else(|| anyhow::anyhow!("no such volume"))
-                    .and_then(|v| Ok((crate::docker::inside(&v.mountpoint, 8)?, None))),
-                _ => Err(anyhow::anyhow!("unknown target")),
-            };
-            match res {
-                Ok((v, advice)) => api_json(
-                    &mut s,
-                    json!({"rows": v.iter().map(|(p, b)| json!({"path": p, "bytes": b})).collect::<Vec<_>>(), "advice": advice}),
-                ),
-                Err(e) => api_json(&mut s, json!({"error": format!("{e:#}")})),
-            }
+            let v = srv.inside(&kind, &name);
+            api_json(&mut s, v);
         }
         ("GET", "/api/logtail") => {
             // Only files that are in dux's own log list can be read here.
@@ -570,20 +665,40 @@ pub fn serve(srv: Arc<Server>, listen: &str) -> Result<()> {
         std::thread::sleep(Duration::from_secs(me.refresh_secs.max(60)));
         me.regather();
     });
-    let active = Arc::new(AtomicU64::new(0));
-    for conn in l.incoming().flatten() {
-        if active.load(Ordering::Relaxed) >= 16 {
-            continue; // drop excess connections rather than spawn without bound
-        }
-        let srv = srv.clone();
-        let active = active.clone();
-        active.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
-            handle(&srv, conn);
-            active.fetch_sub(1, Ordering::Relaxed);
-        });
-    }
+    accept_loop(&l, &srv, None);
     Ok(())
+}
+
+/// Accept connections and handle each on its own thread, at most
+/// MAX_CONNECTIONS at once (more are closed at once). `limit` stops after
+/// that many accepted connections (tests).
+fn accept_loop(l: &TcpListener, srv: &Arc<Server>, limit: Option<usize>) {
+    let active = Arc::new(AtomicU64::new(0));
+    let mut accepted = 0usize;
+    for conn in l.incoming() {
+        let conn = match conn {
+            Ok(c) => c,
+            Err(e) => {
+                // Out of file descriptors (EMFILE) and the like fail again
+                // at once: back off instead of spinning a core.
+                tracing::debug!("dux web: accept failed: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        accepted += 1;
+        // Drop excess connections rather than spawn without bound.
+        if let Some(slot) = ActiveSlot::take(&active, MAX_CONNECTIONS) {
+            let srv = srv.clone();
+            std::thread::spawn(move || {
+                let _slot = slot;
+                handle(&srv, conn);
+            });
+        }
+        if limit.is_some_and(|n| accepted >= n) {
+            break;
+        }
+    }
 }
 
 const PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>dux</title>
@@ -630,7 +745,7 @@ rows.forEach((r,i)=>{const row=el('tr');const cells=r.cells||r;if(r.cls)row.clas
 cells.forEach(c=>{const td=el('td');if(c instanceof Node)td.appendChild(c);else{td.textContent=c==null?'':String(c);if(/^-?[\d.,]+ ?(B|KiB|MiB|GiB|TiB|%)$/.test(td.textContent))td.className='n'}row.appendChild(td)});t.appendChild(row)});box.appendChild(t);return box}
 function barc(f){const s=el('span',null,'bar');s.style.width=Math.max(1,Math.round(f*120))+'px';return s}
 function kv(pairs){const d=el('div',null,'kv');pairs.forEach(([k,v])=>{d.appendChild(el('b',k));d.appendChild(el('span',v==null||v===''?'-':String(v)))});return d}
-function panel(title,pairs,buttons,extra){const p=el('div',null,'panel');p.appendChild(el('h4',title));p.appendChild(kv(pairs));if(extra)p.appendChild(extra);
+function panel(title,pairs,extra){const p=el('div',null,'panel');p.appendChild(el('h4',title));p.appendChild(kv(pairs));if(extra)p.appendChild(extra);
 return p}
 function split(left,right){const d=el('div',null,'split');d.appendChild(left);d.appendChild(right||panel('Details',[['','Click a row to see its details.']]));return d}
 async function api(p,opt){const r=await fetch(p,Object.assign({headers:{'X-Dux-Token':token,'Content-Type':'application/json'}},opt||{}));try{return await r.json()}catch(e){return{error:'HTTP '+r.status}}}
@@ -670,25 +785,23 @@ if(dsub==='Stacks'){left=table(['stack','running','total','images','writable','l
 const s=d.stacks.find(x=>'s:'+x.name===sel);if(s){const ex=el('div');ex.appendChild(el('h3','Services'));ex.appendChild(table(['container','status','writable','log','image'],s.containers.map(n=>{const c=C(n)||{};return{onclick:()=>{dsub='Containers';sel='c:'+n;render()},cells:[(c.service?c.service+' · ':'')+n,c.status,H(c.writable),H(c.logs),c.image]}})));
 ex.appendChild(el('h3','Images'));ex.appendChild(table(['image'],s.images.map(x=>[x])));ex.appendChild(el('h3','Volumes'));ex.appendChild(table(['volume'],s.volumes.map(x=>[x])));
 right=panel('Stack '+s.name,[['source',s.working_dir],['compose',s.config_files.join('  ')],['containers',s.containers.length+' ('+s.running+' running)'],['uses',H(s.total)+': images '+H(s.image_bytes)+' · writable '+H(s.writable)+' · logs '+H(s.logs)+' · volumes '+H(s.volume_bytes)]],
-[{label:'Truncate big logs of this stack',cls:'CAUTION',run:()=>act({kind:'stack',name:s.name,act:'truncate'},'Truncate every container log over 10 MiB in stack '+s.name+' (the last 10 MiB of each is kept aside)',false)}],ex)}}
+ex)}}
 if(dsub==='Containers'||dsub==='Logs'){const list=dsub==='Logs'?d.containers.filter(c=>c.logs>0).sort((a,b)=>b.logs-a.logs):d.containers;
 left=table(dsub==='Logs'?['size','container','stack','state','log file']:['container','state','stack','uses','writable','log','mounts','image'],list.map(c=>({cls:isSel('c:'+c.name)+(c.running?'':' dim'),onclick:pick('c:'+c.name),
 cells:dsub==='Logs'?[H(c.logs),c.name,c.project||'-',c.state,c.log_path]:[c.name,c.state,c.project||'-',H(c.writable+c.logs),H(c.writable),H(c.logs),c.mounts.length,c.image]})));
 const c=d.containers.find(x=>'c:'+x.name===sel);if(c){const mounts=el('div');mounts.appendChild(el('h3','Mounts'));mounts.appendChild(table(['mount','size','on disk'],c.mounts.map(m=>{const exact=d.volumes.find(x=>x.name===m),pre=m.endsWith('…')?d.volumes.filter(x=>x.name.startsWith(m.slice(0,-1))):[],vol=exact||(pre.length===1?pre[0]:null);return vol?['volume '+(vol.compose_name||vol.name),H(vol.size),vol.mountpoint]:[m,'','bind mount']})));
 mounts.appendChild(el('pre',(c.runtime||'docker')+' logs --tail 50 '+c.name+'\n'+(c.runtime||'docker')+' inspect '+c.name));
 mounts.appendChild(insideBox('container',c.name,'Inside its writable layer (what it writes into itself)'));
-const b=[];if(c.logs>10*1048576)b.push({label:'Truncate log',cls:'CAUTION',run:()=>act({kind:'container',name:c.name,act:'truncate'},'Truncate the log of '+c.name+' (its last 10 MiB is kept aside)',false,c.logs-10*1048576)});
-if(!c.running)b.push({label:'Remove container (RISKY)',cls:'RISKY',run:()=>act({kind:'container',name:c.name,act:'remove'},'Remove stopped container '+c.name+' and the files written inside it (not its volumes). Its writable layer may hold the only copy of data.',true,c.writable+c.logs)});
-right=panel('Container '+c.name,[['id',c.id],['state',c.state+' · '+c.status+(c.health?' · health '+c.health:'')],['stack',(c.project||'-')+' · service '+(c.service||'-')],['source',c.working_dir],['image',c.image],['command',c.command],['created',c.created],['ports',c.ports],['networks',c.networks.join(', ')],['disk','writable '+H(c.writable)+' · log '+H(c.logs)],['log file',c.log_path]],b,mounts)}}
+right=panel('Container '+c.name,[['id',c.id],['state',c.state+' · '+c.status+(c.health?' · health '+c.health:'')],['stack',(c.project||'-')+' · service '+(c.service||'-')],['source',c.working_dir],['image',c.image],['command',c.command],['created',c.created],['ports',c.ports],['networks',c.networks.join(', ')],['disk','writable '+H(c.writable)+' · log '+H(c.logs)],['log file',c.log_path]],mounts)}}
 if(dsub==='Images'){left=table(['image','size','unique','shared','used by','created'],d.images.map(i=>({cls:isSel('i:'+i.name)+(i.used_by.length||i.containers?'':' dim'),onclick:pick('i:'+i.name),cells:[i.name,H(i.size),H(i.unique),H(i.shared),i.used_by.length||i.containers?(i.used_by.join(', ')||i.containers+' container(s)'):'UNUSED',i.created]})));
 const i=d.images.find(x=>'i:'+x.name===sel);if(i){const used=i.used_by.length>0||i.containers>0;right=panel('Image '+i.name,[['id',i.id],['size',H(i.size)+' · unique '+H(i.unique)+' · shared '+H(i.shared)],['created',i.created],['used by',used?(i.used_by.join(', ')||i.containers+' container(s)'):'no container: unused']],
-used?[]:[{label:'Remove image',cls:'CAUTION',run:()=>act({kind:'image',name:i.name,act:'remove'},'Remove unused image '+i.name+' (docker pull brings it back)',false,i.unique)}])}}
+)}}
 if(dsub==='Volumes'){left=table(['volume','size','stack','used by','on disk'],d.volumes.map(x=>({cls:isSel('v:'+x.name)+(x.used_by.length||x.links?'':' dim'),onclick:pick('v:'+x.name),cells:[x.compose_name||x.name.slice(0,28),H(x.size),x.project||'-',x.used_by.length?x.used_by.join(', '):(x.links?x.links+' container(s)':'UNUSED'),x.mountpoint]})));
 const x=d.volumes.find(y=>'v:'+y.name===sel);if(x){const used=x.used_by.length>0||x.links>0;const vin=el('div');vin.appendChild(insideBox('volume',x.name,'Inside the volume'));right=panel('Volume '+(x.compose_name||x.name),[['name',x.name],['stack',x.project],['size',H(x.size)],['driver',x.driver],['on disk',x.mountpoint],['mounted by',used?x.used_by.join(', ')||x.links+' container(s)':'no container: unused']],
-used?[]:[{label:'Delete volume (RISKY)',cls:'RISKY',run:()=>act({kind:'volume',name:x.name,act:'remove'},'Delete unused volume '+x.name+'. It may hold a database or uploads.',true,x.size)}],vin)}}
+vin)}}
 if(dsub==='Storage'){const what=p=>p.endsWith('/overlay2')?'image layers and container writable layers':p.endsWith('/volumes')?'volumes':p.endsWith('/containers')?'container config and json logs':p.endsWith('/buildkit')?'build cache':p.includes('snapshot')?'containerd snapshots (image layers)':p.includes('content')?'containerd content store':'';
 left=table(['size','folder','what it holds'],d.on_disk.map(x=>[H(x.bytes),x.path,what(x.path)]));
-right=panel('Build cache',[['size',H(d.build_cache)],['reclaimable',H(d.build_cache_reclaimable)]],d.build_cache_reclaimable>0?[{label:'Prune build cache',cls:'SAFE',run:()=>act({kind:'storage',name:'',act:'prune'},'Prune Docker build cache unused for 7 days',false,d.build_cache_reclaimable)}]:[])}
+right=panel('Build cache',[['size',H(d.build_cache)],['reclaimable',H(d.build_cache_reclaimable)],['unused 7+ days',H(d.build_cache_old)]])}
 v.appendChild(split(left,right))}
 // "What's inside" a container layer or volume, loaded on demand.
 function insideBox(kind,name,title){const box=el('div');box.appendChild(el('h3',title));const p=el('p','loading...','muted');box.appendChild(p);
@@ -702,13 +815,9 @@ groups.forEach(g=>{const open=openGroups.has(g.key);rows.push({cls:'grp '+(sel==
 if(open)g.files.forEach(l=>rows.push({cls:(sel==='l:'+l.path?'sel':'')+(l.rotated?' dim':''),onclick:()=>{sel='l:'+l.path;render()},cells:['    '+l.path.split('/').pop(),l.writer||'',H(l.bytes),l.protected?'protected':l.rotated?'rotated':'active','',ago(l.mtime)]}))});
 const left=table(['belongs to','owner / writer','size','files','rotated','changed'],rows);let right=null;
 if(sel&&sel.startsWith('g:')){const g=groups.find(x=>'g:'+x.key===sel);if(g){const dirs=[...new Set(g.files.map(l=>l.path.slice(0,l.path.lastIndexOf('/'))))];const writers=[...new Set(g.files.map(l=>l.writer).filter(Boolean))];
-const b=[];if(g.files.some(l=>l.rotated&&!l.protected&&!l.writer))b.push({label:'Remove rotated copies',cls:'SAFE',run:()=>act({kind:'log-group',category:g.category,name:g.owner,act:'remove'},'Remove the rotated copies of '+g.category+' · '+g.owner,false,g.rotated)});
-if(g.category==='Journal'&&S.journal_bytes>1073741824)b.push({label:'Vacuum journal to 1 GiB',cls:'SAFE',run:()=>act({kind:'journal',name:'',act:'vacuum'},'Shrink the systemd journal to 1 GiB',false,S.journal_bytes-1073741824)});
-right=panel(g.category+' · '+g.owner,[['size',H(g.total)+' in '+g.files.length+' files'],['rotated',H(g.rotated)],['folders',dirs.slice(0,5).join('  ')],['written by',writers.join(', ')||'no process has these open now']],b)}}
+right=panel(g.category+' · '+g.owner,[['size',H(g.total)+' in '+g.files.length+' files'],['rotated',H(g.rotated)],['folders',dirs.slice(0,5).join('  ')],['written by',writers.join(', ')||'no process has these open now']])}}
 if(sel&&sel.startsWith('l:')){const l=S.logs.find(x=>'l:'+x.path===sel);if(l){const pre=el('pre','loading last lines...');api('/api/logtail?path='+encodeURIComponent(l.path)).then(r=>{pre.textContent=r.lines?r.lines.join('\n'):(r.error||'')});
-const b=[];if(!l.rotated&&!l.protected&&!l.binary&&l.bytes>10*1048576)b.push({label:'Truncate (keep last 10 MiB)',cls:'CAUTION',run:()=>act({kind:'log',name:l.path,act:'truncate'},'Truncate '+l.path+' in place (its last 10 MiB is kept aside)',false,l.bytes-10*1048576)});
-if(l.rotated&&!l.protected&&!l.writer)b.push({label:'Remove this rotated copy',cls:'SAFE',run:()=>act({kind:'log',name:l.path,act:'remove'},'Remove rotated log '+l.path,false,l.bytes)});
-right=panel(l.path.split('/').pop(),[['file',l.path],['belongs to',l.category+' · '+l.owner],['size',H(l.bytes)+' · changed '+ago(l.mtime)+' ago'],['state',l.protected?'security or accounting log: dux never touches it':l.binary?'binary journal: use the journal group':l.rotated?'rotated copy: SAFE to remove':'active log'],['writer',l.writer||'no process has it open now']],b,pre)}}
+right=panel(l.path.split('/').pop(),[['file',l.path],['belongs to',l.category+' · '+l.owner],['size',H(l.bytes)+' · changed '+ago(l.mtime)+' ago'],['state',l.protected?'security or accounting log: dux never touches it':l.binary?'binary journal: use the journal group':l.rotated?'rotated copy: SAFE to remove':'active log'],['writer',l.writer||'no process has it open now']],pre)}}
 v.appendChild(split(left,right))}
 // ---- Projects
 function renderProjects(v){const m=new Map();S.projects.forEach(p=>{if(!m.has(p.location))m.set(p.location,[]);m.get(p.location).push(p)});const places=[...m.entries()].sort((a,b)=>b[1].reduce((s,p)=>s+p.total,0)-a[1].reduce((s,p)=>s+p.total,0));
@@ -717,7 +826,7 @@ if(!closed)ps.forEach(p=>rows.push({cls:sel==='p:'+p.path?'sel':'',onclick:()=>{
 const left=table(['project','type','total','build/cache','git','idle','path'],rows);let right=null;const p=S.projects.find(x=>'p:'+x.path===sel);
 if(p){const ex=el('div');ex.appendChild(el('h3','Build output and caches (rebuilt by the project tools)'));ex.appendChild(table(['folder','size'],p.build_output_dirs.map(([dd,b])=>[dd.slice(p.path.length+1)||dd,H(b)])));
 ex.appendChild(el('p','Remove build output from the terminal UI (dux, key 6), or from Fixes for idle projects.','muted'));
-right=panel(p.name,[['type',p.type],['about',p.description],['path',p.path],['git','branch '+(p.branch||'-')+' · '+(p.remote||'-')],['size','source '+H(p.source)+' · build output '+H(p.build_output)+' · git '+H(p.git)],['idle',Math.floor((Date.now()/1000-p.last_activity)/86400)+' days']],[],ex)}
+right=panel(p.name,[['type',p.type],['about',p.description],['path',p.path],['git','branch '+(p.branch||'-')+' · '+(p.remote||'-')],['size','source '+H(p.source)+' · build output '+H(p.build_output)+' · git '+H(p.git)],['idle',Math.floor((Date.now()/1000-p.last_activity)/86400)+' days']],ex)}
 v.appendChild(split(left,right));v.appendChild(el('h3','Apps and data'));v.appendChild(table(['size','app','path'],S.apps.map(a=>[H(a.bytes),a.app,a.path])))}
 // ---- History
 async function renderHistory(v){const r=await api('/api/history');if(tab!=='History')return;
@@ -845,5 +954,239 @@ mod tests {
         };
         assert!(post("/api/apply").starts_with("HTTP/1.1 405"));
         assert!(post("/api/action").starts_with("HTTP/1.1 405"));
+    }
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("dux-web-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A server whose scan is already done: a walked temp tree and a Docker
+    /// report with one volume (no Docker needed).
+    fn ready_server(d: &std::path::Path) -> Arc<Server> {
+        std::fs::create_dir_all(d.join("data/sub")).unwrap();
+        std::fs::write(d.join("data/sub/f"), vec![1u8; 200_000]).unwrap();
+        std::fs::write(d.join("app.log"), b"one\ntwo\nthree\n").unwrap();
+        let root = d.to_str().unwrap().to_string();
+        let tree = crate::walker::walk(&root, 2).unwrap();
+        let mut docker = crate::docker::Report::default();
+        docker.volumes.push(crate::docker::Volume {
+            name: "vol1".into(),
+            mountpoint: d.join("data").to_str().unwrap().into(),
+            size: 200_000,
+            ..crate::docker::Volume::default()
+        });
+        docker.containers.push(crate::docker::Container {
+            name: "c1".into(),
+            id: "nonexistent-container-id".into(),
+            runtime: "podman",
+            ..crate::docker::Container::default()
+        });
+        let log = crate::insight::logs_from_found(vec![crate::walker::FoundFile {
+            path: d.join("app.log").to_str().unwrap().into(),
+            bytes: 4096,
+            apparent: 14,
+            mtime: 0,
+            uid: 0,
+            dev: 0,
+            ino: 0,
+        }]);
+        let g = Gathered {
+            at: crate::util::now_secs(),
+            tree: Some(tree),
+            docker: Some(docker),
+            logs: log,
+            errors: vec!["docker: advisory".into()],
+            ..Gathered::default()
+        };
+        let srv = Server::new(root, "t0ken".into(), 3600);
+        *srv.state.lock().unwrap() = Some(Arc::new(g));
+        srv
+    }
+
+    fn serve_n(srv: &Arc<Server>, n: usize) -> std::net::SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let s2 = srv.clone();
+        std::thread::spawn(move || accept_loop(&l, &s2, Some(n)));
+        addr
+    }
+
+    fn request(addr: std::net::SocketAddr, raw: &str) -> String {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        c.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        out
+    }
+
+    fn get_ok(addr: std::net::SocketAddr, path: &str) -> String {
+        request(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Dux-Token: t0ken\r\n\r\n"),
+        )
+    }
+
+    #[test]
+    fn a_ready_server_answers_every_read_endpoint() {
+        let d = tmpdir("ready");
+        let srv = ready_server(&d);
+        let addr = serve_n(&srv, 40);
+        let root = d.to_str().unwrap();
+        let st = get_ok(addr, "/api/state");
+        assert!(st.contains("\"ready\":true") && st.contains("vol1"), "{st}");
+        let tree = get_ok(addr, &format!("/api/tree?path={root}/data"));
+        assert!(tree.contains("\"name\":\"sub\""), "{tree}");
+        assert!(get_ok(addr, &format!("/api/tree?path={root}")).contains("\"data\""));
+        // A path outside the walk root lists nothing.
+        assert!(get_ok(addr, "/api/tree?path=/elsewhere").contains("\"children\":[]"));
+        for (ep, want) in [
+            ("/api/v1/folders?n=5", "/data\""),
+            ("/api/v1/biggest?n=3", "200 OK"),
+            ("/api/v1/logs", "app.log"),
+            ("/api/v1/docker", "\"warnings\""),
+            ("/api/v1/projects", "\"projects\""),
+            ("/api/v1/fixes", "200 OK"),
+            ("/api/v1/health", "200 OK"),
+            ("/api/v1/history", "200 OK"),
+            ("/api/v1/history/folders?days=9999", "200 OK"),
+            ("/api/v1/activity", "200 OK"),
+            ("/api/activity", "200 OK"),
+            ("/api/history", "\"rows\""),
+            ("/api/v1/nope", "404 Not Found"),
+            ("/nope", "404 Not Found"),
+        ] {
+            let r = get_ok(addr, ep);
+            assert!(r.contains(want), "{ep}: {r}");
+        }
+        let tail = get_ok(addr, &format!("/api/logtail?path={root}/app.log"));
+        assert!(tail.contains("three"), "{tail}");
+        assert!(get_ok(addr, "/api/logtail?path=/etc/shadow").starts_with("HTTP/1.1 404"));
+        assert!(request(addr, "GET /favicon.ico HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 204"));
+        // Refresh needs a header token and is rate-limited.
+        let refresh = "POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Dux-Token: t0ken\r\nContent-Length: 0\r\n\r\n";
+        *srv.last_refresh.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(request(addr, refresh).starts_with("HTTP/1.1 429"));
+        assert!(request(
+            addr,
+            "POST /api/refresh?token=t0ken HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n"
+        )
+        .starts_with("HTTP/1.1 405"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn inside_is_cached_and_runs_one_walk_at_a_time() {
+        let d = tmpdir("inside");
+        let srv = ready_server(&d);
+        let v = srv.inside("volume", "vol1");
+        assert_eq!(v["rows"][0]["path"], "/sub", "{v}");
+        // Cached: the folder can change and the answer stays for a minute.
+        std::fs::remove_dir_all(d.join("data/sub")).unwrap();
+        assert_eq!(srv.inside("volume", "vol1"), v);
+        assert!(srv.inside("volume", "missing")["error"]
+            .as_str()
+            .unwrap()
+            .contains("no such volume"));
+        assert!(srv.inside("box", "x")["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown"));
+        assert!(srv.inside("container", "c1")["error"].is_string());
+        // While a walk runs, another uncached request is turned away.
+        let held = srv.inside_walk.lock().unwrap();
+        assert_eq!(srv.inside("volume", "other")["busy"], true);
+        // A cached answer is still served.
+        assert_eq!(srv.inside("volume", "vol1"), v);
+        drop(held);
+        // Expired entries are walked again.
+        srv.inside_cache
+            .lock()
+            .unwrap()
+            .values_mut()
+            .for_each(|(t, _)| *t -= INSIDE_TTL);
+        assert_ne!(srv.inside("volume", "vol1"), v);
+        // The endpoint itself.
+        let addr = serve_n(&srv, 1);
+        assert!(get_ok(addr, "/api/inside?kind=volume&name=vol1").contains("\"rows\""));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn slow_clients_get_a_whole_request_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let t0 = std::time::Instant::now();
+            let r = read_request_within(&mut s, Duration::from_millis(800));
+            (r.is_none(), t0.elapsed())
+        });
+        // Trickle one byte every 200 ms: each read succeeds, the request
+        // never completes.
+        let mut c = TcpStream::connect(addr).unwrap();
+        for b in b"GET / HTTP/1.1\r\nX: ".iter().cycle().take(12) {
+            if c.write_all(&[*b]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let (refused, took) = t.join().unwrap();
+        assert!(refused);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // A complete request within the deadline is read.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            read_request_within(&mut s, Duration::from_secs(5)).map(|r| (r.method, r.path, r.query))
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(b"POST /x?a=1 HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc")
+            .unwrap();
+        assert_eq!(
+            t.join().unwrap(),
+            Some(("POST".into(), "/x".into(), "a=1".into()))
+        );
+    }
+
+    #[test]
+    fn oversized_requests_are_dropped() {
+        let srv = Server::new("/".into(), "t0ken".into(), 3600);
+        let addr = serve_n(&srv, 2);
+        let big = format!("GET / HTTP/1.1\r\nX: {}\r\n", "a".repeat(20_000));
+        assert_eq!(request(addr, &big), "");
+        let body = "GET / HTTP/1.1\r\nContent-Length: 999999\r\n\r\n";
+        assert_eq!(request(addr, body), "");
+    }
+
+    #[test]
+    fn connection_slots_are_returned_even_when_a_handler_panics() {
+        let active = Arc::new(AtomicU64::new(0));
+        let a = ActiveSlot::take(&active, 2).unwrap();
+        let b = ActiveSlot::take(&active, 2).unwrap();
+        assert!(ActiveSlot::take(&active, 2).is_none());
+        drop(a);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        let c2 = active.clone();
+        let r = std::thread::spawn(move || {
+            let _slot = ActiveSlot::take(&c2, 2).unwrap();
+            panic!("handler bug");
+        })
+        .join();
+        assert!(r.is_err());
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        drop(b);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_dashboard_has_no_action_code() {
+        assert!(!PAGE.contains("act("));
+        assert!(!PAGE.contains("buttons"));
+        assert!(PAGE.contains("function panel(title,pairs,extra)"));
     }
 }
