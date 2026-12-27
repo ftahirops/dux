@@ -93,6 +93,7 @@ pub fn marker_for(name: &[u8]) -> u16 {
             MARK_COMPOSE
         }
         b"CMakeLists.txt" => MARK_CMAKE,
+        b".git" => MARK_GIT,
         n if n.ends_with(b".csproj") || n.ends_with(b".sln") => MARK_DOTNET,
         b"pubspec.yaml" => MARK_DART,
         b"mix.exs" => MARK_ELIXIR,

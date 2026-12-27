@@ -420,6 +420,16 @@ pub struct Project {
     pub branch: Option<String>,
     /// Git remote with any credentials removed.
     pub remote: Option<String>,
+    /// Marker folders inside the project (ui/, backend/, a nested clone):
+    /// parts of it, never projects of their own.
+    pub components: Vec<Component>,
+}
+
+/// A part of a project: a folder below its root with its own project file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Component {
+    pub path: String,
+    pub kinds: Vec<&'static str>,
 }
 
 impl Project {
@@ -511,94 +521,244 @@ fn activity(n: &DirNode) -> i64 {
         .fold(n.own_change, i64::max)
 }
 
+/// Folders that hold test data, samples or someone else's code: never a
+/// project root, nor anything inside them. Their marker files describe
+/// fixtures, not projects.
+pub const NEVER_ROOT: &[&str] = &[
+    "fixtures",
+    "testdata",
+    "test-data",
+    "examples",
+    "example",
+    "samples",
+    "__fixtures__",
+    "node_modules",
+    "vendor",
+    "third_party",
+];
+
+/// Test data and samples: their build-looking folders are data, never
+/// offered as build output.
+const FIXTURE_DIRS: &[&str] = &[
+    "fixtures",
+    "testdata",
+    "test-data",
+    "examples",
+    "example",
+    "samples",
+    "__fixtures__",
+];
+
 fn collect_artifacts(n: &DirNode, path: &str, depth: usize, out: &mut Vec<(String, u64)>) {
     for c in &n.children {
-        let p = format!("{path}/{}", c.name);
-        // .pulumi may hold the only copy of a stack's state: offered apart,
-        // as RISKY with its warning (catalog::pulumi_suggestions), never as
-        // plain build output.
-        // Generic names (dist, build, bin...) are build output only right next
-        // to their project file; deep under assets/ they are vendored code.
-        const GENERIC: &[&str] = &[
-            "dist", "build", "_build", ".build", "out", "target", "coverage", "bin", "obj",
-            "vendor", "deps", ".cache",
-        ];
-        let generic_ok = !GENERIC.contains(&c.name.as_str()) || n.markers != 0;
-        if c.name != ".pulumi"
-            && generic_ok
-            && (ARTIFACTS.contains(&c.name.as_str())
-                || conditional_artifact(&c.name, n.markers, path))
-        {
-            out.push((p, c.total_bytes));
-        } else if c.name != ".git" && depth < 6 {
-            collect_artifacts(c, &p, depth + 1, out);
-        }
+        artifacts_in_child(n, path, c, depth, out);
     }
 }
 
-/// Find projects: the top-most folder with a marker file on each branch.
-/// System, temp and top-level folders never count, unless the walk itself
-/// was started inside one of them (`dux pp /tmp/build` asks for exactly that).
+/// Build output at or below `c`, a child of `n` (at `path`).
+fn artifacts_in_child(
+    n: &DirNode,
+    path: &str,
+    c: &DirNode,
+    depth: usize,
+    out: &mut Vec<(String, u64)>,
+) {
+    let p = format!("{path}/{}", c.name);
+    // .pulumi may hold the only copy of a stack's state: offered apart,
+    // as RISKY with its warning (catalog::pulumi_suggestions), never as
+    // plain build output.
+    // Generic names (dist, build, bin...) are build output only right next
+    // to their project file; deep under assets/ they are vendored code.
+    const GENERIC: &[&str] = &[
+        "dist", "build", "_build", ".build", "out", "target", "coverage", "bin", "obj", "vendor",
+        "deps", ".cache",
+    ];
+    let generic_ok = !GENERIC.contains(&c.name.as_str()) || n.markers != 0;
+    if c.name != ".pulumi"
+        && generic_ok
+        && (ARTIFACTS.contains(&c.name.as_str()) || conditional_artifact(&c.name, n.markers, path))
+    {
+        out.push((p, c.total_bytes));
+    } else if c.name != ".git" && !FIXTURE_DIRS.contains(&c.name.as_str()) && depth < 6 {
+        collect_artifacts(c, &p, depth + 1, out);
+    }
+}
+
+/// A home folder: /root or /home/<user>.
+fn is_home(path: &str) -> bool {
+    path == "/root" || (path.starts_with("/home/") && path.matches('/').count() == 2)
+}
+
+/// Inside a tool's own cache (~/.npm/_npx/...) or a hidden folder of a home.
+fn in_tool_cache(path: &str) -> bool {
+    [
+        "/.npm/",
+        "/.cache/",
+        "/.cargo/",
+        "/.rustup/",
+        "/go/pkg/mod/",
+        "/.local/",
+        "/.nvm/",
+        "/.pyenv/",
+    ]
+    .iter()
+    .any(|c| format!("{path}/").contains(c))
+        || in_home_dot_dir(path)
+}
+
+/// A real git checkout: a `.git` file (worktree, submodule) or a `.git`
+/// folder with a HEAD. An empty `.git` folder is not a repository.
+pub fn real_git(path: &str) -> bool {
+    let g = std::path::Path::new(path).join(".git");
+    match std::fs::symlink_metadata(&g) {
+        Ok(m) if m.is_file() => true,
+        Ok(m) if m.is_dir() => g.join("HEAD").is_file(),
+        _ => false,
+    }
+}
+
+/// Find projects (spec A8):
+/// 1. A folder with a real git checkout (`.git` folder or file) is one
+///    project, even a home folder; never `/` itself.
+/// 2. Without git: the top-most folder with a project file on each branch;
+///    home, top-level, system and temp folders never count.
+/// 3. Never a root: fixtures, test data, examples, samples, node_modules,
+///    vendor, third_party, tool caches, and anything inside them.
+///
+/// Marker folders inside a project (ui/, backend/, a nested git clone or
+/// submodule) are its components, not projects of their own. System and
+/// temp folders count only when the walk itself was started inside one of
+/// them (`dux projects /tmp/build` asks for exactly that).
 pub fn projects(tree: &Tree) -> Vec<Project> {
+    projects_with(tree, &real_git)
+}
+
+pub(crate) fn projects_with(tree: &Tree, is_git: &dyn Fn(&str) -> bool) -> Vec<Project> {
+    use crate::walker::MARK_GIT;
     let mut out = Vec::new();
     fn under(path: &str, x: &str) -> bool {
         path == x || path.starts_with(&format!("{x}/"))
     }
-    fn rec(n: &DirNode, path: &str, root: &str, depth_n: usize, out: &mut Vec<Project>) {
-        // A pathologically deep tree must not overflow the stack.
-        if depth_n > 4096 {
-            return;
-        }
-        if NOT_PROJECTS
+    struct Ctx<'a> {
+        root: &'a str,
+        is_git: &'a dyn Fn(&str) -> bool,
+    }
+    /// Marker bits of a folder, with the git bit only for a real checkout.
+    /// `probe`: also look on disk where the tree has no git bit, for a home
+    /// or a marker folder (snapshots written before `.git` files were
+    /// marked miss worktree checkouts).
+    fn bits(n: &DirNode, path: &str, cx: &Ctx, probe: bool) -> u16 {
+        let maybe = n.markers & MARK_GIT != 0 || (probe && (n.markers != 0 || is_home(path)));
+        let git = if maybe && path != "/" && (cx.is_git)(path) {
+            MARK_GIT
+        } else {
+            0
+        };
+        (n.markers & !MARK_GIT) | git
+    }
+    fn skipped(n: &DirNode, path: &str, cx: &Ctx) -> bool {
+        (NOT_PROJECTS
             .iter()
-            .any(|x| under(path, x) && !under(root, x))
-            || ARTIFACTS.contains(&n.name.as_str())
-        {
+            .any(|x| under(path, x) && !under(cx.root, x)))
+            || (path != cx.root
+                && (ARTIFACTS.contains(&n.name.as_str()) || NEVER_ROOT.contains(&n.name.as_str())))
+            || in_tool_cache(path)
+    }
+    /// Every marker folder below a project: its components.
+    fn components(
+        n: &DirNode,
+        path: &str,
+        top_home: bool,
+        depth: usize,
+        cx: &Ctx,
+        comps: &mut Vec<(String, u16)>,
+        arts: &mut Vec<(String, u64)>,
+    ) {
+        if depth > 4096 {
             return;
         }
-        // Top-level folders (/root, /home, /srv...) are never projects themselves.
+        for c in &n.children {
+            if c.name == ".git" || (top_home && depth == 0 && c.name.starts_with('.')) {
+                continue;
+            }
+            let p = format!("{path}/{}", c.name);
+            if skipped(c, &p, cx) {
+                continue;
+            }
+            let m = bits(c, &p, cx, false);
+            if m != 0 {
+                comps.push((p.clone(), m));
+                collect_artifacts(c, &p, 0, arts);
+            }
+            components(c, &p, top_home, depth + 1, cx, comps, arts);
+        }
+    }
+    fn build(n: &DirNode, path: &str, own: u16, cx: &Ctx) -> Project {
+        let home = is_home(path);
+        // A home that is a git checkout: its hidden folders (.cache, .npm,
+        // .vscode-server...) belong to apps, not to the project.
+        let member = |c: &&DirNode| !(home && c.name.starts_with('.') && c.name != ".git");
+        let mut arts = Vec::new();
+        for c in n.children.iter().filter(member) {
+            artifacts_in_child(n, path, c, 0, &mut arts);
+        }
+        let mut comps = Vec::new();
+        components(n, path, home, 0, cx, &mut comps, &mut arts);
+        // Build output found both from the root and from a component, or
+        // inside another one, counts once.
+        arts.sort();
+        arts.dedup_by(|b, a| b.0 == a.0 || b.0.starts_with(&format!("{}/", a.0)));
+        arts.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+        let all = comps.iter().fold(own, |a, (_, m)| a | m);
+        let hidden: u64 = n
+            .children
+            .iter()
+            .filter(|c| !member(c))
+            .map(|c| c.total_bytes)
+            .sum();
+        Project {
+            path: path.to_string(),
+            kinds: kinds(all),
+            total: n.total_bytes.saturating_sub(hidden),
+            artifacts: arts.iter().map(|(_, b)| *b).sum(),
+            git: n
+                .children
+                .iter()
+                .find(|c| c.name == ".git")
+                .map_or(0, |g| g.total_bytes),
+            last_activity: n
+                .children
+                .iter()
+                .filter(member)
+                .filter(|c| c.name != ".git" && !ARTIFACTS.contains(&c.name.as_str()))
+                .map(activity)
+                .fold(n.own_change, i64::max),
+            artifact_dirs: arts,
+            components: comps
+                .into_iter()
+                .map(|(p, m)| Component {
+                    path: p,
+                    kinds: kinds(m),
+                })
+                .collect(),
+            name: String::new(),
+            description: String::new(),
+            branch: None,
+            remote: None,
+        }
+    }
+    fn rec(n: &DirNode, path: &str, depth_n: usize, cx: &Ctx, out: &mut Vec<Project>) {
+        // A pathologically deep tree must not overflow the stack.
+        if depth_n > 4096 || skipped(n, path, cx) {
+            return;
+        }
+        let m = bits(n, path, cx, true);
+        // Top-level folders (/srv, /opt...) and home folders count only as
+        // git checkouts.
         let depth = path.matches('/').count();
-        // A home folder is never a project (its .cache is not build output),
-        // nor is anything inside a tool's own cache (~/.npm/_npx/...).
-        let home =
-            path == "/root" || (path.starts_with("/home/") && path.matches('/').count() == 2);
-        let in_cache = [
-            "/.npm/",
-            "/.cache/",
-            "/.cargo/",
-            "/.rustup/",
-            "/go/pkg/mod/",
-            "/.local/",
-            "/.nvm/",
-            "/.pyenv/",
-        ]
-        .iter()
-        .any(|c| format!("{path}/").contains(c))
-            || in_home_dot_dir(path);
-        if in_cache {
-            return;
-        }
-        if n.markers != 0 && path != "/" && depth >= 2 && !home {
-            let mut arts = Vec::new();
-            collect_artifacts(n, path, 0, &mut arts);
-            arts.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-            out.push(Project {
-                path: path.to_string(),
-                kinds: kinds(n.markers),
-                total: n.total_bytes,
-                artifacts: arts.iter().map(|(_, b)| *b).sum(),
-                git: n
-                    .children
-                    .iter()
-                    .find(|c| c.name == ".git")
-                    .map_or(0, |g| g.total_bytes),
-                last_activity: activity(n),
-                artifact_dirs: arts,
-                name: String::new(),
-                description: String::new(),
-                branch: None,
-                remote: None,
-            });
+        let plain = m & !MARK_GIT != 0 && path != "/" && depth >= 2 && !is_home(path);
+        if m & MARK_GIT != 0 || plain {
+            out.push(build(n, path, m, cx));
             return;
         }
         for c in &n.children {
@@ -607,7 +767,7 @@ pub fn projects(tree: &Tree) -> Vec<Project> {
             } else {
                 format!("{path}/{}", c.name)
             };
-            rec(c, &p, root, depth_n + 1, out);
+            rec(c, &p, depth_n + 1, cx, out);
         }
     }
     // `dux pp .` walks "."; judge depth and exclusions on the absolute path.
@@ -616,12 +776,48 @@ pub fn projects(tree: &Tree) -> Vec<Project> {
         .unwrap_or_else(|_| tree.root_path.clone());
     let root = abs.trim_end_matches('/');
     let root = if root.is_empty() { "/" } else { root };
-    rec(&tree.root, root, root, 0, &mut out);
+    let cx = Ctx { root, is_git };
+    rec(&tree.root, root, 0, &cx, &mut out);
     out.sort_by_key(|p| std::cmp::Reverse(p.total));
     for p in &mut out {
         fill_details(p);
     }
     out
+}
+
+/// The folder a project is listed under: the nearest folder above it that
+/// holds two or more projects (copies side by side, a folder of clones),
+/// else its parent folder. One entry per project, in the same order.
+pub fn project_groups(projects: &[Project]) -> Vec<String> {
+    fn parent(p: &str) -> &str {
+        match p.rfind('/') {
+            Some(0) => "/",
+            Some(i) => &p[..i],
+            None => "/",
+        }
+    }
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for p in projects {
+        let mut a = p.path.as_str();
+        while a != "/" {
+            a = parent(a);
+            *count.entry(a).or_default() += 1;
+        }
+    }
+    projects
+        .iter()
+        .map(|p| {
+            let mut a = parent(&p.path);
+            while a != "/" {
+                if count.get(a).copied().unwrap_or(0) >= 2 {
+                    return a.to_string();
+                }
+                a = parent(a);
+            }
+            // Nothing shares a folder with it: its own parent.
+            parent(&p.path).to_string()
+        })
+        .collect()
 }
 
 /// Remove user:password@ or token@ from a remote URL.
@@ -1164,13 +1360,27 @@ mod tests {
             stats: Default::default(),
             started_at: 0,
         };
-        let ps = projects(&tree);
+        // An empty .git folder is not a repository: /root stays a home.
+        let ps = projects_with(&tree, &|_| false);
         let paths: Vec<&str> = ps.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(
             paths,
             vec!["/root/app"],
             "/root itself and /tmp/x are excluded"
         );
+        // A home folder that is a real git checkout is one project; its
+        // marker folders are its components. /tmp/x stays excluded.
+        let ps = projects_with(&tree, &|p| p == "/root" || p == "/tmp/x");
+        let paths: Vec<&str> = ps.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, vec!["/root"]);
+        assert_eq!(
+            ps[0].components,
+            vec![Component {
+                path: "/root/app".into(),
+                kinds: vec!["node"]
+            }]
+        );
+        assert_eq!(ps[0].kinds, vec!["node", "git"]);
         std::fs::write(
             d.join("package.json"),
             r#"{"name":"shop","description":"web shop"}"#,
@@ -1195,6 +1405,7 @@ mod tests {
             description: String::new(),
             branch: None,
             remote: None,
+            components: vec![],
         };
         fill_details(&mut p);
         assert_eq!(
@@ -1215,6 +1426,7 @@ mod tests {
         put(&d.join("web/node_modules/lib/index.js"), 3 << 20);
         put(&d.join("web/node_modules/lib/package.json"), 50);
         put(&d.join("web/.git/objects/pack"), 1 << 20);
+        put(&d.join("web/.git/HEAD"), 20);
         put(&d.join("api/Cargo.toml"), 50);
         put(&d.join("api/target/debug/api"), 2 << 20);
         put(&d.join("notes/readme.txt"), 10);
@@ -1242,5 +1454,128 @@ mod tests {
             matches!(&items[0].action, Action::RemoveTree { path } if path.ends_with("node_modules"))
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn rel_paths(d: &std::path::Path, v: impl Iterator<Item = String>) -> Vec<String> {
+        let pre = format!("{}/", d.to_string_lossy());
+        let mut out: Vec<String> = v.map(|p| p.trim_start_matches(&pre).to_string()).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn git_root_is_one_project_with_components_and_fixtures_are_ignored() {
+        let d = tmp("rule");
+        // A git checkout with parts, a nested clone and test fixtures.
+        put(&d.join("mono/.git/HEAD"), 20);
+        put(&d.join("mono/package.json"), 10);
+        put(&d.join("mono/ui/package.json"), 10);
+        put(&d.join("mono/ui/node_modules/lib/index.js"), 50_000);
+        put(&d.join("mono/backend/go.mod"), 10);
+        put(&d.join("mono/sub/.git"), 30); // a .git file: submodule or worktree
+        put(&d.join("mono/sub/Cargo.toml"), 10);
+        put(&d.join("mono/sub/target/debug/x"), 40_000);
+        put(
+            &d.join("mono/tests/certification/fixtures/generic/go/go.mod"),
+            10,
+        );
+        put(&d.join("mono/tests/fixtures/node/package.json"), 10);
+        put(
+            &d.join("mono/tests/fixtures/node/node_modules/a/index.js"),
+            9_000,
+        );
+        put(&d.join("mono/testdata/x/Cargo.toml"), 10);
+        // Without git: the top-most folder with a marker.
+        put(&d.join("plain/app/package.json"), 10);
+        put(&d.join("plain/app/web/package.json"), 10);
+        // Never a root, nor anything inside.
+        put(&d.join("examples/demo/package.json"), 10);
+        put(&d.join("third_party/lib/Cargo.toml"), 10);
+        // An empty .git folder is no repository.
+        std::fs::create_dir_all(d.join("emptygit/.git")).unwrap();
+        put(&d.join("emptygit/svc/Cargo.toml"), 10);
+        // Copies side by side.
+        put(&d.join("copies/a-1/package.json"), 10);
+        put(&d.join("copies/a-2/package.json"), 10);
+        put(&d.join("copies/src-x/backend/go.mod"), 10);
+        let (t, _) = walker::walk_with(d.to_str().unwrap(), 2, WalkOptions::default()).unwrap();
+        let ps = projects(&t);
+        assert_eq!(
+            rel_paths(&d, ps.iter().map(|p| p.path.clone())),
+            vec![
+                "copies/a-1",
+                "copies/a-2",
+                "copies/src-x/backend",
+                "emptygit/svc",
+                "mono",
+                "plain/app"
+            ]
+        );
+        let mono = ps.iter().find(|p| p.path.ends_with("/mono")).unwrap();
+        assert_eq!(
+            rel_paths(&d, mono.components.iter().map(|c| c.path.clone())),
+            vec!["mono/backend", "mono/sub", "mono/ui"],
+            "parts and the nested clone are components; fixtures are not"
+        );
+        let sub = mono
+            .components
+            .iter()
+            .find(|c| c.path.ends_with("/sub"))
+            .unwrap();
+        assert_eq!(sub.kinds, vec!["rust", "git"]);
+        assert_eq!(mono.kinds, vec!["node", "rust", "go", "git"]);
+        assert_eq!(
+            rel_paths(&d, mono.artifact_dirs.iter().map(|(p, _)| p.clone())),
+            vec!["mono/sub/target", "mono/ui/node_modules"],
+            "build output of every part, never inside fixtures"
+        );
+        let app = ps.iter().find(|p| p.path.ends_with("/plain/app")).unwrap();
+        assert_eq!(
+            rel_paths(&d, app.components.iter().map(|c| c.path.clone())),
+            vec!["plain/app/web"]
+        );
+        // Grouping: the nearest folder holding two or more projects.
+        let groups = project_groups(&ps);
+        let g = |end: &str| {
+            let i = ps.iter().position(|p| p.path.ends_with(end)).unwrap();
+            groups[i]
+                .trim_start_matches(&*d.to_string_lossy())
+                .to_string()
+        };
+        assert_eq!(g("/copies/a-1"), "/copies");
+        assert_eq!(g("/copies/src-x/backend"), "/copies");
+        assert_eq!(g("/mono"), "");
+        assert_eq!(g("/plain/app"), "", "a lone project joins the folder above");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn project_groups_without_neighbours_use_the_parent() {
+        let p = |path: &str| Project {
+            path: path.into(),
+            kinds: vec![],
+            total: 0,
+            artifacts: 0,
+            artifact_dirs: vec![],
+            git: 0,
+            last_activity: 0,
+            name: String::new(),
+            description: String::new(),
+            branch: None,
+            remote: None,
+            components: vec![],
+        };
+        let ps = [
+            p("/srv/app"),
+            p("/home/a/x"),
+            p("/home/b"),
+            p("/root/w/c-1"),
+            p("/root/w/c-2/backend"),
+        ];
+        assert_eq!(
+            project_groups(&ps),
+            vec!["/srv", "/home", "/home", "/root/w", "/root/w"],
+            "never / itself; a lone project keeps its parent"
+        );
     }
 }
