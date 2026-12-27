@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.4.0 (unreleased)
+## 1.4.0 (2026-12-27)
 
 - Undo: CAUTION/RISKY deletes, duplicates and hand-picked files go to a per-disk quarantine for 7 days (`[quarantine] days`); `dux undo` lists, restores and purges; History `u` restores; `--no-quarantine` and TUI `p`/`P` delete at once; automatic cleanup purges the oldest quarantine first.
 - Log rotation check in `dux logs`, `dux fix`, Cleanup and `--json`: logs with no logrotate rule, rules failing `logrotate -d`, rules without compress or a size limit; dux can write a checked rule, `dux logs --remove-rule NAME` removes it.
