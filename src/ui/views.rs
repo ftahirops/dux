@@ -3243,7 +3243,8 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
                             "No unused images picked. Press Space on rows, or a to pick all unused."
                                 .into();
                     } else {
-                        app.v.img_picks.clear();
+                        // Cleared when the confirmation is accepted, like
+                        // the other Docker picks; Esc keeps them.
                         confirm(app, items, false);
                     }
                     true
@@ -3828,10 +3829,7 @@ mod tests {
             KeyCode::Char('A'),
             crossterm::event::KeyModifiers::NONE,
         );
-        assert!(
-            app.v.img_picks.is_empty(),
-            "picks cleared once confirm opens"
-        );
+        assert_eq!(app.v.img_picks.len(), 3, "picks kept while confirm is open");
         match &app.overlay {
             Overlay::ApplyFixes { items, risky, .. } => {
                 assert_eq!(items.len(), 3);

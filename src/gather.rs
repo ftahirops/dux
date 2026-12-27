@@ -447,7 +447,11 @@ fn gather_on_this_thread(
     }
     // Final guard (spec A6.18): nothing in a never-listed place, whatever
     // produced it.
-    fixes.retain(|x| crate::fix::target_path(x).is_none_or(|p| !crate::catalog::never(&p)));
+    fixes.retain(|x| {
+        !crate::fix::target_paths(x)
+            .iter()
+            .any(|p| crate::catalog::never(p))
+    });
     // Never-touch fixes stay listed (marked by the views), so protecting
     // one can be undone where it was done.
     // T17: reviewed opt-in legacy migration (never emits both old and new for

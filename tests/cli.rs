@@ -518,3 +518,33 @@ fn web_refuses_a_short_token() {
     assert_eq!(code(&o), 1);
     assert!(stderr(&o).contains("at least 16 characters"));
 }
+
+#[test]
+fn web_never_echoes_or_stores_a_supplied_token() {
+    use std::io::{BufRead, BufReader};
+    let t = sample_tree();
+    let token = "cli-test-token-0123456789";
+    let file = |dir: &str| PathBuf::from(dir).join("web-token");
+    let run = Tmp::new("webrun");
+    // Where a random token would go for root (else the runtime dir).
+    let stored = file("/run/dux");
+    let before = std::fs::metadata(&stored).and_then(|m| m.modified()).ok();
+    let mut child = Command::new(DUX)
+        .args(["web", t.s(), "--listen", "127.0.0.1:0", "--token", token])
+        .env("XDG_RUNTIME_DIR", run.s())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(line.contains("use the access token you supplied"), "{line}");
+    assert!(!line.contains(token), "{line}");
+    assert!(!file(run.s()).exists(), "no token file in the runtime dir");
+    let after = std::fs::metadata(&stored).and_then(|m| m.modified()).ok();
+    assert_eq!(before, after, "{} untouched", stored.display());
+}

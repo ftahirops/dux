@@ -158,7 +158,7 @@ pub fn fixes_json(fixes: &[Suggestion]) -> Value {
     Value::Array(
         v.into_iter()
             .map(|x| {
-                let never = crate::fix::target_path(x).is_some_and(|p| crate::protect::covered(&protected, &p));
+                let never = crate::fix::never_touch(x, &protected);
                 json!({"safety": x.safety.label(), "group": crate::fix::group(x), "title": x.title, "why": x.why,
                     "undo": x.undo, "frees": x.frees, "applicable": x.item.is_some() && !never,
                     "never_touch": never, "manual": x.manual})

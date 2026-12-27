@@ -68,6 +68,64 @@ pub(super) fn edits_of(job: &Job) -> (Vec<Edit>, bool) {
     (out, docker)
 }
 
+/// The job ran `journalctl --vacuum-*` successfully.
+pub(super) fn vacuumed_journal(job: &Job) -> bool {
+    job.items.iter().zip(&job.steps).any(|(item, step)| {
+        matches!(step, Step::Done(_))
+            && matches!(&item.action, Action::Run { program, args }
+                if Path::new(program).file_name().is_some_and(|n| n == "journalctl")
+                    && args.iter().any(|a| a.starts_with("--vacuum")))
+    })
+}
+
+/// Projects after removals: a project that is gone leaves the list, a
+/// removed build-output folder leaves its project, and what was freed comes
+/// off the project's size. On `replay` (a newer walk's result) only the
+/// removals are taken, its sizes being newer than the edits.
+pub(super) fn projects_after(
+    projects: &mut Vec<crate::insight::Project>,
+    edits: &[Edit],
+    replay: bool,
+) {
+    let inside =
+        |p: &str, dir: &str| p == dir || p.starts_with(&format!("{}/", dir.trim_end_matches('/')));
+    for e in edits {
+        let p = e.path().to_string_lossy();
+        let (gone, bytes) = match e {
+            Edit::Removed(_, b) => (true, *b),
+            Edit::Shrunk(_, b) => (false, *b),
+        };
+        if gone {
+            projects.retain(|x| !inside(&x.path, &p));
+        }
+        for x in projects.iter_mut().filter(|x| inside(&p, &x.path)) {
+            let mut freed = bytes;
+            if gone {
+                // Build-output folders at or inside what is gone leave the list.
+                let before: u64 = x.artifact_dirs.iter().map(|(_, b)| b).sum();
+                x.artifact_dirs.retain(|(d, _)| !inside(d, &p));
+                let art: u64 = before - x.artifact_dirs.iter().map(|(_, b)| b).sum::<u64>();
+                if bytes == 0 {
+                    freed = art;
+                }
+                if !replay {
+                    x.artifacts = x.artifacts.saturating_sub(art);
+                }
+            }
+            if !replay {
+                // Something inside a build-output folder got smaller.
+                if let Some((_, b)) = x.artifact_dirs.iter_mut().find(|(d, _)| inside(&p, d)) {
+                    *b = b.saturating_sub(bytes);
+                    x.artifacts = x.artifacts.saturating_sub(bytes);
+                }
+            }
+            if !replay {
+                x.total = x.total.saturating_sub(freed);
+            }
+        }
+    }
+}
+
 /// Apply `f` to the parent folder of `parts` (the last part is the entry's
 /// name) and take the (bytes, entries) it returns off every folder above.
 fn on_parent(
@@ -205,6 +263,7 @@ impl App {
             self.disk_picks.remove(e.path());
             self.v.log_picks.remove(&p);
         }
+        projects_after(&mut self.data.projects, edits, replay);
         // Suggestions whose target is gone (or inside what is gone).
         let gone: Vec<String> = edits
             .iter()
@@ -282,7 +341,11 @@ impl App {
         if docker {
             self.docker_changed(job);
         }
-        let folders = folders_of(&edits);
+        let mut folders = folders_of(&edits);
+        if vacuumed_journal(job) {
+            self.journal_vacuumed(job);
+            folders.push("/var/log/journal".into());
+        }
         let n = folders.len();
         for f in folders {
             self.rescan_folder(f, false);
@@ -295,6 +358,29 @@ impl App {
                 if n == 1 { "" } else { "s" }
             ),
         };
+    }
+
+    /// After a vacuum: show the journal at most what it was asked to keep
+    /// at once, then measure it again in the background.
+    fn journal_vacuumed(&mut self, job: &Job) {
+        let freed: u64 = job
+            .items
+            .iter()
+            .zip(&job.steps)
+            .filter(|(i, s)| {
+                matches!(s, Step::Done(_))
+                    && matches!(&i.action, Action::Run { program, .. } if program.ends_with("journalctl"))
+            })
+            .map(|(i, _)| i.frees)
+            .sum();
+        self.data.journal_bytes = self.data.journal_bytes.map(|j| j.saturating_sub(freed));
+        if self.journal_rx.is_none() && !cfg!(test) {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::cleanup::journal_usage());
+            });
+            self.journal_rx = Some(rx);
+        }
     }
 
     /// Walk one folder again in the background (and patch it into the
@@ -333,6 +419,18 @@ impl App {
 
     /// Merge the folder walks that finished.
     pub(super) fn poll_folders(&mut self) {
+        if let Some(rx) = &self.journal_rx {
+            match rx.try_recv() {
+                Ok(j) => {
+                    if j.is_some() {
+                        self.data.journal_bytes = j;
+                    }
+                    self.journal_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.journal_rx = None,
+            }
+        }
         let mut done = Vec::new();
         self.folder_rx.retain(|(f, rx, say)| match rx.try_recv() {
             Ok(r) => {
@@ -384,7 +482,9 @@ impl App {
 
     /// A walk or a folder scan runs in the background.
     pub(super) fn updating(&self) -> bool {
-        !self.folder_rx.is_empty() || (self.rx_docker.is_some() && self.docker_again)
+        !self.folder_rx.is_empty()
+            || self.journal_rx.is_some()
+            || (self.rx_docker.is_some() && self.docker_again)
     }
 }
 
@@ -480,5 +580,82 @@ mod tests {
         );
         assert_eq!(folders_of(&[e("/x"), e("/srv/y")]), vec!["/".to_string()]);
         assert!(folders_of(&[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use crate::insight::Project;
+
+    fn proj(path: &str, total: u64, dirs: &[(&str, u64)]) -> Project {
+        Project {
+            path: path.into(),
+            kinds: vec!["Rust"],
+            total,
+            artifacts: dirs.iter().map(|(_, b)| b).sum(),
+            artifact_dirs: dirs.iter().map(|(d, b)| (d.to_string(), *b)).collect(),
+            git: 0,
+            last_activity: 0,
+            name: String::new(),
+            description: String::new(),
+            branch: None,
+            remote: None,
+            components: vec![],
+        }
+    }
+
+    #[test]
+    fn projects_follow_removals() {
+        let mut ps = vec![
+            proj(
+                "/srv/a",
+                1000,
+                &[("/srv/a/target", 600), ("/srv/a/web/dist", 100)],
+            ),
+            proj("/srv/b", 50, &[]),
+            proj("/srv/ab", 70, &[]),
+        ];
+        // A build-output folder is cleaned: it leaves the project with its size.
+        projects_after(
+            &mut ps,
+            &[Edit::Removed("/srv/a/target".into(), 600)],
+            false,
+        );
+        assert_eq!((ps[0].total, ps[0].artifacts), (400, 100));
+        assert_eq!(ps[0].artifact_dirs.len(), 1);
+        // A file inside the other build folder: both sizes go down.
+        projects_after(
+            &mut ps,
+            &[Edit::Removed("/srv/a/web/dist/x.js".into(), 30)],
+            false,
+        );
+        assert_eq!(
+            (ps[0].total, ps[0].artifacts, ps[0].artifact_dirs[0].1),
+            (370, 70, 70)
+        );
+        // A folder holding build output, size unknown (0): the folders' size is used.
+        projects_after(&mut ps, &[Edit::Removed("/srv/a/web".into(), 0)], false);
+        assert_eq!((ps[0].total, ps[0].artifacts), (300, 0));
+        // A truncated log in a project shrinks it only.
+        projects_after(&mut ps, &[Edit::Shrunk("/srv/b/app.log".into(), 20)], false);
+        assert_eq!((ps[1].total, ps[1].artifacts), (30, 0));
+        // On replay only removals are taken.
+        let mut again = vec![proj("/srv/a", 1000, &[("/srv/a/target", 600)])];
+        projects_after(
+            &mut again,
+            &[Edit::Removed("/srv/a/target".into(), 600)],
+            true,
+        );
+        assert_eq!((again[0].total, again[0].artifacts), (1000, 600));
+        assert!(again[0].artifact_dirs.is_empty());
+        // Removing a project (or a folder of projects) drops it; /srv/ab is not inside /srv/a.
+        projects_after(&mut ps, &[Edit::Removed("/srv/a".into(), 300)], false);
+        assert_eq!(
+            ps.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            ["/srv/b", "/srv/ab"]
+        );
+        projects_after(&mut ps, &[Edit::Removed("/srv".into(), 0)], false);
+        assert!(ps.is_empty());
     }
 }

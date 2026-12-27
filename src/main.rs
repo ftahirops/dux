@@ -1665,7 +1665,9 @@ fn real_main() -> Result<()> {
             token,
             refresh,
         }) => {
-            let token = match token.or_else(|| std::env::var("DUX_WEB_TOKEN").ok()) {
+            let given = token.or_else(|| std::env::var("DUX_WEB_TOKEN").ok());
+            let supplied = given.is_some();
+            let token = match given {
                 Some(t) => {
                     anyhow::ensure!(
                         t.len() >= 16 && !t.chars().any(char::is_whitespace),
@@ -1684,8 +1686,12 @@ fn real_main() -> Result<()> {
             // A random token printed to a service's stdout ends up in the
             // journal. When not on a terminal, write it to a 0600 file and
             // print only the path; the secret is never echoed.
+            // A token the caller supplied (--token or DUX_WEB_TOKEN) is
+            // already known to them: never echo it or copy it to a file.
             use std::io::IsTerminal;
-            if std::io::stdout().is_terminal() {
+            if supplied {
+                println!("dux web: open http://{listen}/ (use the access token you supplied)");
+            } else if std::io::stdout().is_terminal() {
                 println!("dux web: open http://{listen}/?token={token}");
             } else if let Some(p) = write_secret_file(&token) {
                 println!(

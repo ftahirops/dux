@@ -320,6 +320,25 @@ pub fn target_path(s: &Suggestion) -> Option<String> {
     }
 }
 
+/// Every path a suggestion touches: the target, or each file of a
+/// selective batch (not just their common folder).
+pub fn target_paths(s: &Suggestion) -> Vec<String> {
+    match s.item.as_ref().map(|i| &i.action) {
+        Some(Action::RemoveFiles { paths }) => paths
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect(),
+        _ => target_path(s).into_iter().collect(),
+    }
+}
+
+/// Is any path the suggestion touches on the never-touch list?
+pub fn never_touch(s: &Suggestion, list: &[String]) -> bool {
+    target_paths(s)
+        .iter()
+        .any(|p| crate::protect::covered(list, p))
+}
+
 fn blocked(x: &Suggestion) -> bool {
     x.item
         .as_ref()
@@ -802,6 +821,31 @@ mod tests {
             )),
             None,
         )
+    }
+
+    #[test]
+    fn never_touch_sees_each_file_of_a_batch() {
+        let b = selective(Safety::Caution);
+        assert_eq!(
+            target_paths(&b),
+            [
+                "/home/a/.cargo/registry/cache/x/a.crate",
+                "/home/a/.cargo/registry/cache/y/b.crate"
+            ]
+        );
+        // One protected file is enough; the common folder alone missed it.
+        let list = vec!["/home/a/.cargo/registry/cache/y".to_string()];
+        assert!(!crate::protect::covered(&list, &target_path(&b).unwrap()));
+        assert!(never_touch(&b, &list));
+        assert!(!never_touch(
+            &b,
+            &["/home/a/.cargo/registry/cache/z".into()]
+        ));
+        // Single targets as before; a command touches no path.
+        assert_eq!(target_paths(&sample()[1]), ["/var/log/big"]);
+        assert!(never_touch(&sample()[1], &["/var/log".into()]));
+        assert!(target_paths(&sample()[2]).is_empty());
+        assert!(!never_touch(&sample()[2], &["/".into()]));
     }
 
     #[test]

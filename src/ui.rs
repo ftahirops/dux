@@ -223,6 +223,8 @@ struct App {
     /// Folders walked again in the background: (folder, result, report
     /// the result in the status line).
     folder_rx: Vec<(String, Receiver<Option<DirNode>>, bool)>,
+    /// The journal is being measured again after a vacuum.
+    journal_rx: Option<Receiver<Option<u64>>>,
     /// Edits made in memory since the running full walk started: its
     /// result is older than them for the folders they touched.
     walk_edits: Vec<refresh::Edit>,
@@ -285,6 +287,7 @@ impl App {
             rx_docker: None,
             docker_again: false,
             folder_rx: Vec::new(),
+            journal_rx: None,
             walk_edits: Vec::new(),
             disk_picks: Default::default(),
             map_tiles: RefCell::new(Vec::new()),
@@ -604,7 +607,7 @@ impl App {
 
     /// Is this fix's target on the never-touch list now?
     fn fix_protected(&self, x: &crate::fix::Suggestion) -> bool {
-        crate::fix::target_path(x).is_some_and(|p| crate::protect::covered(&self.protected, &p))
+        crate::fix::never_touch(x, &self.protected)
     }
 
     /// Never-touch on/off for a path (spec A11.7): adds it, or asks before
@@ -2675,6 +2678,7 @@ fn overlay_key(app: &mut App, code: KeyCode) -> bool {
                 app.v.log_picks.clear();
                 app.v.ctr_picks.clear();
                 app.v.vol_picks.clear();
+                app.v.img_picks.clear();
                 app.apply_items(items);
             } else {
                 app.message = "Nothing applied.".into();
@@ -5617,5 +5621,68 @@ mod tests {
         app.tab = LOGS;
         press(&mut app, KeyCode::Char('t'));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::views::{Job, Step};
+    use super::*;
+    use crate::cleanup::{Action, Item};
+
+    fn vacuum(program: &str, args: &[&str]) -> Item {
+        Item {
+            level: 1,
+            what: "shrink the journal".into(),
+            action: Action::Run {
+                program: program.into(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+            },
+            frees: 3 << 30,
+            provenance: crate::cleanup::Provenance::Unprovenanced,
+        }
+    }
+
+    #[test]
+    fn a_vacuum_lowers_the_journal_at_once_and_measures_it_again() {
+        let mut app = App::new("/nonexistent");
+        app.data.journal_bytes = Some(4 << 30);
+        // A failed vacuum changes nothing.
+        let item = vacuum("journalctl", &["--vacuum-size=1G"]);
+        let failed = Job::finished(vec![item.clone()], vec![Step::Failed("no".into())]);
+        assert!(!refresh::vacuumed_journal(&failed));
+        app.after_job(&failed);
+        assert_eq!(app.data.journal_bytes, Some(4 << 30));
+        // Other programs are not a vacuum.
+        let other = Job::finished(
+            vec![vacuum("/usr/bin/docker", &["--vacuum-size=1G"])],
+            vec![Step::Done(0)],
+        );
+        assert!(!refresh::vacuumed_journal(&other));
+        // A finished vacuum takes what it freed off at once.
+        let done = Job::finished(vec![item], vec![Step::Done(3 << 30)]);
+        assert!(refresh::vacuumed_journal(&done));
+        app.after_job(&done);
+        assert_eq!(app.data.journal_bytes, Some(1 << 30));
+        // The background measure replaces the estimate when it lands.
+        let (tx, rx) = channel();
+        app.journal_rx = Some(rx);
+        assert!(app.updating());
+        tx.send(Some(900 << 20)).unwrap();
+        app.poll_folders();
+        assert_eq!(app.data.journal_bytes, Some(900 << 20));
+        assert!(app.journal_rx.is_none());
+        // A failed measure keeps the estimate.
+        let (tx, rx) = channel();
+        app.journal_rx = Some(rx);
+        tx.send(None).unwrap();
+        app.poll_folders();
+        assert_eq!(app.data.journal_bytes, Some(900 << 20));
+        // A measuring thread that died clears the wait.
+        let (tx, rx) = channel::<Option<u64>>();
+        app.journal_rx = Some(rx);
+        drop(tx);
+        app.poll_folders();
+        assert!(app.journal_rx.is_none());
     }
 }
