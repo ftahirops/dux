@@ -1510,14 +1510,14 @@ pub(crate) fn docker_action(
             )))
         }
         (D_STORAGE, KeyCode::Char('b')) => {
-            if r.build_cache_reclaimable == 0 {
-                return Err("no reclaimable build cache".into());
+            if r.build_cache_old == 0 {
+                return Err("no build cache unused for 7+ days".into());
             }
             Ok(Some((
                 vec![docker_run(
                     "prune Docker build cache unused for 7 days".into(),
                     &["builder", "prune", "-f", "--filter", "until=168h"],
-                    r.build_cache_reclaimable,
+                    r.build_cache_old,
                 )],
                 false,
             )))
