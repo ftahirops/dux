@@ -45,6 +45,9 @@ pub struct State {
     /// An open Docker detail page: (sub-view, resource name). Keyed by name,
     /// never by row, so a rescan that re-sorts the list cannot retarget it.
     pub ddetail: Option<(usize, String)>,
+    /// Picked image identities for bulk removal in Images (`runtime\tid\tname`),
+    /// so untagged `<none>` images never collide with each other.
+    pub img_picks: BTreeSet<String>,
     /// Expanded log groups and project groups (by key); everything starts
     /// folded with its total.
     log_open: BTreeSet<String>,
@@ -112,21 +115,18 @@ fn fs_of(item: &Item, docker_root: Option<&str>) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Space freed on `fs` since `before`. Docker and Podman give space back a
-/// little later (containerd collects garbage): wait until it settles, up to
-/// 15 s.
-fn settled(fs: &str, before: u64, slow: bool) -> i64 {
-    let mut last = avail(fs) as i64 - before as i64;
-    if !slow {
-        return last;
-    }
+/// Short bounded settle for the END of a job only (for audit totals). Never
+/// waits 15 s per image: a busy filesystem's free space fluctuates from other
+/// writers, so per-step settle loops used to burn 15 s after every image.
+fn settle_once_with<F: Fn() -> u64>(avail_fn: F, before: u64, max_wait: Duration) -> i64 {
+    let mut last = avail_fn() as i64 - before as i64;
     let start = Instant::now();
-    let mut stable = 0;
-    while start.elapsed() < Duration::from_secs(15) && stable < 4 {
-        std::thread::sleep(Duration::from_millis(500));
-        let now = avail(fs) as i64 - before as i64;
+    let mut stable = 0u32;
+    while start.elapsed() < max_wait && stable < 3 {
+        std::thread::sleep(Duration::from_millis(150));
+        let now = avail_fn() as i64 - before as i64;
         if now == last {
-            stable += 1
+            stable += 1;
         } else {
             stable = 0;
             last = now;
@@ -147,20 +147,19 @@ impl Job {
         let t = title.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let (mut ok, mut failed, mut freed) = (0u64, 0u64, 0i64);
+            let (mut ok, mut failed) = (0u64, 0u64);
+            let mut first_avail: BTreeMap<String, u64> = BTreeMap::new();
             for (i, item) in work.iter().enumerate() {
                 let _ = tx.send((i, Step::Running));
                 let fs = fs_of(item, docker_root.as_deref());
                 let before = avail(&fs);
+                first_avail.entry(fs.clone()).or_insert(before);
                 let step = match crate::cleanup::apply(item) {
                     Ok(()) => {
-                        let got = settled(
-                            &fs,
-                            before,
-                            matches!(&item.action, Action::Run { program, .. } if program == "docker" || program == "podman"),
-                        );
+                        // Immediate per-step update: finish as soon as the command
+                        // returns (no settle sleep per item).
+                        let got = avail(&fs) as i64 - before as i64;
                         ok += 1;
-                        freed += got.max(0);
                         Step::Done(got)
                     }
                     Err(e) => {
@@ -170,12 +169,19 @@ impl Job {
                 };
                 let _ = tx.send((i, step));
             }
+            // One bounded settle for the whole job's measured-freed audit entry.
+            let mut measured_total = 0i64;
+            for (fs, before) in &first_avail {
+                let before = *before;
+                measured_total +=
+                    settle_once_with(|| avail(fs), before, Duration::from_millis(1200)).max(0);
+            }
             crate::cleanup::audit(serde_json::json!({
                 "t": crate::util::now_secs(),
                 "job": t,
                 "applied": ok,
                 "failed": failed,
-                "freed_measured": freed,
+                "freed_measured": measured_total,
                 "seconds": started.elapsed().as_secs_f64(),
             }));
         });
@@ -332,6 +338,118 @@ fn docker_rows(r: &Report, sub: usize) -> usize {
         D_LOGS => r.containers.iter().filter(|c| c.log_bytes > 0).count(),
         _ => r.on_disk.len(),
     }
+}
+
+pub(crate) fn image_pick_key(im: &crate::docker::Image) -> String {
+    format!("{}\t{}\t{}", im.runtime, im.id, im.name)
+}
+
+/// Same in-use guard as single-image removal (`docker_action`), so UNUSED
+/// rows and bulk candidates always match what per-image removal permits.
+pub(crate) fn image_in_use(r: &Report, i: usize) -> bool {
+    r.images
+        .get(i)
+        .is_none_or(|im| im.containers > 0 || !r.users_of_image(i).is_empty())
+}
+
+pub(crate) fn unused_image_indices(r: &Report) -> Vec<usize> {
+    (0..r.images.len())
+        .filter(|&i| !image_in_use(r, i))
+        .collect()
+}
+
+pub(crate) fn image_items_for_indices(r: &Report, idxs: &[usize]) -> Vec<Item> {
+    let mut items = Vec::new();
+    for &i in idxs {
+        if image_in_use(r, i) {
+            continue;
+        }
+        if let Ok(Some((mut batch, _))) = docker_action(r, D_IMAGES, i, KeyCode::Char('x')) {
+            items.append(&mut batch);
+        }
+    }
+    items
+}
+
+pub(crate) fn image_picked_items(r: &Report, picks: &BTreeSet<String>) -> Vec<Item> {
+    let idxs: Vec<usize> = r
+        .images
+        .iter()
+        .enumerate()
+        .filter(|(_, im)| picks.contains(&image_pick_key(im)))
+        .map(|(i, _)| i)
+        .collect();
+    image_items_for_indices(r, &idxs)
+}
+
+fn draw_image_action_bar(f: &mut Frame, r: &Report, picks: &BTreeSet<String>, area: Rect) {
+    let unused = unused_image_indices(r);
+    let b_unused: u64 = unused
+        .iter()
+        .map(|&i| r.images[i].unique)
+        .fold(0u64, u64::saturating_add);
+    let mut p_count = 0usize;
+    let mut b_picked = 0u64;
+    for (i, im) in r.images.iter().enumerate() {
+        if picks.contains(&image_pick_key(im)) && !image_in_use(r, i) {
+            p_count += 1;
+            b_picked = b_picked.saturating_add(im.unique);
+        }
+    }
+    let kspan = |k: &str, color: Color| {
+        Span::styled(
+            format!(" {k} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(color)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let line1 = Line::from(vec![
+        Span::styled(
+            "Unused images: ",
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{} ({})", unused.len(), human(b_unused as i64)),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("    ·    "),
+        Span::styled("Picked: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{p_count} ({})", human(b_picked as i64)),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "   ·   in-use images protected",
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+    let line2 = Line::from(vec![
+        kspan("u", Color::Yellow),
+        Span::raw(" remove ALL unused  "),
+        kspan("Space", Color::Yellow),
+        Span::raw(" pick/unpick  "),
+        kspan("a", Color::Cyan),
+        Span::raw(" pick all unused  "),
+        kspan("c", Color::DarkGray),
+        Span::raw(" clear  "),
+        kspan("A", Color::Green),
+        Span::raw(" apply picked"),
+    ]);
+    f.render_widget(
+        Paragraph::new(vec![line1, line2]).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(" Bulk image cleanup (asks confirmation before removing) "),
+        ),
+        area,
+    );
 }
 
 fn log_containers(r: &Report) -> Vec<usize> {
@@ -501,7 +619,14 @@ fn draw_docker_overview(f: &mut Frame, r: &Report, area: Rect) {
     );
 }
 
-fn draw_docker_list(f: &mut Frame, r: &Report, sub: usize, area: Rect, state: &mut TableState) {
+fn draw_docker_list(
+    f: &mut Frame,
+    r: &Report,
+    sub: usize,
+    area: Rect,
+    state: &mut TableState,
+    img_picks: &BTreeSet<String>,
+) {
     let block = |t: String| Block::default().borders(Borders::ALL).title(t);
     match sub {
         D_STACKS => {
@@ -609,8 +734,8 @@ fn draw_docker_list(f: &mut Frame, r: &Report, sub: usize, area: Rect, state: &m
         }
         D_IMAGES => {
             let image_users = r.image_users();
-            let unused_of = |i: usize| image_users[i].is_empty() && r.images[i].containers == 0;
-            let n_unused = (0..r.images.len()).filter(|&i| unused_of(i)).count();
+            let unused_of = |i: usize| !image_in_use(r, i);
+            let n_unused = unused_image_indices(r).len();
             let b_unused: u64 = (0..r.images.len())
                 .filter(|&i| unused_of(i))
                 .map(|i| r.images[i].unique)
@@ -620,24 +745,37 @@ fn draw_docker_list(f: &mut Frame, r: &Report, sub: usize, area: Rect, state: &m
                 .iter()
                 .enumerate()
                 .map(|(i, im)| {
+                    let unused = unused_of(i);
                     let users: Vec<String> = image_users[i]
                         .iter()
                         .map(|&c| r.containers[c].name.clone())
                         .collect();
-                    let status = if users.is_empty() && im.containers == 0 {
+                    let status = if unused {
                         "UNUSED".to_string()
                     } else {
                         format!("{} container(s)", users.len().max(im.containers as usize))
                     };
-                    // Grouped: in use first, then unused (sorted so at collection).
-                    let first_of_group = i == 0 || unused_of(i) != unused_of(i - 1);
-                    let group = match (first_of_group, unused_of(i)) {
-                        (true, false) => format!("IN USE ({})", r.images.len() - n_unused),
-                        (true, true) => format!("UNUSED ({n_unused}, {})", human(b_unused as i64)),
-                        _ => String::new(),
+                    let group = if unused { "UNUSED" } else { "IN USE" };
+                    let picked = unused && img_picks.contains(&image_pick_key(im));
+                    let mark = if !unused {
+                        " - "
+                    } else if picked {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    let st = if picked {
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD)
+                    } else if unused {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
                     };
                     Row::new(vec![
-                        group,
+                        mark.to_string(),
+                        group.to_string(),
                         im.name.clone(),
                         human(im.size as i64),
                         human(im.unique as i64),
@@ -646,20 +784,35 @@ fn draw_docker_list(f: &mut Frame, r: &Report, sub: usize, area: Rect, state: &m
                         im.created.clone(),
                         users.join(", "),
                     ])
-                    .style(Style::default().fg(
-                        if users.is_empty() && im.containers == 0 {
-                            Color::Yellow
-                        } else {
-                            Color::Reset
-                        },
-                    ))
+                    .style(st)
                 })
                 .collect();
             f.render_stateful_widget(
-                Table::new(rows, [Constraint::Length(20), Constraint::Length(40), Constraint::Length(10), Constraint::Length(10), Constraint::Length(10), Constraint::Length(14), Constraint::Length(14), Constraint::Min(16)])
-                    .header(hdr(&["group", "image", "size", "unique", "shared", "used by", "created", "containers"]))
-                    .block(block(format!(" {} images, {} on disk (shared layers once) · Enter: details · x: remove unused ", r.images.len(), human(r.images_total() as i64))))
-                    .row_highlight_style(hl()),
+                Table::new(
+                    rows,
+                    [
+                        Constraint::Length(4),
+                        Constraint::Length(8),
+                        Constraint::Min(24),
+                        Constraint::Length(10),
+                        Constraint::Length(10),
+                        Constraint::Length(10),
+                        Constraint::Length(14),
+                        Constraint::Length(12),
+                        Constraint::Min(12),
+                    ],
+                )
+                .header(hdr(&[
+                    "pick", "group", "image", "size", "unique", "shared", "status", "created",
+                    "used by",
+                ]))
+                .block(block(format!(
+                    " {} images ({} unused, {}) · x remove one · Space pick multiple ",
+                    r.images.len(),
+                    n_unused,
+                    human(b_unused as i64)
+                )))
+                .row_highlight_style(hl()),
                 area,
                 state,
             );
@@ -1188,8 +1341,13 @@ pub(super) fn draw_docker(f: &mut Frame, app: &App, area: Rect, state: &mut Tabl
     }
     if app.v.dsub == D_OVERVIEW {
         draw_docker_overview(f, r, parts[1]);
+    } else if app.v.dsub == D_IMAGES {
+        let sub_parts =
+            Layout::vertical([Constraint::Length(4), Constraint::Min(4)]).split(parts[1]);
+        draw_image_action_bar(f, r, &app.v.img_picks, sub_parts[0]);
+        draw_docker_list(f, r, app.v.dsub, sub_parts[1], state, &app.v.img_picks);
     } else {
-        draw_docker_list(f, r, app.v.dsub, parts[1], state);
+        draw_docker_list(f, r, app.v.dsub, parts[1], state, &app.v.img_picks);
     }
 }
 
@@ -2513,7 +2671,7 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
         && matches!(app.tab, DOCKER | LOGS | PROJECTS)
         && matches!(
             code,
-            KeyCode::Char('t' | 'x' | 'b' | 'r' | 'v') | KeyCode::Enter
+            KeyCode::Char('t' | 'x' | 'b' | 'r' | 'v' | 'u' | 'A' | 'a') | KeyCode::Enter
         )
     {
         app.message = "Scanning; actions are available when the scan finishes.".into();
@@ -2539,6 +2697,74 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
                 return true;
             }
             match code {
+                KeyCode::Char(' ') if app.v.dsub == D_IMAGES => {
+                    if !r.images.is_empty() {
+                        let i = app.sel[DOCKER].min(r.images.len() - 1);
+                        let k = image_pick_key(&r.images[i]);
+                        if image_in_use(&r, i) {
+                            app.message = format!(
+                                "{} is in use by a container — only unused images can be removed",
+                                r.images[i].name
+                            );
+                        } else {
+                            if app.v.img_picks.contains(&k) {
+                                app.v.img_picks.remove(&k);
+                            } else {
+                                app.v.img_picks.insert(k);
+                            }
+                            app.sel[DOCKER] = (i + 1).min(r.images.len() - 1);
+                        }
+                    }
+                    true
+                }
+                KeyCode::Char('a') if app.v.dsub == D_IMAGES => {
+                    let u = unused_image_indices(&r);
+                    let all_on = !u.is_empty()
+                        && u.iter()
+                            .all(|&i| app.v.img_picks.contains(&image_pick_key(&r.images[i])));
+                    if all_on {
+                        app.v.img_picks.clear();
+                        app.message = "Image selection cleared.".into();
+                    } else {
+                        for &i in &u {
+                            app.v.img_picks.insert(image_pick_key(&r.images[i]));
+                        }
+                        app.message = format!(
+                            "Picked {} unused image(s) — press A to remove them (asks confirmation) or c to clear.",
+                            u.len()
+                        );
+                    }
+                    true
+                }
+                KeyCode::Char('c') if app.v.dsub == D_IMAGES => {
+                    app.v.img_picks.clear();
+                    app.message = "Image selection cleared.".into();
+                    true
+                }
+                KeyCode::Char('u') if app.v.dsub == D_IMAGES => {
+                    let u = unused_image_indices(&r);
+                    if u.is_empty() {
+                        app.message =
+                            "No unused images right now: every image is used by a container."
+                                .into();
+                    } else {
+                        let items = image_items_for_indices(&r, &u);
+                        confirm(app, items, false);
+                    }
+                    true
+                }
+                KeyCode::Char('A') if app.v.dsub == D_IMAGES => {
+                    let items = image_picked_items(&r, &app.v.img_picks);
+                    if items.is_empty() {
+                        app.message =
+                            "No unused images picked. Press Space on rows, or a to pick all unused."
+                                .into();
+                    } else {
+                        app.v.img_picks.clear();
+                        confirm(app, items, false);
+                    }
+                    true
+                }
                 KeyCode::Right | KeyCode::Left => {
                     let n = DSUB.len();
                     app.v.dsel[app.v.dsub] = app.sel[DOCKER];
@@ -2822,5 +3048,181 @@ mod tests {
         assert_eq!(log_owner(&dn, &p), (".NET", "kestrel-api".into()));
         assert_eq!(proj_location("/home/alice/code/app"), "/home/alice");
         assert_eq!(proj_location("/srv/x"), "/srv");
+    }
+
+    fn fixture_image_report() -> Report {
+        let mk = |name: &str, id: &str, u: u64| crate::docker::Image {
+            name: name.into(),
+            id: id.into(),
+            unique: u,
+            size: u,
+            runtime: "docker",
+            ..Default::default()
+        };
+        // Two untagged images with the SAME name "<none>:<none>" must never collide.
+        let imgs = vec![
+            mk("repo/used:1", "sha256:used", 500),
+            mk("<none>:<none>", "sha256:u1", 100),
+            mk("<none>:<none>", "sha256:u2", 200),
+            mk("repo/old:2", "sha256:old", 300),
+        ];
+        let containers = vec![crate::docker::Container {
+            name: "running-c".into(),
+            image: "repo/used:1".into(),
+            image_id: "sha256:used".into(),
+            state: "running".into(),
+            runtime: "docker",
+            ..Default::default()
+        }];
+        Report {
+            images: imgs,
+            containers,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn job_settle_never_waits_long_on_fluctuating_filesystem() {
+        use std::cell::Cell;
+        // Free space never repeats between reads (simulates busy host writes).
+        let counter = Cell::new(0u64);
+        let t0 = Instant::now();
+        let _ = settle_once_with(
+            || {
+                counter.set(counter.get() + 1);
+                counter.get() * 4096
+            },
+            0,
+            Duration::from_millis(250),
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "settle capped by max_wait, took {elapsed:?}"
+        );
+        // Zero wait budget -> returns immediately (per-step behavior has no loop at all).
+        let t1 = Instant::now();
+        let _ = settle_once_with(|| 100, 50, Duration::ZERO);
+        assert!(t1.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn docker_images_multi_pick_and_bulk_unused_keys() {
+        let r = fixture_image_report();
+        let u = unused_image_indices(&r);
+        assert_eq!(u, vec![1, 2, 3], "in-use image 0 never offered in bulk");
+        // Per-image removal items only target unused images, non-risky confirm.
+        let items = image_items_for_indices(&r, &[0, 1, 3]);
+        assert_eq!(items.len(), 2, "in-use index 0 skipped even if passed");
+        let mut all_u = image_items_for_indices(&r, &u);
+        assert_eq!(all_u.len(), 3);
+
+        // Full UI key dispatch (through ui::key, including group-letter routing).
+        let mut app = App::new("/");
+        app.loading = false;
+        app.tab = DOCKER;
+        app.v.dsub = D_IMAGES;
+        app.data.docker = Some(r.clone());
+        app.sel[DOCKER] = 1;
+
+        // Space picks row 1 and advances cursor to row 2; does NOT switch group tab.
+        assert!(!crate::ui::key(
+            &mut app,
+            KeyCode::Char(' '),
+            crossterm::event::KeyModifiers::NONE
+        ));
+        assert_eq!(app.tab, DOCKER);
+        assert_eq!(app.v.img_picks.len(), 1);
+        assert_eq!(app.sel[DOCKER], 2);
+
+        // Space on used row 0 refuses and does not pick.
+        app.sel[DOCKER] = 0;
+        crate::ui::key(
+            &mut app,
+            KeyCode::Char(' '),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(app.v.img_picks.len(), 1);
+        assert!(app.message.contains("in use by a container"));
+
+        // `a` picks all unused (3 unique entries even with two <none> names).
+        crate::ui::key(
+            &mut app,
+            KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(app.v.img_picks.len(), 3);
+        assert_eq!(app.tab, DOCKER);
+
+        // `A` applies picked -> confirmation overlay with 3 items; no action runs yet.
+        crate::ui::key(
+            &mut app,
+            KeyCode::Char('A'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert!(
+            app.v.img_picks.is_empty(),
+            "picks cleared once confirm opens"
+        );
+        match &app.overlay {
+            Overlay::ApplyFixes { items, risky, .. } => {
+                assert_eq!(items.len(), 3);
+                assert!(!*risky);
+            }
+            other => panic!("expected ApplyFixes confirm overlay, got {other:?}"),
+        }
+        app.overlay = Overlay::None;
+
+        // `u` from main page removes ALL unused -> single confirmation overlay with 3 items.
+        crate::ui::key(
+            &mut app,
+            KeyCode::Char('u'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        match &app.overlay {
+            Overlay::ApplyFixes { items, .. } => assert_eq!(items.len(), 3),
+            other => panic!("expected ApplyFixes for u, got {other:?}"),
+        }
+        // Escape cancels overlay with zero items applied.
+        crate::ui::key(&mut app, KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
+        assert!(matches!(app.overlay, Overlay::None));
+
+        all_u.clear();
+    }
+
+    #[test]
+    fn docker_images_render_banner_and_pick_marks() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let r = fixture_image_report();
+        let mut app = App::new("/");
+        app.loading = false;
+        app.tab = DOCKER;
+        app.v.dsub = D_IMAGES;
+        app.data.docker = Some(r);
+        app.v
+            .img_picks
+            .insert(image_pick_key(&app.data.docker.as_ref().unwrap().images[1]));
+        let mut term = Terminal::new(TestBackend::new(130, 35)).unwrap();
+        term.draw(|f| {
+            super::draw_docker(
+                f,
+                &app,
+                f.area(),
+                &mut ratatui::widgets::TableState::default(),
+            )
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut text = String::new();
+        for y in 0..35 {
+            for x in 0..130 {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("Bulk image cleanup"), "{text}");
+        assert!(text.contains("remove ALL unused"), "{text}");
+        assert!(text.contains("[x]"), "picked row checkbox shown: {text}");
+        assert!(text.contains("apply picked"), "{text}");
     }
 }

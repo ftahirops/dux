@@ -415,7 +415,11 @@ fn main() {
 #[derive(Subcommand)]
 enum CleanersOp {
     /// Show cleaner definitions and instance status with reasons
-    List,
+    List {
+        /// Show unavailable rules too (default text view hides missing-tool/cache rules; JSON always includes all)
+        #[arg(long)]
+        all: bool,
+    },
     /// Validate built-in and local cleaner rules; non-zero on any error
     Validate,
     /// Preview one cleaner instance; apply built-ins with --yes or local rules with typed confirmation
@@ -554,7 +558,7 @@ fn run_fix_explain(fixes: &fix::FixArgs, json: bool) -> Result<()> {
 fn run_cleaners(op: CleanersOp, json: bool) -> Result<()> {
     use std::io::{BufRead, IsTerminal};
     match op {
-        CleanersOp::List => {
+        CleanersOp::List { all } => {
             let snap = cleaners::registry::collect_snapshot();
             if json {
                 println!(
@@ -562,24 +566,10 @@ fn run_cleaners(op: CleanersOp, json: bool) -> Result<()> {
                     serde_json::to_string_pretty(&snap.summary_document())?
                 );
             } else {
-                let doc = snap.summary_document();
-                for row in doc["items"].as_array().into_iter().flatten() {
-                    println!(
-                        "{:<32} status={:<11} reason={:<18} safety={:<7} eligible_files={} eligible_bytes={}",
-                        row["id"].as_str().unwrap_or(""),
-                        row["status"].as_str().unwrap_or(""),
-                        row["reason"].as_str().unwrap_or("-"),
-                        row["safety"].as_str().unwrap_or(""),
-                        row["eligible_files"],
-                        row["eligible_bytes"]
-                    );
-                }
-                for e in &snap.local.errors {
-                    println!("local rule error: {}", clean_text(e));
-                }
-                if let Some(r) = &snap.roots_error {
-                    println!("approved roots error: {}", clean_text(r));
-                }
+                print!(
+                    "{}",
+                    cleaners::registry::format_list_text(&snap, all, &util::Colors::detect())
+                );
             }
             Ok(())
         }
@@ -2297,6 +2287,30 @@ mod tests {
                 Cli::try_parse_from(bad.clone()).is_err(),
                 "should reject {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn cleaners_list_all_flag_parses_and_defaults_false() {
+        match Cli::try_parse_from(["dux", "cleaners", "list"]) {
+            Ok(Cli {
+                cmd:
+                    Some(Cmd::Cleaners {
+                        op: CleanersOp::List { all },
+                    }),
+                ..
+            }) => assert!(!all),
+            _ => panic!("expected cleaners list"),
+        }
+        match Cli::try_parse_from(["dux", "cleaners", "list", "--all"]) {
+            Ok(Cli {
+                cmd:
+                    Some(Cmd::Cleaners {
+                        op: CleanersOp::List { all },
+                    }),
+                ..
+            }) => assert!(all),
+            _ => panic!("expected cleaners list --all"),
         }
     }
 

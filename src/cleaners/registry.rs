@@ -1217,6 +1217,321 @@ pub fn validation_report(
     (errors.is_empty(), errors)
 }
 
+fn human_u64(b: u64) -> String {
+    crate::util::human(i64::try_from(b).unwrap_or(i64::MAX))
+}
+
+fn esc_text(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().flat_map(|c| c.escape_debug()).collect();
+    if out.chars().count() > max_chars {
+        out = out.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+    }
+    out
+}
+
+/// Pad or truncate a PLAIN (no ANSI) string by character count, so wrapping
+/// colour codes around padded text never breaks column alignment.
+fn pad_plain(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n >= width {
+        return s.chars().take(width).collect();
+    }
+    let mut out = s.to_string();
+    for _ in 0..(width - n) {
+        out.push(' ');
+    }
+    out
+}
+
+fn pad_left_plain(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n >= width {
+        return s.chars().take(width).collect();
+    }
+    format!("{:>width$}", "", width = width - n) + s
+}
+
+fn paint(color: &str, padded: &str, reset: &str) -> String {
+    format!("{color}{padded}{reset}")
+}
+
+fn safety_color(s: RuleSafety, c: &crate::util::Colors) -> &str {
+    match s {
+        RuleSafety::Safe => c.green,
+        RuleSafety::Caution => c.yellow,
+        RuleSafety::Risky => c.red,
+    }
+}
+
+/// Plain-English explanation of status/reason so `cleaners list` is self-explanatory.
+pub fn reason_explanation(status: Status, reason: Option<Reason>) -> String {
+    if status == Status::Disabled {
+        return "disabled by config or action brake".into();
+    }
+    if status == Status::Invalid {
+        return "rule failed validation (run `dux cleaners validate`)".into();
+    }
+    match (status, reason) {
+        (Status::Blocked, Some(Reason::Retained)) => {
+            "held by retention (too young, too small or keep-N rule)".into()
+        }
+        (Status::Blocked, Some(Reason::Busy)) => {
+            "in use right now (process or open file active)".into()
+        }
+        (Status::Blocked, Some(Reason::LockHeld)) => {
+            "lock held by a running package manager / tool".into()
+        }
+        (Status::Blocked, Some(Reason::Protected)) => {
+            "protected by never-touch or web-root policy".into()
+        }
+        (Status::Blocked, Some(Reason::Conflict)) => {
+            "overlaps files already claimed by another rule".into()
+        }
+        (Status::Blocked, Some(Reason::PolicyDenied)) => {
+            "refused by safety policy (core/kernel/protected)".into()
+        }
+        (Status::Blocked, Some(Reason::VisibilityUnknown)) => {
+            "cannot verify process or lock safety (fails closed)".into()
+        }
+        (Status::Blocked, Some(Reason::ScopeChanged)) => {
+            "scope or package set could not be verified".into()
+        }
+        (Status::Unavailable, Some(Reason::MissingTool)) => {
+            "missing tool — executable not installed on this host".into()
+        }
+        (Status::Unavailable, Some(Reason::MissingMarker)) => {
+            "missing marker — cache folder or app not present here".into()
+        }
+        (Status::Eligible, None) => "eligible for preview".into(),
+        _ => status.as_str().to_string(),
+    }
+}
+
+/// Friendly colorized terminal view of a cleaner snapshot (`dux cleaners list`
+/// text only; `--json` keeps the exact `dux.cleaners/1` contract). Groups
+/// eligible -> blocked/other -> unavailable (unavailable collapsed unless
+/// `show_all`), with human-readable sizes and plain-English explanations.
+pub fn format_list_text(snap: &SnapshotOut, show_all: bool, c: &crate::util::Colors) -> String {
+    let mut elig: Vec<&InstancePlan> = snap
+        .plans
+        .iter()
+        .filter(|p| p.status == Status::Eligible)
+        .collect();
+    let mut other: Vec<&InstancePlan> = snap
+        .plans
+        .iter()
+        .filter(|p| !matches!(p.status, Status::Eligible | Status::Unavailable))
+        .collect();
+    let mut unavail: Vec<&InstancePlan> = snap
+        .plans
+        .iter()
+        .filter(|p| p.status == Status::Unavailable)
+        .collect();
+    elig.sort_by(|a, b| {
+        b.eligible_bytes()
+            .unwrap_or(0)
+            .cmp(&a.eligible_bytes().unwrap_or(0))
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.owner_uid.cmp(&b.owner_uid))
+    });
+    other.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.owner_uid.cmp(&b.owner_uid)));
+    unavail.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.owner_uid.cmp(&b.owner_uid)));
+
+    let elig_bytes: u64 = elig
+        .iter()
+        .filter_map(|p| p.eligible_bytes())
+        .fold(0u64, u64::saturating_add);
+    let n_built = snap
+        .plans
+        .iter()
+        .filter(|p| p.origin == OriginKind::Builtin)
+        .count();
+    let n_local = snap.plans.len() - n_built;
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{}Cleaner registry{}: {} built-in + {} local instances · {}auto cleanup OFF for every new rule{}\n",
+        c.bold, c.reset, n_built, n_local, c.green, c.reset
+    ));
+    out.push_str(&format!(
+        "  {}{} eligible{} ({} reclaimable)   ·   {} blocked/other   ·   {} unavailable{}\n\n",
+        c.green,
+        elig.len(),
+        c.reset,
+        human_u64(elig_bytes),
+        other.len(),
+        unavail.len(),
+        c.reset
+    ));
+
+    if snap.local.rejected || snap.roots_error.is_some() {
+        out.push_str(&format!(
+            "{}! Local rules rejected or roots invalid — run `dux cleaners validate` for full file/field errors{}\n",
+            c.red, c.reset
+        ));
+        for e in snap.local.errors.iter().take(4) {
+            out.push_str(&format!("    {}{}{}\n", c.red, esc_text(e, 120), c.reset));
+        }
+        out.push('\n');
+    }
+
+    let row_cols = |status_badge: &str,
+                    st_color: &str,
+                    p: &InstancePlan,
+                    bytes_plain: &str,
+                    items: u64,
+                    tail: &str|
+     -> String {
+        let id_plain = pad_plain(&esc_text(&p.id, 34), 36);
+        let rating_plain = pad_plain(&format!("[{}]", p.safety.as_str().to_ascii_uppercase()), 9);
+        let b_plain = pad_left_plain(bytes_plain, 11);
+        let n_plain = pad_left_plain(&items.to_string(), 6);
+        format!(
+            "{} {} {} {} {}  {}",
+            paint(st_color, &pad_plain(status_badge, 10), c.reset),
+            paint(c.bold, &id_plain, c.reset),
+            paint(safety_color(p.safety, c), &rating_plain, c.reset),
+            b_plain,
+            n_plain,
+            tail
+        )
+    };
+
+    // READY section
+    out.push_str(&format!(
+        "{}{}READY TO PREVIEW / APPLY — eligible ({} rules){}\n",
+        c.green,
+        c.bold,
+        elig.len(),
+        c.reset
+    ));
+    out.push_str(&format!(
+        "{}{}{}\n",
+        c.dim,
+        {
+            let hp = format!(
+                "{} {} {} {} {}  {}",
+                pad_plain("STATUS", 10),
+                pad_plain("RULE ID", 36),
+                pad_plain("RATING", 9),
+                pad_left_plain("BYTES", 11),
+                pad_left_plain("ITEMS", 6),
+                "EXPLANATION (bytes shown are reclaimable)"
+            );
+            hp
+        },
+        c.reset
+    ));
+    if elig.is_empty() {
+        out.push_str(&format!(
+            "  {}(none eligible right now){}\n",
+            c.dim, c.reset
+        ));
+    }
+    for p in &elig {
+        let mode_tag = if p.report_only {
+            format!("{}{}{}", c.cyan, "REPORT-ONLY", c.reset)
+        } else if p.origin == OriginKind::Local {
+            format!("{}typed confirm{}", c.yellow, c.reset)
+        } else {
+            format!("{}--yes or --confirm{}", c.green, c.reset)
+        };
+        out.push_str(&row_cols(
+            "ELIGIBLE",
+            &format!("{}{}", c.bold, c.green),
+            p,
+            &human_u64(p.eligible_bytes().unwrap_or(0)),
+            p.eligible_files(),
+            &mode_tag,
+        ));
+        out.push('\n');
+        let detail = format!(
+            "{}  ·  at {}",
+            esc_text(&p.summary, 72),
+            esc_text(&p.target.to_string_lossy(), 48)
+        );
+        let info = format!("    {}{}{}\n", c.dim, detail, c.reset);
+        out.push_str(&info);
+    }
+    out.push('\n');
+
+    // BLOCKED section
+    out.push_str(&format!(
+        "{}{}BLOCKED / KEPT BACK FOR SAFETY ({} rules){}\n",
+        c.yellow,
+        c.bold,
+        other.len(),
+        c.reset
+    ));
+    let hp_b = format!(
+        "{} {} {} {} {}  {}",
+        pad_plain("STATUS", 10),
+        pad_plain("RULE ID", 36),
+        pad_plain("RATING", 9),
+        pad_left_plain("BYTES", 11),
+        pad_left_plain("ITEMS", 6),
+        "WHY BLOCKED (bytes/items shown are withheld, not deleted)"
+    );
+    out.push_str(&format!("{}{}{}\n", c.dim, hp_b, c.reset));
+    if other.is_empty() {
+        out.push_str(&format!("  {}(nothing blocked){}\n", c.dim, c.reset));
+    }
+    for p in other {
+        let st_label = match p.status {
+            Status::Blocked => "BLOCKED",
+            Status::Disabled => "DISABLED",
+            Status::Invalid => "INVALID",
+            _ => p.status.as_str(),
+        };
+        let st_col = match p.status {
+            Status::Disabled => c.blue,
+            Status::Invalid => c.red,
+            _ => c.yellow,
+        };
+        let tail = esc_text(&reason_explanation(p.status, p.reason), 62);
+        out.push_str(&row_cols(
+            st_label,
+            st_col,
+            p,
+            &human_u64(p.blocked_bytes()),
+            p.blocked_files(),
+            &tail,
+        ));
+        out.push('\n');
+    }
+    out.push('\n');
+
+    // UNAVAILABLE section
+    if unavail.is_empty() {
+        // nothing to show
+    } else if show_all {
+        out.push_str(&format!(
+            "{}{}UNAVAILABLE — tool or cache not on this system ({} rules){}\n",
+            c.cyan,
+            c.bold,
+            unavail.len(),
+            c.reset
+        ));
+        for p in &unavail {
+            let tail = esc_text(&reason_explanation(p.status, p.reason), 62);
+            out.push_str(&row_cols("UNAVAIL", c.dim, p, "—", 0, &tail));
+            out.push('\n');
+        }
+    } else {
+        out.push_str(&format!(
+            "{}({} unavailable rules hidden — tools/caches not installed here; show them with: dux cleaners list --all){}\n",
+            c.dim, unavail.len(), c.reset
+        ));
+    }
+
+    out.push_str(&format!(
+        "\n{}Next steps:  explain: dux fix --explain <id> --details   ·   preview: dux cleaners apply <id>   ·   apply built-in: sudo dux cleaners apply <id> --yes{}\n{}Local rules require exact typed confirmation:  sudo dux cleaners apply <local.id> --confirm <target-path>{}\n",
+        c.dim, c.reset, c.dim, c.reset
+    ));
+    out
+}
+
 /// Cached `dux.cleaners/1` summary for the read-only HTTP endpoint (30s TTL)
 /// so repeated dashboard API polls do not spawn simulation probes each hit.
 fn refresh_shared_cache() -> (serde_json::Value, String) {
@@ -1314,6 +1629,120 @@ mod tests {
         assert_eq!(plans[0].status, Status::Disabled);
         assert_eq!(plans[0].reason, Some(Reason::PolicyDenied));
         assert_eq!(plans[0].to_summary_json()["eligible_bytes"], 0);
+    }
+
+    fn test_colors(on: bool) -> crate::util::Colors {
+        let p = |s: &'static str| if on { s } else { "" };
+        crate::util::Colors {
+            bold: p("\x1b[1m"),
+            dim: p("\x1b[2m"),
+            red: p("\x1b[31m"),
+            yellow: p("\x1b[33m"),
+            green: p("\x1b[32m"),
+            blue: p("\x1b[34m"),
+            cyan: p("\x1b[36m"),
+            reset: p("\x1b[0m"),
+        }
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn friendly_list_text_groups_explains_hides_unavailable_and_aligns_colors() {
+        let mk = |id: &str, st: Status, rsn: Option<Reason>| {
+            let mut p =
+                InstancePlan::blank(id, OriginKind::Builtin, PathBuf::from("/tmp/cache-target"));
+            p.status = st;
+            p.reason = rsn;
+            p.safety = RuleSafety::Caution;
+            p.summary = "Short summary with control char \u{7} escaped".into();
+            if st == Status::Eligible {
+                p.native_items = 5;
+                p.native_bytes = Some(150 << 20);
+                p.report_only = true;
+                p.files.clear();
+            }
+            p
+        };
+        let plans = vec![
+            mk("builtin.aaa-ready", Status::Eligible, None),
+            mk("builtin.bbb-block", Status::Blocked, Some(Reason::Retained)),
+            mk(
+                "builtin.ccc-tool",
+                Status::Unavailable,
+                Some(Reason::MissingTool),
+            ),
+            mk(
+                "builtin.ddd-marker",
+                Status::Unavailable,
+                Some(Reason::MissingMarker),
+            ),
+        ];
+        let snap = SnapshotOut {
+            plans,
+            local: LocalLoadOutcome::default(),
+            roots_error: None,
+        };
+        let plain = format_list_text(&snap, false, &test_colors(false));
+        assert!(!plain.contains('\x1b'), "no ANSI when colors off");
+        assert!(plain.contains("READY TO PREVIEW / APPLY"));
+        assert!(
+            plain.contains("REPORT-ONLY"),
+            "report-only explicitly tagged"
+        );
+        assert!(
+            plain.contains("held by retention"),
+            "plain-English retention reason"
+        );
+        assert!(
+            plain.contains("unavailable rules hidden"),
+            "unavailable collapsed by default"
+        );
+        assert!(
+            !plain.contains("builtin.ccc-tool"),
+            "unavailable ID hidden by default"
+        );
+        assert!(
+            plain.contains(&human_u64(150 << 20)),
+            "human-readable size shown"
+        );
+        assert!(!plain.contains("short summary") || plain.contains("Short summary"));
+        assert!(
+            plain.contains("\\u{7}") || plain.contains("Short summary"),
+            "control chars escaped"
+        );
+        assert!(!plain.contains('\u{7}'), "raw control bell never emitted");
+
+        let all_txt = format_list_text(&snap, true, &test_colors(false));
+        assert!(all_txt.contains("builtin.ccc-tool") && all_txt.contains("builtin.ddd-marker"));
+        assert!(all_txt.contains("missing tool") && all_txt.contains("missing marker"));
+
+        let colored = format_list_text(&snap, false, &test_colors(true));
+        assert!(
+            colored.contains("\x1b[32m"),
+            "ANSI colors emitted when enabled"
+        );
+        assert_eq!(
+            strip_ansi(&colored),
+            plain,
+            "ANSI codes never change padding/alignment"
+        );
     }
 
     #[test]

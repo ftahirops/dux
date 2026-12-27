@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.2.2 (2026-12-22)
+
+- Fix slow TUI cleanup job steps (including single Docker image removal): the
+  job runner used to poll filesystem `statvfs` free space after every Docker or
+  Podman command and wait for four consecutive unchanged half-second reads
+  (up to 15 s per image). On a busy server free space changes constantly from
+  background writes, so almost every image removal burned the full 15 s extra
+  wait. Per-step progress now updates immediately when each command finishes,
+  and a single short bounded settle (≤1.2 s total) runs only once at the end
+  of the job for the audit log's measured-freed figure.
+
+## 1.2.1 (2026-12-22)
+
+- Terminal UI, Docker → Images: bulk cleanup and easy multi-select on the main
+  Images page. Action bar above the list shows unused count and reclaimable
+  size plus picked count. `u` removes ALL unused images (one confirmation for
+  the whole batch), `Space` picks/unpicks an image (and moves to the next row;
+  in-use images refuse with a clear message), `a` picks all unused images,
+  `c` clears picks, `A` applies picked images (one confirmation). Checkbox
+  column `[x]`/`[ ]` in the Images table, image-specific key bar labels and
+  help text. In-use images are never offered in bulk and never removed.
+- `dux cleaners list` human output reworked: color-coded status and safety
+  badges (respecting `NO_COLOR` and non-TTY pipes), grouped into
+  `READY TO PREVIEW / APPLY`, `BLOCKED / KEPT BACK FOR SAFETY` and
+  `UNAVAILABLE` sections, human-readable sizes (`util::human` instead of raw
+  byte integers), plain-English explanations of status/reasons, explicit
+  `REPORT-ONLY` tags so preview-only rules are never confused with executable
+  ones, target paths and summaries for eligible plans, and a clear next-steps
+  footer. Unavailable rules are collapsed to one summary line by default;
+  new `dux cleaners list --all` flag shows them. `--json` output is unchanged
+  (`dux.cleaners/1` exact 13 summary fields).
+
 ## 1.2.0 (2026-12-22)
 
 - Terminal UI, Usage by group: opens on an Overview of every group's size,

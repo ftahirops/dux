@@ -820,6 +820,13 @@ fn keybar(app: &App) -> Vec<(&'static str, &'static str)> {
             ("Esc", "Back"),
         ]),
         OVERVIEW | PROJECTS => v.extend([("Enter", "Open")]),
+        DOCKER if app.v.dsub == views::D_IMAGES && app.v.ddetail.is_none() => v.extend([
+            ("Space", "Pick"),
+            ("a", "All unused"),
+            ("u", "Remove unused"),
+            ("A", "Apply picked"),
+            ("←→", "Pages"),
+        ]),
         DOCKER => v.extend([
             ("←→", "Pages"),
             ("Enter", "Details"),
@@ -2012,6 +2019,9 @@ fn help_text(app: &App) -> String {
         BROWSE => "Disk usage (read-only): Enter/→ open a folder · ←/Backspace up · d choose a disk · i info · n never-touch on/off",
         DISKS => "Choose a disk: Enter browses it · Esc or d back",
         OVERVIEW => "Usage by group: every group's size side by side · Enter or a letter opens one: d Docker · p Projects · s Services · l Logs · g next",
+        DOCKER if app.v.dsub == views::D_IMAGES && app.v.ddetail.is_none() => {
+            "Docker Images: u remove ALL unused (asks) · Space pick/unpick an image · a pick all unused · c clear picks · A apply picked (asks) · x remove one · Enter details · ←→ tabs · Esc back"
+        }
         DOCKER => "Docker: ←→ Overview/Stacks/Containers/Images/Volumes/Logs/Storage · Enter details · t truncate log · x remove · b prune build cache · o d p s l groups",
         LOGS => "Logs: Enter opens a group · t truncate · r remove rotated · v vacuum journal · o d p s l groups",
         PROJECTS if app.project_open.is_some() => "Project page: r remove · k keep · n never-touch on/off · a all · Enter apply · Esc back",

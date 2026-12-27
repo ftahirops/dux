@@ -33,9 +33,9 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 `--fresh` walks the disk now.
 
 `dux --version` shows the exact release and commit (for example
-`dux 1.2.0 (<commit>)`).
+`dux 1.2.1 (<commit>)`).
 
-> **Release 1.2.0**, built to the approved specification
+> **Release 1.2.1**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md) and cleaner development spec
 > [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64
 > (`.deb`, `.rpm`, static musl binary). Platforms that embed dux: see
@@ -272,7 +272,7 @@ symlink while deleting.
 ### Cleaner registry, explanations and local rules (preview-first)
 
 ```
-dux cleaners list [--json]                        # 35 built-ins + local rules, status/reasons, auto=false
+dux cleaners list [--all] [--json]                 # grouped color output; --all also shows missing-tool/cache rules; JSON unchanged
 dux cleaners validate [--json]                    # strict schema and trust checks, non-zero on error
 dux fix --explain builtin.cargo-downloads [--details] [--offset N] [--limit M] [--json]
 dux cleaners apply ID                             # preview only; never mutates
@@ -445,7 +445,10 @@ Keys are letters and numbers only, never F-keys (terminals and tmux take
 many of those): `1`-`5` views, `?` help, `R` rescan, `q` quit, `n`
 never-touch on and off wherever a path is shown. The key bar at the bottom
 lists the keys of each screen and is clickable. Mouse works, and lists turn
-pages.
+pages. In Docker → Images, bulk actions sit right above the list: `u` removes
+all unused images (one confirmation), `Space` picks/unpicks an image, `a` picks
+all unused, `c` clears picks and `A` applies picked images (in-use images are
+never removed).
 
 ## Web dashboard, API and metrics
 
