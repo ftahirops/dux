@@ -35,9 +35,9 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 `--fresh` walks the disk now.
 
 `dux --version` shows the exact release and commit (for example
-`dux 1.4.0 (<commit>)`).
+`dux 1.4.1 (<commit>)`).
 
-> **Release 1.4.0**, built to the approved specification
+> **Release 1.4.1**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md) and cleaner development spec
 > [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64
 > (`.deb`, `.rpm`, static musl binary). Platforms that embed dux: see

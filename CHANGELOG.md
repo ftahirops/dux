@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.4.1 (unreleased)
+## 1.4.1 (2026-12-27)
 
 - The installer no longer creates quarantine folders on temporary or loop mounts (under /tmp, /var/tmp, /run, or on /dev/loop devices), such as other tools' test images.
 
