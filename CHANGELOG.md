@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.2.3 (2026-12-27)
+
+Includes 1.2.1 and 1.2.2, which were not published separately.
+
+**Safety (cleanup)**
+- A confirmed `cleaners apply` runs only what the preview showed: the fresh plan may be a subset of the previewed files or packages, never broader or replaced (`scope_changed`, nothing changed). Newest-N and minimum-size retention are checked again at apply time; the cleaner lock is taken before the fresh plan.
+- Every change writes an audit intent record first and is refused (exit 3) if it cannot; a result record with completed/failed/skipped counts follows every attempt, also a batch stopped part way.
+- Cleaner scans no longer cross into a filesystem mounted inside a cache folder.
+- Migrated cleaner batches are never SAFE, are picked by number only and carry each file's identity, checked again (inode, mtime, size, single link) right before unlink.
+- CI workspaces and local rules never take `.tfvars`, `.tfstate`, vault, inventory, `group_vars` or credential files; local rule roots cannot be system, top-level or never-touch folders; local rules match processes of any user.
+- A change is refused when `/proc/<pid>/fd` cannot be read. Tests no longer touch the host's audit log or cleaner lock.
+
+**Sentinel**
+- Monotonic schedules: a clock step no longer stops checks. SMART, tmpfs contents, deleted-file and rescan scans run off the main loop; the watchdog is petted between steps; a panicking worker is retried (release builds now unwind on panic).
+- Alert state persists across restarts (`alert-state.json`); removed mounts drop their state and alerts.
+- Journal alerts are limited per uid/unit (not spoofable names), at most 12 per hour; critical alerts have their own cap of 100 per hour.
+- Email alerts work under the service sandbox (no temp file; `RuntimeDirectory=dux`). Each channel has its own worker; `DUX_NOTIFY_TIMEOUT` must be 1-120.
+- `dux auto keep` takes effect during a running automatic cleanup and is never lost (locked, merged state).
+- Config numbers and durations are range-checked (walk threads above 16, burst window under 1m, durations over a year are refused).
+- Service: `TasksMax=128`, capability bounding set, `RestrictNamespaces`, `RestrictAddressFamilies`.
+
+**Reports, Docker, web**
+- Report paths are resolved to their real folder; `analyze` and `doctor --json` exit 1 when the walk failed.
+- Docker prune items claim only what the filtered command removes (`build_cache_old`); unknown size units are warnings, not 0; `DUX_DOCKER_TIMEOUT`; local log driver logs counted.
+- Snapshots: per-process 0600 temp file, fsync of file and folder. Deep trees and vanished files no longer count as errors or overflow.
+- Web: whole-request 10 s deadline, write timeout, panic-safe connection slots, `/api/inside` cached 60 s; health uses the sentinel's monotonic status age.
+- serde_json 1.0.157, rustix 1.1.7 (RUSTSEC-2026-0649/0650/0659/0486).
+
+**Terminal UI redesign** (spec UI-8, UI-9)
+- Dark theme on any terminal, every section in its own titled box, aligned columns, header with disk gauges and scan age, layouts for wide, medium and narrow terminals, "terminal too small" below 60x15. Usage by group is a grid of cards.
+- Free space now: a banner when a disk is 90 % full; `F` opens Cleanup with SAFE items picked.
+- `R` is the only rescan key; Logs remove rotated is `x`; project page keep is `u`; Esc goes back everywhere; clicks hit the right rows after scrolling; selections stay valid when lists shrink.
+
+**Build**
+- CI workflow (fmt, clippy, tests, MSRV 1.88, audit, musl build, coverage); release builds are `--locked`, path-remapped and refuse a modified tree; `install.sh` verifies a detached signature when the release has one. Line coverage 75 % to 88 %.
+
 ## 1.2.2 (2026-12-22)
 
 - Fix slow TUI cleanup job steps (including single Docker image removal): the

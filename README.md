@@ -33,13 +33,27 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 `--fresh` walks the disk now.
 
 `dux --version` shows the exact release and commit (for example
-`dux 1.2.1 (<commit>)`).
+`dux 1.2.3 (<commit>)`).
 
-> **Release 1.2.1**, built to the approved specification
+> **Release 1.2.3**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md) and cleaner development spec
 > [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64
 > (`.deb`, `.rpm`, static musl binary). Platforms that embed dux: see
 > [docs/INTEGRATION.md](docs/INTEGRATION.md).
+
+## What is new in 1.2.3
+
+- **Redesigned terminal UI:** dark on any terminal, every section in its own
+  titled box, aligned columns, disk gauges and scan age in a header, layouts
+  for wide, medium and narrow terminals. Usage by group is a grid of cards.
+- **Free space now:** when a disk is 90 % full a banner shows what SAFE
+  cleanups free; `F` opens Cleanup with them picked (applying still asks).
+- **Safer cleanup:** a confirmed run does only what the preview showed;
+  every change is audited before and after; cleaner scans never cross mounts;
+  secrets and infrastructure files are never cleaner targets.
+- **Sturdier sentinel:** clock steps never stop checks, slow probes run off
+  the main loop, alerts survive restarts without repeats, journal alert
+  floods are capped, email works inside the service sandbox.
 
 ## What is new in 1.2
 
@@ -442,8 +456,11 @@ emptied stay watched; if one grows back fast, dux alerts and names the writer.
 5. **History**: every action dux took.
 
 Keys are letters and numbers only, never F-keys (terminals and tmux take
-many of those): `1`-`5` views, `?` help, `R` rescan, `q` quit, `n`
-never-touch on and off wherever a path is shown. The key bar at the bottom
+many of those): `1`-`5` views, `?` help, `R` rescan (the only rescan key),
+`q` quit, `Esc` back, `n` never-touch on and off wherever a path is shown,
+`F` Free space now when a disk is 90 % full. Logs: `x` removes rotated logs.
+The screen is dark on any terminal (`NO_COLOR` gives monochrome); below
+60x15 it asks for a bigger terminal. The key bar at the bottom
 lists the keys of each screen and is clickable. Mouse works, and lists turn
 pages. In Docker → Images, bulk actions sit right above the list: `u` removes
 all unused images (one confirmation), `Space` picks/unpicks an image, `a` picks

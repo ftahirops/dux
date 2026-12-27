@@ -76,8 +76,9 @@ Problems dux must solve:
 | MON-7 SHOULD | Fill-time projection and burst alerts, off by default |
 | MON-8 SHOULD | Health probes: filesystem errors, RAID degraded, disk latency, I/O and memory pressure, SMART |
 | MON-9 MUST | A failing or hanging channel never delays other channels; every failure is logged |
-| MON-10 MUST | No repeats: alert once on crossing a level, again only after +5 points (at most hourly), once on recovery (3 points below, held 2 min); at most 30 alerts per hour in total [decided] |
+| MON-10 MUST | No repeats: alert once on crossing a level, again only after +5 points (at most hourly), once on recovery (3 points below, held 2 min); at most 30 alerts per hour in total, critical alerts at most 100 per hour on their own cap; journal-derived alerts at most 12 per hour, limited per uid or unit (never per spoofable identifier); alert state survives a restart, so a restart re-sends nothing; a disk that is unmounted takes its alerts with it, silently [decided] |
 | MON-11 MUST | A tmpfs (`/dev/shm`, `/run`, `/tmp`, `/var/tmp`) is named as memory in alerts, e.g. "/dev/shm (shared memory, tmpfs in RAM)"; its space alerts list its 5 biggest entries and, when deleted-but-open or mapped files hold 10 % or more of it, the processes holding them [decided 2026-12-16] |
+| MON-12 MUST | Schedules use a monotonic clock: a wall-clock step (NTP, VM restore) never stops or delays checks. Slow work (SMART, tmpfs contents, deleted-file and rescan scans, snapshot load/save) runs off the main loop; the watchdog is petted between steps; a panicking worker is logged and retried, five failures in a row restart the service. status.json is written atomically with `mono`, `boot_id`, `stale_after` [1.2.3] |
 
 ### 4.2 CLI reports
 
@@ -107,12 +108,14 @@ General rules are in section 6. Every report supports `--json`.
 | ID | Requirement |
 | --- | --- |
 | UI-1 MUST | Views: 1 Disk usage (folder browser on /, disk selector on top, read-only), 2 Activity, 3 Usage by group (Docker, Projects, Services, Logs, each in detail), 4 Cleanup (what can be cleaned, summed per group), 5 History [decided] |
-| UI-2 MUST | Key bar with names, letters and numbers only, never F-keys (terminals and multiplexers take them) [decided 2026-12-16]: 1-5 views, ? help, R rescan, q quit, n never-touch, A apply in Cleanup; mouse support, lists biggest first, each list fits one screen with pages; never-touch can be added and removed everywhere [decided] |
+| UI-2 MUST | Key bar with names, letters and numbers only, never F-keys (terminals and multiplexers take them) [decided 2026-12-16]: 1-5 views, ? help, R rescan (the only rescan key; lowercase letters are per-screen actions), q quit, n never-touch, A apply in Cleanup, F Free space now, Esc back on every sub-page; project page: j/k move, u keep, x remove, Space toggle, A apply; Logs: x removes rotated logs; mouse support, lists biggest first, each list fits one screen with pages; never-touch can be added and removed everywhere [decided] |
 | UI-3 MUST | Every action shows exactly what it will do, asks to confirm (RISKY: typed confirmation), runs with live progress, reports space measured as freed |
 | UI-4 MUST | Responsive with 1,000,000 entries in one folder and 1,000 containers |
 | UI-5 MUST | Renders without crashing at any terminal size |
 | UI-6 MUST | A confirmation is bound to the exact item shown; a rescan can never change its target |
 | UI-7 MUST | Usage by group opens on an Overview: every group's size, share of the disk used and what is biggest in it, with a note that groups overlap (Docker data counted under Services is named). One letter opens a group (o d p s l). Places, projects and log groups start folded with totals; items under 1 MiB sit behind one "+N small" row; columns are as wide as their content [decided 2026-12-16] |
+| UI-8 MUST | Dark theme on any terminal (explicit dark background; green-teal accent, green/amber/red severity, never blue or cyan; 256-colour fallback without truecolor; monochrome under NO_COLOR). Every section sits in its own rounded, titled box with its size or count on the right; tables have aligned columns and right-aligned sizes. Header (version, host, scan age, disk gauges) on every screen. Layout adapts: wide >= 140 columns list + detail side by side, medium 100-139 detail below, narrow < 100 fewer columns; below 60x15 a boxed "terminal too small". Usage by group is a grid of cards (2-3 per row, 1 when narrow) [decided 2026-12-27] |
+| UI-9 MUST | Free space now: when a disk is 90 % full or more, a banner names it and the SAFE space Cleanup can free; F (or a click) opens Cleanup with every SAFE item picked; applying still asks [decided 2026-12-27] |
 
 ### 4.4 Cleanup (manual)
 
@@ -208,7 +211,8 @@ log content analysis (DEBUG share, repeated errors, config evidence).
 | SAFE-5 | Every check is repeated at the moment of the action, not only when it was planned |
 | SAFE-6 | A tree delete never crosses into another filesystem or follows a symlink |
 | SAFE-7 | A file held open by a process is not removed |
-| SAFE-8 | Every change is written to the audit log (time, action, target, result, space); kept 90 days by default, configurable; shown in the History view |
+| SAFE-8 | Every change is written to the audit log (time, action, target, result, space); an intent record is written first and the change is refused (exit 3) if it cannot be; a result record with completed/failed/skipped counts follows every attempt, also a batch stopped part way; kept 90 days by default, configurable; shown in the History view |
+| SAFE-11 | A confirmed cleaner run executes only what was previewed: the fresh plan may be a subset of the previewed files (path, device, inode, mtime, size) or packages (name, version); anything new, replaced or a changed policy is refused as `scope_changed`. Cleaner scans never cross into another filesystem. A process scan that cannot read `/proc/<pid>/fd` refuses the change. Migrated cleaner batches are never SAFE and are picked by number only [1.2.3] |
 | SAFE-9 | Kill switch (`dux actions off`, or the file /etc/dux/disable-actions) disables all changes immediately |
 | SAFE-10 | Non-root users can read reports; every change says it needs root |
 
@@ -222,7 +226,7 @@ log content analysis (DEBUG share, repeated errors, config evidence).
 | OUT-4 MUST | `dux help` lists only working commands, one line each |
 | OUT-5 MUST | Every report has `--json`, stable and documented |
 | OUT-6 SHOULD | Colour only on a terminal; `NO_COLOR` respected |
-| OUT-7 MUST | Exit codes: 0 ok, 1 error, 2 usage error, 3 refused for safety |
+| OUT-7 MUST | Exit codes: 0 ok, 1 error (also when the walk of a report failed, even though `--json` still prints the document; Docker errors are advisory and listed in `errors`/`warnings`), 2 usage error, 3 refused for safety. Report paths are resolved to their real folder first (`/var/`, `.`, symlinked roots) |
 
 ## 7. Non-functional requirements
 
