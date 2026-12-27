@@ -14,11 +14,14 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::OnceLock;
 
 pub const DEFAULT_CONFIG: &str = crate::config::DEFAULT_FILE;
+
+/// Allowed range for `DUX_NOTIFY_TIMEOUT`, seconds per channel.
+pub const MIN_TIMEOUT: u64 = 1;
+pub const MAX_TIMEOUT: u64 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -237,7 +240,12 @@ impl NotifyConfig {
         if let Some(p) = get("DUX_WALL_BIN") {
             c.wall_bin = PathBuf::from(p);
         }
-        if let Some(t) = get("DUX_NOTIFY_TIMEOUT").and_then(|v| v.parse().ok()) {
+        // 1-120 s; anything else (0 would mean "no limit" to curl) keeps the
+        // default here and is refused by the sentinel's config check.
+        if let Some(t) = get("DUX_NOTIFY_TIMEOUT")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|t| (MIN_TIMEOUT..=MAX_TIMEOUT).contains(t))
+        {
             c.timeout_secs = t;
         }
         c.raw = raw;
@@ -462,7 +470,9 @@ pub fn email_message(c: &NotifyConfig, a: &Alert, now: i64) -> String {
     m
 }
 
-pub fn email_curl_config(c: &NotifyConfig, message_path: &Path) -> String {
+/// curl config for email. The message itself comes on curl's stdin
+/// (`upload-file = "-"`): no file is written anywhere.
+pub fn email_curl_config(c: &NotifyConfig) -> String {
     let mut cfg = String::new();
     cfg.push_str(&format!(
         "url = {}\n",
@@ -486,10 +496,7 @@ pub fn email_curl_config(c: &NotifyConfig, message_path: &Path) -> String {
         // Plain smtp:// upgrades with STARTTLS and refuses to send in clear text.
         cfg.push_str("ssl-reqd\n");
     }
-    cfg.push_str(&format!(
-        "upload-file = {}\n",
-        curl_quote(&message_path.to_string_lossy())
-    ));
+    cfg.push_str("upload-file = \"-\"\n");
     cfg
 }
 
@@ -509,128 +516,168 @@ pub fn wall_text(a: &Alert) -> String {
     s
 }
 
-fn run_curl(c: &NotifyConfig, config_text: &str) -> Result<()> {
+/// The longest a channel may take, curl's own `--max-time` plus a margin
+/// for start-up; the child is killed after it.
+fn channel_deadline(c: &NotifyConfig) -> std::time::Duration {
+    std::time::Duration::from_secs(c.timeout_secs.clamp(MIN_TIMEOUT, MAX_TIMEOUT) + 5)
+}
+
+fn curl_command(c: &NotifyConfig) -> Result<std::process::Command> {
     let bin = crate::util::trusted_bin(&c.curl_bin)
         .with_context(|| format!("{} is not a trusted executable", c.curl_bin.display()))?;
-    let mut child = crate::util::command(&bin.to_string_lossy())
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--max-time",
-            &c.timeout_secs.to_string(),
-            "--connect-timeout",
-            "5",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting {}", c.curl_bin.display()))?;
-    child
-        .stdin
-        .take()
-        .context("curl stdin")?
-        .write_all(config_text.as_bytes())?;
-    let out = child.wait_with_output()?;
+    let mut cmd = crate::util::command(&bin.to_string_lossy());
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--max-time",
+        &c.timeout_secs.clamp(MIN_TIMEOUT, MAX_TIMEOUT).to_string(),
+        "--connect-timeout",
+        "5",
+    ]);
+    Ok(cmd)
+}
+
+fn checked(what: &str, out: crate::util::CappedOutput, limit: std::time::Duration) -> Result<()> {
+    if out.timed_out {
+        anyhow::bail!("{what} did not finish within {}s", limit.as_secs());
+    }
     if out.status.success() {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        anyhow::bail!("curl failed ({}): {}", out.status, err)
+        anyhow::bail!("{what} failed ({}): {}", out.status, err)
     }
+}
+
+/// curl with its config (URLs, tokens) on stdin.
+fn run_curl(c: &NotifyConfig, config_text: &str) -> Result<()> {
+    use crate::util::CommandExt;
+    let mut cmd = curl_command(c)?;
+    cmd.args(["--config", "-"]);
+    let limit = channel_deadline(c);
+    let out = cmd
+        .capped_output_with_input(limit, 64 << 10, config_text.as_bytes().to_vec())
+        .with_context(|| format!("starting {}", c.curl_bin.display()))?;
+    checked("curl", out, limit)
 }
 
 fn run_wall(c: &NotifyConfig, text: &str) -> Result<()> {
+    use crate::util::CommandExt;
     let bin = crate::util::trusted_bin(&c.wall_bin)
         .with_context(|| format!("{} is not a trusted executable", c.wall_bin.display()))?;
-    let mut child = crate::util::command(&bin.to_string_lossy())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+    let limit = channel_deadline(c);
+    let out = crate::util::command(&bin.to_string_lossy())
+        .capped_output_with_input(limit, 64 << 10, text.as_bytes().to_vec())
         .with_context(|| format!("starting {}", c.wall_bin.display()))?;
-    child
-        .stdin
-        .take()
-        .context("wall stdin")?
-        .write_all(text.as_bytes())?;
-    let out = child.wait_with_output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "wall failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )
-    }
+    checked("wall", out, limit)
 }
 
-/// A private directory for transient notification files.
-fn private_dir() -> PathBuf {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        return PathBuf::from("/run/dux");
-    }
-    if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(x).join("dux");
-    }
-    if let Some(h) = std::env::var_os("HOME") {
-        return PathBuf::from(h).join(".cache/dux");
-    }
-    std::env::temp_dir().join("dux")
-}
+/// The largest curl config passed through a pipe: it is written before curl
+/// starts, so it must fit in the pipe buffer (64 KiB on Linux).
+const MAX_PIPED_CONFIG: usize = 60 << 10;
 
+/// Email without any file: the curl config (server, password) goes through
+/// an inherited pipe read as `/dev/fd/3`, the message through stdin. The
+/// service needs no writable folder for it (ProtectSystem=strict).
 fn send_email(c: &NotifyConfig, a: &Alert, now: i64) -> Result<()> {
-    // The message itself is not secret; write it to a private directory so
-    // an attacker-influenced TMPDIR cannot expose it. create_new (O_EXCL)
-    // never follows a planted symlink.
-    let dir = private_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    use crate::util::CommandExt;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let config = email_curl_config(c);
+    anyhow::ensure!(
+        config.len() <= MAX_PIPED_CONFIG,
+        "the email settings are too long ({} bytes)",
+        config.len()
+    );
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: fds is a valid two-int array for pipe2.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("creating a pipe for curl");
     }
-    let (path, mut f) = {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut attempt = 0;
-        loop {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let path = dir.join(format!(
-                "dux-mail-{}-{now}-{nanos}-{attempt}.eml",
-                std::process::id()
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(f) => break (path, f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => {
-                    attempt += 1;
+    // SAFETY: pipe2 returned two new descriptors owned by nobody else.
+    let (read_end, write_end) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    {
+        let mut w = std::fs::File::from(write_end);
+        w.write_all(config.as_bytes())
+            .context("passing the email settings to curl")?;
+        // Dropped here: curl sees the end of its config.
+    }
+    let r = read_end.as_raw_fd();
+    let mut cmd = curl_command(c)?;
+    cmd.args(["--config", "/dev/fd/3"]);
+    // SAFETY: dup2/fcntl are async-signal-safe and touch only descriptors.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+            if r == 3 {
+                // dup2 onto itself keeps close-on-exec: clear it instead.
+                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            } else if libc::dup2(r, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
             }
-        }
-    };
-    f.write_all(email_message(c, a, now).as_bytes())?;
-    drop(f);
-    let result = run_curl(c, &email_curl_config(c, &path));
-    let _ = std::fs::remove_file(&path);
-    result
+            Ok(())
+        });
+    }
+    let limit = channel_deadline(c);
+    let out = cmd
+        .capped_output_with_input(limit, 64 << 10, email_message(c, a, now).into_bytes())
+        .with_context(|| format!("starting {}", c.curl_bin.display()));
+    drop(read_end);
+    checked("curl", out?, limit)
 }
 
-/// Send one alert to every configured channel the severity qualifies for.
-/// `allow_wall` lets the caller rate-limit wall separately.
-pub fn send(c: &NotifyConfig, a: &Alert, allow_wall: bool, now: i64) -> SendReport {
-    let mut r = SendReport::default();
+/// Delivery channels besides the log, in the order they are tried.
+/// Local ones first, so a slow network endpoint cannot delay them.
+pub const CHANNELS: [&str; 5] = ["wall", "ntfy", "slack", "webhook", "email"];
 
-    // The system log always gets it (journald under systemd).
+/// Whether `channel` is configured and this alert qualifies for it.
+fn wants(c: &NotifyConfig, a: &Alert, allow_wall: bool, channel: &str) -> bool {
+    let push = a.severity >= c.min_push || a.severity == Severity::Recovered;
+    match channel {
+        "wall" => c.wall && allow_wall && a.severity == Severity::Critical,
+        "ntfy" => c.ntfy_url.is_some() && push,
+        "slack" => c.slack_webhook.is_some() && push,
+        "webhook" => c.webhook_url.is_some() && push,
+        "email" => {
+            c.email_enabled() && (a.severity >= c.min_email || a.severity == Severity::Recovered)
+        }
+        _ => false,
+    }
+}
+
+/// Deliver to one channel.
+fn deliver(c: &NotifyConfig, a: &Alert, now: i64, channel: &str) -> Result<()> {
+    match channel {
+        "wall" => run_wall(c, &wall_text(a)),
+        "ntfy" => run_curl(
+            c,
+            &ntfy_curl_config(c, c.ntfy_url.as_deref().unwrap_or(""), a),
+        ),
+        "slack" => run_curl(
+            c,
+            &json_post_config(
+                c.slack_webhook.as_deref().unwrap_or(""),
+                &slack_payload(a),
+                None,
+            ),
+        ),
+        "webhook" => run_curl(
+            c,
+            &json_post_config(
+                c.webhook_url.as_deref().unwrap_or(""),
+                &webhook_payload(a, now),
+                c.webhook_token.as_deref(),
+            ),
+        ),
+        "email" => send_email(c, a, now),
+        other => anyhow::bail!("unknown channel {other}"),
+    }
+}
+
+/// The system log always gets it (journald under systemd).
+fn log_alert(a: &Alert) {
     match a.severity {
         Severity::Critical => {
             tracing::error!(key = %a.key, "{}", plain_text(a).replace('\n', " | "))
@@ -638,97 +685,122 @@ pub fn send(c: &NotifyConfig, a: &Alert, allow_wall: bool, now: i64) -> SendRepo
         Severity::Warning => tracing::warn!(key = %a.key, "{}", plain_text(a).replace('\n', " | ")),
         _ => tracing::info!(key = %a.key, "{}", plain_text(a).replace('\n', " | ")),
     }
-    r.sent.push("log");
+}
 
-    let push = a.severity >= c.min_push || a.severity == Severity::Recovered;
-    let mut attempt = |name: &'static str, enabled: bool, f: &mut dyn FnMut() -> Result<()>| {
-        if !enabled {
-            return;
+/// Send one alert to every configured channel the severity qualifies for,
+/// one after the other, each bounded by the timeout.
+/// `allow_wall` lets the caller rate-limit wall separately.
+pub fn send(c: &NotifyConfig, a: &Alert, allow_wall: bool, now: i64) -> SendReport {
+    let mut r = SendReport::default();
+    log_alert(a);
+    r.sent.push("log");
+    for name in CHANNELS {
+        if !wants(c, a, allow_wall, name) {
+            continue;
         }
         if c.dry_run {
             r.skipped.push(name);
-            return;
+            continue;
         }
-        match f() {
+        match deliver(c, a, now, name) {
             Ok(()) => r.sent.push(name),
             Err(e) => {
                 tracing::warn!(channel = name, "alert delivery failed: {e:#}");
                 r.failed.push((name, format!("{e:#}")));
             }
         }
-    };
-
-    // Local channels first, so a slow network endpoint can't delay them.
-    attempt(
-        "wall",
-        c.wall && allow_wall && a.severity == Severity::Critical,
-        &mut || run_wall(c, &wall_text(a)),
-    );
-    if let Some(url) = c.ntfy_url.clone() {
-        attempt("ntfy", push, &mut || {
-            run_curl(c, &ntfy_curl_config(c, &url, a))
-        });
     }
-    if let Some(url) = c.slack_webhook.clone() {
-        attempt("slack", push, &mut || {
-            run_curl(c, &json_post_config(&url, &slack_payload(a), None))
-        });
-    }
-    if let Some(url) = c.webhook_url.clone() {
-        let token = c.webhook_token.clone();
-        attempt("webhook", push, &mut || {
-            run_curl(
-                c,
-                &json_post_config(&url, &webhook_payload(a, now), token.as_deref()),
-            )
-        });
-    }
-    let email =
-        c.email_enabled() && (a.severity >= c.min_email || a.severity == Severity::Recovered);
-    attempt("email", email, &mut || send_email(c, a, now));
     r
 }
 
 struct Delivery {
-    c: NotifyConfig,
-    a: Alert,
-    allow_wall: bool,
+    c: std::sync::Arc<NotifyConfig>,
+    a: std::sync::Arc<Alert>,
     now: i64,
 }
 
-/// One long-lived delivery worker instead of a thread per alert, so a burst
-/// cannot exhaust the process's threads.
-fn delivery_queue() -> &'static SyncSender<Delivery> {
-    static TX: OnceLock<SyncSender<Delivery>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = sync_channel::<Delivery>(256);
-        let _ = std::thread::Builder::new()
-            .name("dux-notify".into())
-            .spawn(move || {
-                while let Ok(d) = rx.recv() {
-                    let _ = send(&d.c, &d.a, d.allow_wall, d.now);
-                }
-            });
-        tx
-    })
+/// Alerts waiting per channel; beyond this a channel that hangs drops new
+/// ones (logged) rather than grow memory.
+const CHANNEL_QUEUE: usize = 64;
+
+type Queues = std::sync::Mutex<HashMap<&'static str, SyncSender<Delivery>>>;
+
+/// One long-lived worker per channel (spec MON-9): a channel that hangs
+/// delays only itself, and a burst cannot exhaust the process's threads.
+fn queues() -> &'static Queues {
+    static QUEUES: OnceLock<Queues> = OnceLock::new();
+    QUEUES.get_or_init(Default::default)
 }
 
-/// Send without blocking the caller; delivery can take up to the timeout per channel.
-pub fn send_async(c: &NotifyConfig, a: Alert, allow_wall: bool, now: i64) {
-    let d = Delivery {
-        c: c.clone(),
-        a,
-        allow_wall,
-        now,
-    };
-    match delivery_queue().try_send(d) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            tracing::warn!("notification queue is full; dropping an alert");
+fn channel_queue(name: &'static str) -> Option<SyncSender<Delivery>> {
+    let mut q = queues()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(tx) = q.get(name) {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = sync_channel::<Delivery>(CHANNEL_QUEUE);
+    let started = crate::util::spawn_named(&format!("dux-notify-{name}"), move || {
+        while let Ok(d) = rx.recv() {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                deliver(&d.c, &d.a, d.now, name)
+            }));
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(channel = name, "alert delivery failed: {e:#}"),
+                Err(p) => tracing::error!(
+                    channel = name,
+                    "alert delivery panicked: {}",
+                    crate::util::panic_text(&*p)
+                ),
+            }
         }
-        Err(TrySendError::Disconnected(d)) => {
-            // Worker could not start: deliver inline rather than lose it.
-            let _ = send(&d.c, &d.a, d.allow_wall, d.now);
+    });
+    if let Err(e) = started {
+        tracing::warn!(channel = name, "cannot start a delivery thread: {e}");
+        return None;
+    }
+    q.insert(name, tx.clone());
+    Some(tx)
+}
+
+/// Send without blocking the caller. Each channel has its own worker, so
+/// one slow or hanging channel never delays the others.
+pub fn send_async(c: &NotifyConfig, a: Alert, allow_wall: bool, now: i64) {
+    log_alert(&a);
+    let (c, a) = (std::sync::Arc::new(c.clone()), std::sync::Arc::new(a));
+    for name in CHANNELS {
+        if !wants(&c, &a, allow_wall, name) {
+            continue;
+        }
+        let d = Delivery {
+            c: c.clone(),
+            a: a.clone(),
+            now,
+        };
+        let inline = match channel_queue(name) {
+            Some(tx) => match tx.try_send(d) {
+                Ok(()) => false,
+                Err(TrySendError::Full(_)) => {
+                    tracing::warn!(channel = name, "delivery queue is full; dropping an alert");
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    // The worker is gone: start a new one next time.
+                    queues()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(name);
+                    true
+                }
+            },
+            None => true,
+        };
+        if inline {
+            // No worker: deliver here rather than lose it.
+            if let Err(e) = deliver(&c, &a, now, name) {
+                tracing::warn!(channel = name, "alert delivery failed: {e:#}");
+            }
         }
     }
 }
@@ -824,7 +896,8 @@ mod tests {
         assert!(m.starts_with("From: dux@example.com\r\nTo: ops@example.com, me@example.com\r\n"));
         assert!(m.contains("Subject: [dux CRITICAL] / is 96% full on vps1\r\n"));
         assert!(m.contains("\r\n\r\n[CRITICAL] / is 96% full\r\n"));
-        let cfg = email_curl_config(&c, Path::new("/tmp/m.eml"));
+        let cfg = email_curl_config(&c);
+        assert!(cfg.contains("upload-file = \"-\"\n"));
         assert!(cfg.contains("mail-rcpt = \"ops@example.com\"\nmail-rcpt = \"me@example.com\"\n"));
         assert!(cfg.contains(r#"user = "dux:p\"w""#));
         assert!(cfg.contains("ssl-reqd\n"));
@@ -908,5 +981,132 @@ mod tests {
         );
         assert!(calls.contains("dux CRITICAL on vps1: / is 96% full"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn fake_bin(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn email_goes_through_pipes_without_any_file() {
+        let dir = std::env::temp_dir().join(format!("dux-notify-mail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("mail.log");
+        let curl = fake_bin(
+            &dir,
+            "curl",
+            &format!(
+                "{{ echo \"ARGS $*\"; echo '--- config'; cat /dev/fd/3; echo '--- message'; cat; }} > {}",
+                log.display()
+            ),
+        );
+        let c = NotifyConfig {
+            curl_bin: curl,
+            smtp_url: Some("smtps://mail.example.com:465".into()),
+            smtp_user: Some("dux".into()),
+            smtp_pass: Some("hunter2".into()),
+            mail_from: Some("dux@example.com".into()),
+            mail_to: vec!["ops@example.com".into()],
+            ..NotifyConfig::default()
+        };
+        let r = send(&c, &alert(Severity::Critical), false, 0);
+        assert_eq!(r.sent, vec!["log", "email"], "{:?}", r.failed);
+        let got = std::fs::read_to_string(&log).unwrap();
+        let args = got.lines().next().unwrap();
+        assert!(
+            args.contains("--config /dev/fd/3") && !args.contains("hunter2"),
+            "{args}"
+        );
+        assert!(got.contains(r#"user = "dux:hunter2""#), "{got}");
+        assert!(got.contains("upload-file = \"-\""));
+        assert!(got.contains("Subject: [dux CRITICAL] / is 96% full on vps1"));
+        // Nothing left behind anywhere.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // A failing curl is reported with its error.
+        let c = NotifyConfig {
+            curl_bin: fake_bin(&dir, "badcurl", "echo 'no route' >&2; exit 7"),
+            ..c
+        };
+        let r = send(&c, &alert(Severity::Critical), false, 0);
+        assert!(r.failed[0].1.contains("no route"), "{:?}", r.failed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_timeout_is_validated() {
+        let m = |v: &str| {
+            let mut raw = HashMap::new();
+            raw.insert("DUX_NOTIFY_TIMEOUT".to_string(), v.to_string());
+            NotifyConfig::from_map(raw).timeout_secs
+        };
+        assert_eq!(m("30"), 30);
+        assert_eq!(m("0"), 10, "0 never means no limit");
+        assert_eq!(m("600"), 10);
+        assert_eq!(m("-1"), 10);
+        let c = NotifyConfig {
+            timeout_secs: 0,
+            ..NotifyConfig::default()
+        };
+        assert_eq!(channel_deadline(&c), std::time::Duration::from_secs(6));
+    }
+
+    #[test]
+    fn a_hanging_channel_does_not_delay_the_others() {
+        let dir = std::env::temp_dir().join(format!("dux-notify-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls.log");
+        let c = NotifyConfig {
+            // wall hangs (until its 6 s deadline); ntfy answers at once.
+            wall_bin: fake_bin(&dir, "wall", "sleep 30"),
+            curl_bin: fake_bin(
+                &dir,
+                "curl",
+                &format!("cat > /dev/null; echo ntfy >> {}", log.display()),
+            ),
+            wall: true,
+            ntfy_url: Some("https://ntfy.sh/t".into()),
+            timeout_secs: 1,
+            ..NotifyConfig::default()
+        };
+        let start = std::time::Instant::now();
+        send_async(&c, alert(Severity::Critical), true, 0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "never blocks"
+        );
+        let mut done = false;
+        for _ in 0..200 {
+            if std::fs::read_to_string(&log).is_ok_and(|t| t.contains("ntfy")) {
+                done = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done, "ntfy delivered while wall still hangs");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_channel_is_gated_by_its_settings() {
+        let mut c = NotifyConfig {
+            slack_webhook: Some("https://hooks.slack.com/x".into()),
+            webhook_url: Some("https://example.com/hook".into()),
+            ..NotifyConfig::default()
+        };
+        let a = alert(Severity::Info);
+        assert!(!wants(&c, &a, true, "slack"), "below min_push");
+        assert!(wants(&c, &alert(Severity::Recovered), true, "webhook"));
+        assert!(!wants(&c, &alert(Severity::Critical), true, "email"));
+        assert!(!wants(&c, &a, true, "nope"));
+        c.curl_bin = PathBuf::from("/definitely/not/curl");
+        assert!(deliver(&c, &a, 0, "slack").is_err());
+        assert!(deliver(&c, &a, 0, "nope").is_err());
     }
 }
