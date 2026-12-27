@@ -12,23 +12,85 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Parse Docker's decimal SI sizes: "31MB", "12.92kB", "1.2GB", "0B", "N/A".
-pub fn parse_si(s: &str) -> u64 {
+/// Parse a size as Docker and Podman print it: decimal SI ("31MB",
+/// "12.92kB", "1.2GB", "3TB", "1PB") or binary ("512KiB", "1.5GiB"). "0B",
+/// "N/A" and "" are 0. None for anything else (an unknown unit or not a
+/// number), so a caller can warn instead of silently counting 0.
+pub fn parse_si(s: &str) -> Option<u64> {
     let s = s.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("N/A") {
+        return Some(0);
+    }
     let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
-    let Ok(n) = num.trim().parse::<f64>() else {
-        return 0;
-    };
+    let n = num
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.0)?;
     let mult = match unit.trim() {
         "B" | "" => 1.0,
-        "kB" | "KB" => 1e3,
-        "MB" => 1e6,
-        "GB" => 1e9,
-        "TB" => 1e12,
-        _ => return 0,
+        "kB" | "KB" | "k" | "K" => 1e3,
+        "MB" | "M" => 1e6,
+        "GB" | "G" => 1e9,
+        "TB" | "T" => 1e12,
+        "PB" | "P" => 1e15,
+        "EB" => 1e18,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024f64.powi(4),
+        "PiB" => 1024f64.powi(5),
+        "EiB" => 1024f64.powi(6),
+        _ => return None,
     };
-    (n * mult) as u64
+    Some((n * mult) as u64)
+}
+
+/// Docker's "how long ago" text (go-units HumanDuration, with or without
+/// " ago"): at least how many seconds it means. None when not understood.
+/// "About an hour" -> 3600, "9 days" -> 9 days, "3 weeks" -> 21 days.
+pub fn parse_since(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let s = s.strip_suffix(" ago").unwrap_or(s).trim();
+    match s {
+        "Less than a second" => return Some(0),
+        "About a minute" => return Some(60),
+        "About an hour" => return Some(3600),
+        _ => {}
+    }
+    let (n, unit) = s.split_once(' ')?;
+    let n: i64 = n.parse().ok()?;
+    let unit_secs = match unit.trim_end_matches('s') {
+        "second" => 1,
+        "minute" => 60,
+        "hour" => 3600,
+        "day" => 86_400,
+        "week" => 7 * 86_400,
+        "month" => 30 * 86_400,
+        "year" => 365 * 86_400,
+        _ => return None,
+    };
+    n.checked_mul(unit_secs)
+}
+
+/// Seconds in the 7 days `--filter until=168h` keeps.
+const WEEK: i64 = 7 * 86_400;
+
+/// How long `docker` and `podman` queries may take (DUX_DOCKER_TIMEOUT,
+/// seconds; default 60). `system df -v` sizes every layer and volume and
+/// can be slow on a big host.
+pub fn command_timeout() -> std::time::Duration {
+    timeout_from(std::env::var("DUX_DOCKER_TIMEOUT").ok().as_deref())
+}
+
+fn timeout_from(v: Option<&str>) -> std::time::Duration {
+    let secs = v
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(60)
+        .min(3600);
+    std::time::Duration::from_secs(secs)
 }
 
 /// Docker prints labels as `k=v,k=v`, but a value can itself contain
@@ -168,8 +230,14 @@ pub struct Report {
     pub volumes: Vec<Volume>,
     pub build_cache: u64,
     pub build_cache_reclaimable: u64,
+    /// The part of the reclaimable build cache last used 7+ days ago: what
+    /// `builder prune --filter until=168h` removes.
+    pub build_cache_old: u64,
     /// (path, bytes) of folders under Docker's and containerd's data roots.
     pub on_disk: Vec<(String, u64)>,
+    /// Problems that did not stop the report (sizes in an unknown unit,
+    /// Docker failing on a host where Podman answered).
+    pub warnings: Vec<String>,
 }
 
 impl Report {
@@ -342,7 +410,7 @@ impl Report {
         let mut m: BTreeMap<String, [u64; 4]> = BTreeMap::new();
         // An image's unique size counts once per project, however many
         // containers (replicas) run from it.
-        let mut counted: std::collections::HashSet<(String, String)> = Default::default();
+        let mut counted: std::collections::HashSet<(String, usize)> = Default::default();
         for c in &self.containers {
             let p = c
                 .project
@@ -351,13 +419,10 @@ impl Report {
             let e = m.entry(p.clone()).or_default();
             e[1] += c.writable;
             e[2] += c.log_bytes;
-            let img = self
-                .images
-                .iter()
-                .find(|i| i.name == c.image || i.name == format!("{}:latest", c.image));
-            if let Some(img) = img {
-                if counted.insert((p, img.name.clone())) {
-                    e[0] += img.unique;
+            // The same image match as everywhere else (IDs, :latest, runtime).
+            if let Some(ii) = self.image_of(c) {
+                if counted.insert((p, ii)) {
+                    e[0] += self.images[ii].unique;
                 }
             }
         }
@@ -376,6 +441,15 @@ impl Report {
 pub fn parse_df(text: &str) -> Result<Report> {
     let v: Value = serde_json::from_str(text.trim()).context("parsing docker system df output")?;
     let s = |x: &Value, k: &str| x[k].as_str().unwrap_or("").to_string();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut size = |what: &str, text: &str| -> u64 {
+        parse_si(text).unwrap_or_else(|| {
+            warnings.push(format!(
+                "docker: size {text:?} of {what} not understood; counted as 0"
+            ));
+            0
+        })
+    };
     let mut r = Report::default();
     for i in v["Images"].as_array().into_iter().flatten() {
         let repo = s(i, "Repository");
@@ -397,9 +471,9 @@ pub fn parse_df(text: &str) -> Result<Report> {
                 format!("{repo}:{tag}")
             },
             id: s(i, "ID"),
-            size: parse_si(&s(i, "Size")),
-            unique: parse_si(&s(i, "UniqueSize")),
-            shared: parse_si(&s(i, "SharedSize")),
+            size: size("image", &s(i, "Size")),
+            unique: size("image", &s(i, "UniqueSize")),
+            shared: size("image", &s(i, "SharedSize")),
             containers: s(i, "Containers").parse().unwrap_or(0),
             created: s(i, "CreatedSince"),
         });
@@ -414,7 +488,10 @@ pub fn parse_df(text: &str) -> Result<Report> {
             image: s(c, "Image"),
             state: s(c, "State"),
             status: s(c, "Status"),
-            writable: parse_si(s(c, "Size").split_whitespace().next().unwrap_or("0B")),
+            writable: size(
+                "container",
+                s(c, "Size").split_whitespace().next().unwrap_or("0B"),
+            ),
             project: lab("com.docker.compose.project"),
             service: lab("com.docker.compose.service"),
             working_dir: lab("com.docker.compose.project.working_dir"),
@@ -437,7 +514,7 @@ pub fn parse_df(text: &str) -> Result<Report> {
             created: 0,
             runtime: "docker",
             name: s(vol, "Name"),
-            size: parse_si(&s(vol, "Size")),
+            size: size("volume", &s(vol, "Size")),
             links: s(vol, "Links").parse().unwrap_or(0),
             project: label(&labels, "com.docker.compose.project"),
             compose_name: label(&labels, "com.docker.compose.volume"),
@@ -446,19 +523,29 @@ pub fn parse_df(text: &str) -> Result<Report> {
         });
     }
     for b in v["BuildCache"].as_array().into_iter().flatten() {
-        let size = parse_si(&s(b, "Size"));
-        r.build_cache += size;
+        let bytes = size("build cache", &s(b, "Size"));
+        r.build_cache += bytes;
         if s(b, "InUse") != "true" && b["InUse"].as_bool() != Some(true) {
-            r.build_cache_reclaimable += size;
+            r.build_cache_reclaimable += bytes;
+            // `until=168h` keeps what was used (or, never used, created)
+            // in the last 7 days. "7 days" can be a little under 168 h, so
+            // only 8+ days (or weeks, months, years) count as old.
+            let since = Some(s(b, "LastUsedSince"))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| s(b, "CreatedSince"));
+            if parse_since(&since).is_some_and(|t| t >= WEEK + 86_400) {
+                r.build_cache_old += bytes;
+            }
         }
     }
+    r.warnings = warnings;
     Ok(r)
 }
 
 fn docker(args: &[&str]) -> Result<String> {
     let out = crate::util::command("docker")
         .args(args)
-        .capped_output(std::time::Duration::from_secs(60), 32 << 20)
+        .capped_output(command_timeout(), 32 << 20)
         .context("running docker (is it installed?)")?;
     anyhow::ensure!(
         out.status.success(),
@@ -467,6 +554,97 @@ fn docker(args: &[&str]) -> Result<String> {
         String::from_utf8_lossy(&out.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `docker <args...> <names...>` for many names, in batches (a host can
+/// have thousands of images), keeping whatever each batch printed even
+/// when it fails: `inspect` exits 1 when one object vanished meanwhile but
+/// still prints the others.
+fn docker_batched(args: &[&str], names: &[String]) -> String {
+    let mut out = String::new();
+    for chunk in names.chunks(INSPECT_BATCH) {
+        let mut a: Vec<&str> = args.to_vec();
+        a.extend(chunk.iter().map(String::as_str));
+        if let Ok(o) = crate::util::command("docker")
+            .args(&a)
+            .capped_output(command_timeout(), 32 << 20)
+        {
+            out.push_str(&String::from_utf8_lossy(&o.stdout));
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Objects per `docker ... inspect` call.
+const INSPECT_BATCH: usize = 100;
+
+/// Apply `image inspect --format '{{.Id}}\t{{.Metadata.LastTagTime}}\t{{.Created}}'`
+/// output: when each image arrived on this host (what `prune --filter
+/// until=` judges by). Lines that do not parse are skipped.
+pub(crate) fn apply_image_times(r: &mut Report, text: &str) {
+    for l in text.lines() {
+        let mut f = l.split('\t');
+        let (Some(id), Some(last), Some(created)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let id = id.trim_start_matches("sha256:");
+        if id.is_empty() {
+            continue;
+        }
+        // The tag time is zero ("0001-01-01T00:00:00Z") when the
+        // image was never tagged here; fall back to the build date.
+        let when = parse_docker_time(last)
+            .filter(|t| *t > 0)
+            .or_else(|| parse_docker_time(created))
+            .unwrap_or(0);
+        for i in r.images.iter_mut().filter(|i| {
+            let x = i.id.trim_start_matches("sha256:");
+            !x.is_empty() && (id.starts_with(x) || x.starts_with(id))
+        }) {
+            i.arrived = when;
+        }
+    }
+}
+
+/// Apply `volume inspect --format '{{.Name}} {{.CreatedAt}}'` output.
+pub(crate) fn apply_volume_times(r: &mut Report, text: &str) {
+    for l in text.lines() {
+        if let Some((n, c)) = l.split_once(' ') {
+            if let Some(v) = r.volumes.iter_mut().find(|v| v.name == n) {
+                v.created = crate::util::parse_rfc3339(c.trim())
+                    .or_else(|| parse_docker_time(c))
+                    .unwrap_or(0);
+            }
+        }
+    }
+}
+
+/// A container's log file and its size on disk: the json-file driver's
+/// `<id>-json.log`, else the local driver's `local-logs/container.log`.
+pub(crate) fn container_log(root_dir: &str, id: &str) -> Option<(String, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let dir = format!("{}/containers/{id}", root_dir.trim_end_matches('/'));
+    [
+        format!("{dir}/{id}-json.log"),
+        format!("{dir}/local-logs/container.log"),
+    ]
+    .into_iter()
+    .find_map(|p| {
+        let m = std::fs::symlink_metadata(&p).ok().filter(|m| m.is_file())?;
+        Some((p, m.blocks() * 512))
+    })
+}
+
+/// Can dux trim this log by keeping its tail? Plain-text logs (json-file,
+/// Podman's k8s-file) yes; the local driver's framed binary file no.
+pub fn log_is_text(path: &str) -> bool {
+    !path.is_empty() && !path.contains("/local-logs/")
 }
 
 /// What takes the space inside a folder (a container's writable layer or a
@@ -684,7 +862,7 @@ pub fn parse_podman(ps: &str, images: &str, volumes: &str) -> Result<Report> {
 fn podman(args: &[&str]) -> Result<String> {
     let out = crate::util::command("podman")
         .args(args)
-        .capped_output(std::time::Duration::from_secs(60), 32 << 20)
+        .capped_output(command_timeout(), 32 << 20)
         .context("running podman")?;
     anyhow::ensure!(
         out.status.success(),
@@ -745,10 +923,20 @@ fn parse_docker_time(s: &str) -> Option<i64> {
 pub fn collect() -> Result<Report> {
     let docker_report =
         docker(&["system", "df", "-v", "--format", "{{json .}}"]).and_then(|t| parse_df(&t));
+    let podman_installed = has("podman");
+    let mut docker_error = None;
     let mut r = match docker_report {
         Ok(r) => r,
-        Err(e) if !has("podman") => return Err(e),
-        Err(_) => Report::default(),
+        Err(e) if !podman_installed => return Err(e),
+        Err(e) => {
+            // Podman may still answer; keep Docker's error, do not hide it.
+            let mut r = Report::default();
+            if has("docker") {
+                r.warnings.push(format!("docker: {e:#}"));
+            }
+            docker_error = Some(e);
+            r
+        }
     };
     for c in &mut r.containers {
         c.runtime = "docker";
@@ -782,59 +970,32 @@ pub fn collect() -> Result<Report> {
             .filter(|i| !i.id.is_empty())
             .map(|i| i.id.clone())
             .collect();
-        let mut a = vec![
-            "image".to_string(),
-            "inspect".into(),
-            "--format".into(),
-            "{{.Id}}\t{{.Metadata.LastTagTime}}\t{{.Created}}".into(),
-        ];
-        a.extend(ids);
-        let args: Vec<&str> = a.iter().map(String::as_str).collect();
-        if let Ok(t) = docker(&args) {
-            for l in t.lines() {
-                let mut f = l.split('\t');
-                let (Some(id), Some(last), Some(created)) = (f.next(), f.next(), f.next()) else {
-                    continue;
-                };
-                let id = id.trim_start_matches("sha256:");
-                // The tag time is zero ("0001-01-01T00:00:00Z") when the
-                // image was never tagged here; fall back to the build date.
-                let when = parse_docker_time(last)
-                    .filter(|t| *t > 0)
-                    .or_else(|| parse_docker_time(created))
-                    .unwrap_or(0);
-                for i in r.images.iter_mut().filter(|i| {
-                    let x = i.id.trim_start_matches("sha256:");
-                    !x.is_empty() && (id.starts_with(x) || x.starts_with(id))
-                }) {
-                    i.arrived = when;
-                }
-            }
-        }
+        let t = docker_batched(
+            &[
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}\t{{.Metadata.LastTagTime}}\t{{.Created}}",
+            ],
+            &ids,
+        );
+        apply_image_times(&mut r, &t);
     }
     // Volume ages, for "unused for 30+ days" (spec A6.24).
     if !r.volumes.is_empty() {
-        let mut a = vec!["volume", "inspect", "--format", "{{.Name}} {{.CreatedAt}}"];
         let names: Vec<String> = r.volumes.iter().map(|v| v.name.clone()).collect();
-        a.extend(names.iter().map(String::as_str));
-        if let Ok(t) = docker(&a) {
-            for l in t.lines() {
-                if let Some((n, c)) = l.split_once(' ') {
-                    if let Some(v) = r.volumes.iter_mut().find(|v| v.name == n) {
-                        v.created = crate::util::parse_rfc3339(c).unwrap_or(0);
-                    }
-                }
-            }
-        }
+        let t = docker_batched(
+            &["volume", "inspect", "--format", "{{.Name}} {{.CreatedAt}}"],
+            &names,
+        );
+        apply_volume_times(&mut r, &t);
     }
     r.root_dir = docker(&["info", "--format", "{{.DockerRootDir}}"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "/var/lib/docker".into());
     for c in &mut r.containers {
-        let p = format!("{}/containers/{}/{}-json.log", r.root_dir, c.id, c.id);
-        if let Ok(m) = std::fs::symlink_metadata(&p) {
-            use std::os::unix::fs::MetadataExt;
-            c.log_bytes = m.blocks() * 512;
+        if let Some((p, bytes)) = container_log(&r.root_dir, &c.id) {
+            c.log_bytes = bytes;
             c.log_path = p;
         }
     }
@@ -851,18 +1012,28 @@ pub fn collect() -> Result<Report> {
             }
         }
     }
-    if has("podman") {
-        if let Ok(p) = collect_podman() {
-            r.containers.extend(p.containers);
-            r.images.extend(p.images);
-            r.volumes.extend(p.volumes);
-            if std::path::Path::new("/var/lib/containers/storage").is_dir() {
-                if let Ok(t) = crate::walker::walk("/var/lib/containers/storage", 4) {
-                    for c in &t.root.children {
-                        r.on_disk.push((
-                            format!("/var/lib/containers/storage/{}", c.name),
-                            c.total_bytes,
-                        ));
+    if podman_installed {
+        match collect_podman() {
+            Err(e) => {
+                // Neither runtime answered: that is an error, Docker's first.
+                if let Some(d) = docker_error.take() {
+                    return Err(d.context(format!("podman: {e:#}")));
+                }
+                r.warnings.push(format!("podman: {e:#}"));
+            }
+            Ok(p) => {
+                r.warnings.extend(p.warnings);
+                r.containers.extend(p.containers);
+                r.images.extend(p.images);
+                r.volumes.extend(p.volumes);
+                if std::path::Path::new("/var/lib/containers/storage").is_dir() {
+                    if let Ok(t) = crate::walker::walk("/var/lib/containers/storage", 4) {
+                        for c in &t.root.children {
+                            r.on_disk.push((
+                                format!("/var/lib/containers/storage/{}", c.name),
+                                c.total_bytes,
+                            ));
+                        }
                     }
                 }
             }
@@ -886,12 +1057,14 @@ pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log:
         program: prog.into(),
         args: args.iter().map(|s| s.to_string()).collect(),
     };
-    if r.build_cache_reclaimable > 0 {
+    // Each item claims only what its command removes: the prune filters
+    // keep anything used or created in the last 7 (or 30) days.
+    if r.build_cache_old > 0 {
         items.push(Item {
             level: 3,
-            what: "Docker build cache older than 7 days".into(),
+            what: "Docker build cache unused for 7+ days".into(),
             action: run(&["builder", "prune", "-f", "--filter", "until=168h"]),
-            frees: r.build_cache_reclaimable,
+            frees: r.build_cache_old,
             provenance: crate::cleanup::Provenance::Unprovenanced,
         });
     }
@@ -911,7 +1084,7 @@ pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log:
         });
     }
     for c in &r.containers {
-        if c.log_bytes >= big_log && !c.log_path.is_empty() {
+        if c.log_bytes >= big_log && log_is_text(&c.log_path) {
             items.push(Item {
                 level: 3,
                 what: format!(
@@ -948,10 +1121,14 @@ pub fn plan(r: &Report, include_images: bool, include_containers: bool, big_log:
         }
     }
     if include_containers {
+        // `container prune` removes stopped containers (not running or
+        // paused ones), and with until=168h only those created 7+ days ago.
+        let now = crate::util::now_secs();
         let stopped: u64 = r
             .containers
             .iter()
-            .filter(|c| c.state != "running")
+            .filter(|c| matches!(c.state.as_str(), "exited" | "created" | "dead"))
+            .filter(|c| parse_docker_time(&c.created).is_some_and(|t| t > 0 && now - t >= WEEK))
             .map(|c| c.writable)
             .sum();
         if stopped > 0 {
@@ -977,11 +1154,11 @@ mod tests {
       {"Containers":"0","CreatedSince":"1 year ago","ID":"sha256:ccc","Repository":"old","SharedSize":"0B","Size":"1.2GB","Tag":"latest","UniqueSize":"1.2GB"}],
      "Containers":[
       {"ID":"c1","Image":"app:v1","Labels":"com.docker.compose.project=shop,x=y","Names":"shop-web-1","Size":"4.57MB (virtual 35MB)","State":"running","Status":"Up 2 days"},
-      {"ID":"c2","Image":"old:latest","Labels":"","Names":"oldjob","Size":"120MB","State":"exited","Status":"Exited (0) 9 days ago"}],
+      {"ID":"c2","Image":"old:latest","Labels":"","Names":"oldjob","Size":"120MB","State":"exited","Status":"Exited (0) 9 days ago","CreatedAt":"2024-01-01 00:00:00 +0000 UTC"}],
      "Volumes":[
       {"Labels":"com.docker.compose.project=shop,com.docker.compose.volume=db","Links":"1","Name":"shop_db","Size":"2.5GB"},
       {"Labels":"","Links":"0","Name":"orphan","Size":"300MB"}],
-     "BuildCache":[{"ID":"b1","InUse":false,"Size":"400MB"},{"ID":"b2","InUse":true,"Size":"100MB"}]}"#;
+     "BuildCache":[{"ID":"b1","InUse":false,"Size":"400MB","LastUsedSince":"3 weeks ago"},{"ID":"b2","InUse":true,"Size":"100MB"},{"ID":"b3","InUse":false,"Size":"50MB","LastUsedSince":"2 days ago"}]}"#;
 
     #[test]
     fn upperdir_is_read_from_a_containerd_mount_line() {
@@ -1091,11 +1268,24 @@ mod tests {
 
     #[test]
     fn si_sizes() {
-        assert_eq!(parse_si("31MB"), 31_000_000);
-        assert_eq!(parse_si("12.92kB"), 12_920);
-        assert_eq!(parse_si("1.2GB"), 1_200_000_000);
-        assert_eq!(parse_si("0B"), 0);
-        assert_eq!(parse_si("N/A"), 0);
+        assert_eq!(parse_si("31MB"), Some(31_000_000));
+        assert_eq!(parse_si("12.92kB"), Some(12_920));
+        assert_eq!(parse_si("1.2GB"), Some(1_200_000_000));
+        assert_eq!(parse_si("2TB"), Some(2_000_000_000_000));
+        assert_eq!(parse_si("1PB"), Some(1_000_000_000_000_000));
+        assert_eq!(parse_si("512KiB"), Some(512 * 1024));
+        assert_eq!(parse_si("3MiB"), Some(3 << 20));
+        assert_eq!(parse_si("1.5GiB"), Some(3 << 29));
+        assert_eq!(parse_si("1TiB"), Some(1 << 40));
+        assert_eq!(parse_si("1PiB"), Some(1 << 50));
+        assert_eq!(parse_si("1 KB"), Some(1000));
+        assert_eq!(parse_si("17"), Some(17));
+        assert_eq!(parse_si("0B"), Some(0));
+        assert_eq!(parse_si("N/A"), Some(0));
+        assert_eq!(parse_si(""), Some(0));
+        assert_eq!(parse_si("3XB"), None);
+        assert_eq!(parse_si("lots"), None);
+        assert_eq!(parse_si("-1MB"), None);
     }
 
     #[test]
@@ -1118,9 +1308,10 @@ mod tests {
             vec!["orphan"]
         );
         assert_eq!(
-            (r.build_cache, r.build_cache_reclaimable),
-            (500_000_000, 400_000_000)
+            (r.build_cache, r.build_cache_reclaimable, r.build_cache_old),
+            (550_000_000, 450_000_000, 400_000_000)
         );
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         let p = r.by_project();
         assert_eq!(p["shop"], [21_000_000, 4_570_000, 0, 2_500_000_000]);
         assert_eq!(p["(no compose project)"][3], 300_000_000);
@@ -1167,5 +1358,173 @@ mod tests {
         // "Never tagged here" is the zero time; it must be recognised as <=0.
         assert!(parse_docker_time("0001-01-01T00:00:00Z").is_some_and(|t| t <= 0));
         assert!(parse_docker_time("0001-01-01 00:00:00 +0000 UTC").is_some_and(|t| t <= 0));
+    }
+
+    #[test]
+    fn unknown_size_units_warn_instead_of_counting_silently() {
+        let r = parse_df(
+            r#"{"Images":[{"ID":"sha256:a","Repository":"x","Tag":"1","Size":"3XB","UniqueSize":"1MB","SharedSize":"0B","Containers":"0"}],
+               "Containers":[],"Volumes":[{"Name":"v","Size":"12 parsecs","Links":"0","Labels":""}],"BuildCache":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.images[0].size, 0);
+        assert_eq!(r.images[0].unique, 1_000_000);
+        assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("3XB"));
+    }
+
+    #[test]
+    fn since_texts_parse_to_at_least_their_age() {
+        assert_eq!(parse_since("Less than a second ago"), Some(0));
+        assert_eq!(parse_since("About a minute ago"), Some(60));
+        assert_eq!(parse_since("About an hour"), Some(3600));
+        assert_eq!(parse_since("1 second ago"), Some(1));
+        assert_eq!(parse_since("5 minutes ago"), Some(300));
+        assert_eq!(parse_since("30 hours ago"), Some(30 * 3600));
+        assert_eq!(parse_since("9 days ago"), Some(9 * 86_400));
+        assert_eq!(parse_since("3 weeks ago"), Some(21 * 86_400));
+        assert_eq!(parse_since("2 months ago"), Some(60 * 86_400));
+        assert_eq!(parse_since("4 years ago"), Some(4 * 365 * 86_400));
+        assert_eq!(parse_since(""), None);
+        assert_eq!(parse_since("soon"), None);
+        assert_eq!(parse_since("3 fortnights ago"), None);
+    }
+
+    #[test]
+    fn docker_timeouts_come_from_the_environment_value() {
+        use std::time::Duration;
+        assert_eq!(timeout_from(None), Duration::from_secs(60));
+        assert_eq!(timeout_from(Some("180")), Duration::from_secs(180));
+        assert_eq!(timeout_from(Some(" 5 ")), Duration::from_secs(5));
+        assert_eq!(timeout_from(Some("0")), Duration::from_secs(60));
+        assert_eq!(timeout_from(Some("x")), Duration::from_secs(60));
+        assert_eq!(timeout_from(Some("99999")), Duration::from_secs(3600));
+        assert!(command_timeout() >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn plan_claims_only_what_the_filtered_prunes_remove() {
+        let mut r = parse_df(SAMPLE).unwrap();
+        let now = crate::util::now_secs();
+        // Build cache: only the 3-week-old entry (400 MB), not the 2-day one.
+        let p = plan(&r, false, false, u64::MAX);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].frees, 400_000_000);
+        // Images: only unused ones that arrived 30+ days ago.
+        r.images[1].arrived = now - 40 * 86_400; // unused, old: 5 MB
+        r.images[2].arrived = now - 86_400; // unused, new: kept
+                                            // Containers: only stopped ones created 7+ days ago.
+        r.containers.push(Container {
+            name: "fresh".into(),
+            state: "exited".into(),
+            writable: 1_000,
+            created: "2999-01-01 00:00:00 +0000 UTC".into(),
+            ..Container::default()
+        });
+        r.containers.push(Container {
+            name: "paused".into(),
+            state: "paused".into(),
+            writable: 2_000,
+            created: "2020-01-01T00:00:00Z".into(),
+            ..Container::default()
+        });
+        r.containers.push(Container {
+            name: "unknown age".into(),
+            state: "exited".into(),
+            writable: 4_000,
+            ..Container::default()
+        });
+        let all = plan(&r, true, true, u64::MAX);
+        let frees = |w: &str| all.iter().find(|i| i.what.contains(w)).map(|i| i.frees);
+        assert_eq!(frees("30+ days"), Some(5_000_000));
+        assert_eq!(frees("stopped containers"), Some(120_000_000));
+        // Nothing old enough: no item at all.
+        r.build_cache_old = 0;
+        r.containers.retain(|c| c.name != "oldjob");
+        let none = plan(&r, false, true, u64::MAX);
+        assert!(
+            none.is_empty(),
+            "{:?}",
+            none.iter().map(|i| &i.what).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn by_project_uses_the_shared_image_match() {
+        let mut r = Report::default();
+        r.images.push(Image {
+            name: "<none> 0123456789ab".into(),
+            id: "sha256:0123456789abcdef".into(),
+            unique: 70,
+            runtime: "docker",
+            ..Image::default()
+        });
+        for n in ["a", "b"] {
+            r.containers.push(Container {
+                name: n.into(),
+                runtime: "docker",
+                image: "0123456789ab".into(),
+                project: Some("p".into()),
+                ..Container::default()
+            });
+        }
+        // Matched by ID prefix, and counted once for two replicas.
+        assert_eq!(r.by_project()["p"][0], 70);
+    }
+
+    #[test]
+    fn inspect_output_is_applied_line_by_line_and_tolerates_junk() {
+        let mut r = parse_df(SAMPLE).unwrap();
+        let t = "sha256:aaa\t2024-05-01T12:00:00Z\t2020-01-01T00:00:00Z\n\
+                 garbage line\n\
+                 sha256:ccc\t0001-01-01T00:00:00Z\t2023-01-01T00:00:00Z\n\
+                 \t\t\n";
+        apply_image_times(&mut r, t);
+        let rfc = |s| crate::util::parse_rfc3339(s).unwrap();
+        assert_eq!(r.images[0].arrived, rfc("2024-05-01T12:00:00Z"));
+        assert_eq!(r.images[1].arrived, 0);
+        // Never tagged here: the build date.
+        assert_eq!(r.images[2].arrived, rfc("2023-01-01T00:00:00Z"));
+        apply_volume_times(
+            &mut r,
+            "shop_db 2024-02-03T04:05:06Z\nnope 2024-01-01T00:00:00Z\norphan 2024-03-01 10:00:00 +0000 UTC\n",
+        );
+        assert_eq!(r.volumes[0].created, rfc("2024-02-03T04:05:06Z"));
+        assert_eq!(r.volumes[1].created, rfc("2024-03-01T10:00:00Z"));
+        // An empty batch output changes nothing.
+        apply_image_times(&mut r, "");
+    }
+
+    #[test]
+    fn container_logs_of_both_file_drivers_are_found() {
+        let d = std::env::temp_dir().join(format!("dux-docker-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("containers/j")).unwrap();
+        std::fs::create_dir_all(d.join("containers/l/local-logs")).unwrap();
+        std::fs::write(d.join("containers/j/j-json.log"), vec![b'x'; 8192]).unwrap();
+        std::fs::write(
+            d.join("containers/l/local-logs/container.log"),
+            vec![1u8; 8192],
+        )
+        .unwrap();
+        let root = d.to_str().unwrap();
+        let (jp, jb) = container_log(root, "j").unwrap();
+        assert!(jp.ends_with("/containers/j/j-json.log") && jb > 0);
+        let (lp, lb) = container_log(&format!("{root}/"), "l").unwrap();
+        assert!(lp.ends_with("/containers/l/local-logs/container.log") && lb > 0);
+        assert!(container_log(root, "missing").is_none());
+        assert!(container_log(root, "").is_none());
+        assert!(container_log(root, "../j").is_none());
+        // The binary local-driver file is reported but never trimmed.
+        assert!(log_is_text(&jp) && !log_is_text(&lp) && !log_is_text(""));
+        let mut r = Report::default();
+        r.containers.push(Container {
+            name: "l".into(),
+            log_bytes: 500 << 20,
+            log_path: lp,
+            ..Container::default()
+        });
+        assert!(plan(&r, false, false, 100 << 20).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

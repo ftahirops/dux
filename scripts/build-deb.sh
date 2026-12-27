@@ -2,6 +2,7 @@
 # Build the dux .deb (dux-sentinel design). Usage: scripts/build-deb.sh
 set -eu
 cd "$(dirname "$0")/.."
+# Locked, path-remapped build; refuses a +modified tree unless ALLOW_DIRTY=1.
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 REV=${DEB_REVISION:-1}
 TARGET=${CARGO_TARGET_DIR:-target}
@@ -15,7 +16,8 @@ case "$ARCH" in
            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld ;;
     *) echo "ARCH must be amd64 or arm64" >&2; exit 2 ;;
 esac
-cargo build --release --target "$TRIPLE" ${CARGO_FLAGS:-}
+. scripts/build-common.sh
+release_build "$TRIPLE"
 BIN="$TARGET/$TRIPLE/release/dux"
 OUT="$TARGET/deb/dux_${VERSION}-${REV}_${ARCH}"
 rm -rf "$OUT"

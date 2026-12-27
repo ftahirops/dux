@@ -231,6 +231,10 @@ pub fn report_walk_options(progress: Option<Arc<AtomicU64>>) -> WalkOptions {
     }
 }
 
+/// Everything dux reports about `root`. Never fails as a whole: a failed
+/// walk leaves `tree` as None with a `walk <root>: ...` line in `errors`
+/// (callers that need the tree treat that as an error), while Docker and
+/// other collector failures are advisory lines in `errors` only.
 pub fn gather(root: &str, threads: usize, progress: Option<Arc<AtomicU64>>) -> Gathered {
     gather_with(root, threads, progress, 10)
 }
@@ -250,6 +254,12 @@ pub fn gather_with(
     gather_opts(root, threads, progress, stale_days, true)
 }
 
+/// Stack for one gather: it calls every collector (walk, logs, projects,
+/// Docker, the cleanup plan) from one deep frame, which in a debug build
+/// needs more than the 2 MiB a spawned thread (dux web's refresh, tests)
+/// gets by default.
+const GATHER_STACK: usize = 16 << 20;
+
 fn gather_opts(
     root: &str,
     threads: usize,
@@ -257,6 +267,30 @@ fn gather_opts(
     stale_days: u64,
     use_snapshot: bool,
 ) -> Gathered {
+    std::thread::scope(|s| {
+        let worker = std::thread::Builder::new()
+            .name("dux-gather".into())
+            .stack_size(GATHER_STACK)
+            .spawn_scoped(s, || {
+                gather_on_this_thread(root, threads, progress, stale_days, use_snapshot)
+            });
+        match worker {
+            Ok(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            // No thread to be had: gather here rather than not at all.
+            Err(_) => gather_on_this_thread(root, threads, None, stale_days, use_snapshot),
+        }
+    })
+}
+
+fn gather_on_this_thread(
+    root: &str,
+    threads: usize,
+    progress: Option<Arc<AtomicU64>>,
+    stale_days: u64,
+    use_snapshot: bool,
+) -> Gathered {
+    let canonical = walker::canonical_root(root);
+    let root = canonical.as_str();
     let mut g = Gathered {
         at: crate::util::now_secs(),
         disks: disks(),
@@ -301,7 +335,10 @@ fn gather_opts(
         Err(e) => g.errors.push(format!("walk {root}: {e:#}")),
     }
     match crate::docker::collect() {
-        Ok(r) => g.docker = Some(r),
+        Ok(r) => {
+            g.errors.extend(r.warnings.iter().cloned());
+            g.docker = Some(r);
+        }
         Err(e) => g.errors.push(format!("docker: {e:#}")),
     }
     // One combined fix list.
@@ -461,6 +498,10 @@ fn leak(s: &str) -> &'static str {
 }
 
 pub fn save_cache(root: &str, g: &Gathered) {
+    save_cache_to(&cache_path(), root, g);
+}
+
+fn save_cache_to(p: &std::path::Path, root: &str, g: &Gathered) {
     use serde_json::json;
     let v = json!({
         "root": root, "at": g.at, "journal_bytes": g.journal_bytes,
@@ -471,29 +512,20 @@ pub fn save_cache(root: &str, g: &Gathered) {
         "fixes": g.fixes.iter().map(|x| json!([x.safety.label(), x.title, x.why, x.undo, x.frees, x.manual, fix::group(x)])).collect::<Vec<_>>(),
         "biggest": g.biggest.iter().map(|f| json!([f.path, f.bytes, f.apparent, f.mtime, f.uid])).collect::<Vec<_>>(),
     });
-    let p = cache_path();
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let tmp = p.with_extension("json.new");
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let _ = std::fs::remove_file(&tmp);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-    {
-        if f.write_all(v.to_string().as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
-    }
+    // Private, per-process temporary file, renamed into place.
+    let _ = crate::snapshot::write_atomic(p, v.to_string().as_bytes());
 }
 
 /// The cached results for `root`, if any (at most 7 days old).
 pub fn load_cache(root: &str) -> Option<Gathered> {
-    let t = std::fs::read_to_string(cache_path()).ok()?;
+    load_cache_from(&cache_path(), root)
+}
+
+fn load_cache_from(p: &std::path::Path, root: &str) -> Option<Gathered> {
+    let t = std::fs::read_to_string(p).ok()?;
     let v: serde_json::Value = serde_json::from_str(&t).ok()?;
     if v["root"].as_str() != Some(root) {
         return None;
@@ -655,5 +687,228 @@ mod tests {
         assert!(!g.fixes.iter().any(|f| f.title.starts_with("delete ")));
         assert!(!g.disks.is_empty());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("dux-gather-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn log(path: &str, bytes: u64, rotated: bool, protected: bool) -> LogFile {
+        LogFile {
+            path: path.into(),
+            bytes,
+            mtime: 1,
+            kind: insight::LogKind::App,
+            rotated,
+            protected,
+            per_min: None,
+            writer: None,
+            service: None,
+            container: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_walk_is_an_error_line_and_no_tree() {
+        let g = gather("/nonexistent-dux-gather/x/", 1, None);
+        assert!(g.tree.is_none());
+        assert!(
+            g.errors
+                .iter()
+                .any(|e| e.starts_with("walk /nonexistent-dux-gather/x:")),
+            "{:?}",
+            g.errors
+        );
+    }
+
+    #[test]
+    fn service_data_folders_and_logs_are_attributed() {
+        assert_eq!(service_bases("mysqld.service"), vec!["mysqld", "mysql"]);
+        assert_eq!(
+            service_bases("postgresql@16-main.service"),
+            vec!["postgresql"]
+        );
+        assert_eq!(
+            service_bases("redis-server.service"),
+            vec!["redis-server", "redis"]
+        );
+        let d = tmpdir("services");
+        std::fs::create_dir_all(d.join("var/lib/mysql")).unwrap();
+        std::fs::write(d.join("var/lib/mysql/ibdata1"), vec![1u8; 2 << 20]).unwrap();
+        std::fs::create_dir_all(d.join("srv/tiny")).unwrap();
+        std::fs::write(d.join("srv/tiny/f"), b"x").unwrap();
+        let mut t = walker::walk(d.to_str().unwrap(), 1).unwrap();
+        // As if this were the whole host.
+        t.root_path = "/".into();
+        let logs = vec![
+            log("/var/log/mysql/error.log", 3 << 20, false, false),
+            LogFile {
+                service: Some("tiny.service".into()),
+                ..log("/var/log/other.log", 10, false, false)
+            },
+        ];
+        let s = services(
+            &[
+                "mysqld.service".into(),
+                "tiny.service".into(),
+                "none.service".into(),
+            ],
+            &t,
+            &logs,
+        );
+        assert_eq!(s.len(), 1, "small services are left out: {s:?}");
+        assert_eq!(s[0].name, "mysqld");
+        assert_eq!(s[0].folders.len(), 1);
+        assert_eq!(s[0].folders[0].0, "/var/lib/mysql");
+        assert_eq!(s[0].logs, 3 << 20);
+        assert_eq!(s[0].total, s[0].folders[0].1 + (3 << 20));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn log_fixes_rate_rotated_big_protected_and_journal() {
+        let logs = vec![
+            log("/var/log/app.log.1", 5 << 20, true, false),
+            log("/var/log/app.log", 80 << 20, false, false),
+            log("/var/log/small.log", 1 << 20, false, false),
+            log("/var/log/auth.log", 900 << 20, false, true),
+            log("/var/log/journal/x/system.journal", 900 << 20, false, false),
+        ];
+        let s = log_fixes(&logs, Some(3 << 30));
+        let titles: Vec<&str> = s.iter().map(|x| x.title.as_str()).collect();
+        assert_eq!(s.len(), 3, "{titles:?}");
+        assert!(titles[0].starts_with("shrink the systemd journal"));
+        assert_eq!(s[0].frees, 2 << 30);
+        assert!(titles[1].contains("remove rotated log /var/log/app.log.1"));
+        assert_eq!(s[1].safety, Safety::Safe);
+        assert!(titles[2].contains("truncate /var/log/app.log"));
+        assert_eq!(s[2].frees, 70 << 20);
+        assert!(log_fixes(&[], Some(1 << 30)).is_empty());
+    }
+
+    #[test]
+    fn freeable_in_counts_checked_items_below_a_folder() {
+        let rm = |p: &str, frees: u64, safety: Safety| {
+            fix::suggestion(
+                safety,
+                format!("remove {p}"),
+                "",
+                "",
+                frees,
+                Some(Item {
+                    level: 2,
+                    what: format!("remove {p}"),
+                    action: Action::Remove { path: p.into() },
+                    frees,
+                    provenance: crate::cleanup::Provenance::RotatedLog,
+                }),
+                None,
+            )
+        };
+        let fixes = vec![
+            rm("/var/log/a.1", 10, Safety::Safe),
+            rm("/var/log/nginx/b.1", 20, Safety::Caution),
+            rm("/var/log/c.1", 40, Safety::Risky),
+            rm("/var/logs-other/d", 80, Safety::Safe),
+        ];
+        assert_eq!(freeable_in(&fixes, "/var/log", &[]), (30, 2));
+        assert_eq!(
+            freeable_in(&fixes, "/var/log/", &["/var/log/nginx".into()]),
+            (10, 1)
+        );
+        assert_eq!(freeable_in(&fixes, "/srv", &[]), (0, 0));
+    }
+
+    #[test]
+    fn the_result_cache_round_trips_without_actions() {
+        let d = tmpdir("cache");
+        let p = d.join("sub/ui-cache.json");
+        let mut g = Gathered {
+            at: crate::util::now_secs(),
+            journal_bytes: Some(5),
+            logs: vec![log("/var/log/x.log", 7, true, false)],
+            apps: vec![("app".into(), "/srv/app".into(), 9, 3)],
+            services: vec![ServiceUse {
+                name: "svc".into(),
+                folders: vec![("/var/lib/svc".into(), 4)],
+                logs: 1,
+                total: 5,
+            }],
+            fixes: log_fixes(&[log("/var/log/x.log.1", 5 << 20, true, false)], None),
+            biggest: vec![FoundFile {
+                path: "/srv/big".into(),
+                bytes: 11,
+                apparent: 12,
+                mtime: 13,
+                uid: 14,
+                dev: 0,
+                ino: 0,
+            }],
+            ..Gathered::default()
+        };
+        g.projects.push(Project {
+            path: "/srv/p".into(),
+            kinds: vec!["rust"],
+            total: 100,
+            artifacts: 50,
+            artifact_dirs: vec![("/srv/p/target".into(), 50)],
+            last_activity: 2,
+            name: "p".into(),
+            git: 0,
+            description: String::new(),
+            branch: None,
+            remote: None,
+        });
+        save_cache_to(&p, "/srv", &g);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(load_cache_from(&p, "/other").is_none());
+        let back = load_cache_from(&p, "/srv").unwrap();
+        assert_eq!(back.journal_bytes, Some(5));
+        assert_eq!(back.logs[0].path, "/var/log/x.log");
+        assert!(back.logs[0].rotated);
+        assert_eq!(back.projects[0].kinds, vec!["rust"]);
+        assert_eq!(back.projects[0].artifact_dirs[0].1, 50);
+        assert_eq!(back.apps, g.apps);
+        assert_eq!(back.services[0].folders, g.services[0].folders);
+        assert_eq!(back.biggest[0].uid, 14);
+        assert_eq!(back.fixes.len(), 1);
+        assert!(
+            back.fixes[0].item.is_none(),
+            "cached fixes are never actions"
+        );
+        // Too old: ignored.
+        g.at -= 8 * 86_400;
+        save_cache_to(&p, "/srv", &g);
+        assert!(load_cache_from(&p, "/srv").is_none());
+        std::fs::write(&p, b"not json").unwrap();
+        assert!(load_cache_from(&p, "/srv").is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn report_walk_options_pick_logs_big_files_and_known_leftovers() {
+        let opts = report_walk_options(None);
+        let f = opts.filter.as_ref().unwrap();
+        let view = |dir: &'static [u8], name: &'static [u8], bytes: u64| FileView {
+            dir,
+            name,
+            bytes,
+            apparent: bytes,
+            mtime: 0,
+            uid: 0,
+            mode: 0o100644,
+            nlink: 1,
+        };
+        assert!(f(&view(b"/var/log", b"app.log", 20 << 20)));
+        assert!(!f(&view(b"/var/log", b"app.log", 1 << 20)));
+        assert!(f(&view(b"/srv", b"disk.img", 60 << 20)));
+        assert!(!f(&view(b"/srv", b"notes.txt", 1 << 20)));
     }
 }

@@ -7,12 +7,24 @@
 # DUX_VERSION=1.0.0 picks a release (default: the latest).
 # DUX_STATIC=1 installs the static binary instead of a package.
 # DUX_BASE_URL=https://mirror/dux/1.0.0 installs from a mirror.
+# DUX_VERIFY_ONLY=1 downloads and verifies, then stops (installs nothing).
+#
+# Signatures: when the release publishes SHA256SUMS.minisig (minisign) or
+# SHA256SUMS.asc (OpenPGP), SHA256SUMS is verified against a pinned key
+# before any checksum is trusted:
+#   DUX_MINISIGN_PUBKEY  minisign public key: the key itself ("RW...") or
+#                        a file (default /etc/dux/minisign.pub)
+#   DUX_GPG_KEYRING      keyring for gpgv (default /etc/dux/release-keyring.gpg)
+#   DUX_REQUIRE_SIGNATURE=1  refuse to install without a verified signature.
+# Without a published signature (or without minisign/gpgv or a pinned key)
+# the installer warns and relies on HTTPS and SHA256SUMS alone.
 set -eu
 REPO="ftahirops/dux"
 say() { printf 'dux install: %s\n' "$*"; }
+warn() { printf 'dux install: WARNING %s\n' "$*" >&2; }
 die() { printf 'dux install: %s\n' "$*" >&2; exit 1; }
 
-[ "$(id -u)" -eq 0 ] || die "run as root (sudo sh)"
+[ "${DUX_VERIFY_ONLY:-0}" = 1 ] || [ "$(id -u)" -eq 0 ] || die "run as root (sudo sh)"
 command -v sha256sum >/dev/null || die "sha256sum is needed"
 if command -v curl >/dev/null; then
     get() { curl -fsSL --retry 3 -o "$2" "$1"; }
@@ -43,6 +55,41 @@ fi
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 get "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" || die "cannot download SHA256SUMS from $BASE"
+
+# A signature over SHA256SUMS, checked with a pinned key (see above).
+unsigned() {
+    [ "${DUX_REQUIRE_SIGNATURE:-0}" != 1 ] || die "$* (DUX_REQUIRE_SIGNATURE=1): not installed"
+    warn "$*; trusting HTTPS and SHA256SUMS only"
+}
+MINISIGN_KEY=${DUX_MINISIGN_PUBKEY:-/etc/dux/minisign.pub}
+GPG_KEYRING=${DUX_GPG_KEYRING:-/etc/dux/release-keyring.gpg}
+if get "$BASE/SHA256SUMS.minisig" "$TMP/SHA256SUMS.minisig" 2>/dev/null; then
+    if ! command -v minisign >/dev/null; then
+        unsigned "SHA256SUMS is signed (minisign) but minisign is not installed"
+    elif [ -f "$MINISIGN_KEY" ]; then
+        minisign -Vqm "$TMP/SHA256SUMS" -x "$TMP/SHA256SUMS.minisig" -p "$MINISIGN_KEY" \
+            || die "SHA256SUMS signature does not verify with $MINISIGN_KEY: not installed"
+        say "SHA256SUMS signature verified (minisign)"
+    elif [ -n "${DUX_MINISIGN_PUBKEY:-}" ]; then
+        minisign -Vqm "$TMP/SHA256SUMS" -x "$TMP/SHA256SUMS.minisig" -P "$MINISIGN_KEY" \
+            || die "SHA256SUMS signature does not verify with the given key: not installed"
+        say "SHA256SUMS signature verified (minisign)"
+    else
+        unsigned "SHA256SUMS is signed (minisign) but no key is pinned (DUX_MINISIGN_PUBKEY or $MINISIGN_KEY)"
+    fi
+elif get "$BASE/SHA256SUMS.asc" "$TMP/SHA256SUMS.asc" 2>/dev/null; then
+    if ! command -v gpgv >/dev/null; then
+        unsigned "SHA256SUMS is signed (OpenPGP) but gpgv is not installed"
+    elif [ -f "$GPG_KEYRING" ]; then
+        gpgv --keyring "$GPG_KEYRING" "$TMP/SHA256SUMS.asc" "$TMP/SHA256SUMS" 2>/dev/null \
+            || die "SHA256SUMS signature does not verify with $GPG_KEYRING: not installed"
+        say "SHA256SUMS signature verified (OpenPGP)"
+    else
+        unsigned "SHA256SUMS is signed (OpenPGP) but no keyring is pinned (DUX_GPG_KEYRING or $GPG_KEYRING)"
+    fi
+else
+    unsigned "this release publishes no signature for SHA256SUMS"
+fi
 [ -n "$VER" ] || VER=$(sed -n 's/.*dux_\([0-9][0-9.]*\)-[0-9]*_amd64\.deb$/\1/p' "$TMP/SHA256SUMS" | head -1)
 [ -n "$VER" ] || die "cannot tell the version from SHA256SUMS"
 
@@ -71,8 +118,17 @@ case "$KIND" in
 esac
 say "installing dux $VER ($FILE)"
 get "$BASE/$FILE" "$TMP/$FILE" || die "cannot download $FILE"
-( cd "$TMP" && grep " $FILE\$" SHA256SUMS | sha256sum -c --status ) \
+# Exactly one line naming exactly this file ("dux_1.2.3-1_amd64.deb" must
+# not match "dux_1x2x3-1_amd64.deb" or "evil-dux_1.2.3-1_amd64.deb").
+FILE_RE=$(printf '%s' "$FILE" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+grep -E "^[0-9a-fA-F]{64} [ *]$FILE_RE\$" "$TMP/SHA256SUMS" > "$TMP/SUM" || true
+[ "$(wc -l < "$TMP/SUM")" -eq 1 ] || die "SHA256SUMS has no single entry for $FILE: not installed"
+( cd "$TMP" && sha256sum -c --status SUM ) \
     || die "checksum of $FILE does not match SHA256SUMS: not installed"
+if [ "${DUX_VERIFY_ONLY:-0}" = 1 ]; then
+    say "verified $FILE (DUX_VERIFY_ONLY=1: nothing installed)"
+    exit 0
+fi
 
 case "$KIND" in
     deb) dpkg -i "$TMP/$FILE" ;;

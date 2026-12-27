@@ -107,7 +107,9 @@ enum Cmd {
     /// the biggest folders at any depth, folders with most files, biggest
     /// files, owners, deleted-but-open files, known space users and the
     /// checked Cleanup list. From the sentinel's snapshot when it is young
-    /// (no walk), else one walk. Always JSON.
+    /// (no walk), else one walk. Always JSON. Exits 1 when the walk
+    /// fails (the document, with `errors`, is still printed); Docker and
+    /// other collector errors are advisory: listed in `errors`, exit 0.
     Analyze {
         /// Folder to analyse
         #[arg(default_value = "/")]
@@ -405,10 +407,19 @@ fn main() {
     // Exit codes (spec OUT-7): 0 ok, 1 error, 2 usage (clap), 3 refused for safety.
     if let Err(e) = real_main() {
         eprintln!("dux: {e:#}");
-        let refused = e
-            .chain()
-            .any(|c| c.downcast_ref::<util::Refused>().is_some());
-        std::process::exit(if refused { 3 } else { 1 });
+        std::process::exit(exit_code(&e));
+    }
+}
+
+/// The exit code for an error (spec OUT-7): 3 when anything in its chain
+/// is a safety refusal, else 1. (Usage errors exit 2 inside clap.)
+fn exit_code(e: &anyhow::Error) -> i32 {
+    if e.chain()
+        .any(|c| c.downcast_ref::<util::Refused>().is_some())
+    {
+        3
+    } else {
+        1
     }
 }
 
@@ -442,6 +453,45 @@ enum CleanersOp {
         #[arg(long, conflicts_with_all = ["yes", "confirm"])]
         interactive: bool,
     },
+}
+
+/// The folder a report walks, in canonical form (absolute, symlinks
+/// resolved, no trailing slash): "/var/", "." and /var/run name the real
+/// folder, so mount skipping, snapshots and reported paths agree.
+fn scan_root(path: &Path) -> Result<String> {
+    let c =
+        std::fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))?;
+    anyhow::ensure!(c.is_dir(), "{} is not a folder", path.display());
+    c.into_os_string()
+        .into_string()
+        .map_err(|c| anyhow::anyhow!("{} is not valid UTF-8", c.to_string_lossy()))
+}
+
+/// The `dux.analyze/1` document for one gather, and the command's result:
+/// an error when the walk failed (the document is still printed, so a
+/// platform sees `errors`). Docker and other collector errors are advisory:
+/// they are listed in `errors` and the command still succeeds.
+fn analyze_output(g: &gather::Gathered, p: &str, o: &api::AnalyzeOpts) -> (String, Result<()>) {
+    let doc = api::analyze_json(g, p, o).to_string();
+    let res = if g.tree.is_some() {
+        Ok(())
+    } else {
+        let why = g
+            .errors
+            .iter()
+            .find(|e| e.starts_with("walk "))
+            .cloned()
+            .unwrap_or_else(|| format!("walk {p}: failed"));
+        Err(anyhow::anyhow!("{why}"))
+    };
+    (doc, res)
+}
+
+fn run_analyze(p: &str, threads: usize, o: &api::AnalyzeOpts) -> Result<()> {
+    let g = gather::gather(p, threads, None);
+    let (doc, res) = analyze_output(&g, p, o);
+    println!("{doc}");
+    res
 }
 
 fn clean_text(s: &str) -> String {
@@ -801,31 +851,28 @@ fn real_main() -> Result<()> {
             files,
             threads,
         }) => {
-            let p = path.to_string_lossy().into_owned();
-            let g = gather::gather(&p, threads, None);
+            let p = scan_root(&path)?;
             let o = api::AnalyzeOpts {
                 folders,
                 inode_folders,
                 files,
             };
-            println!("{}", api::analyze_json(&g, &p, &o));
+            run_analyze(&p, threads, &o)?;
         }
         Some(Cmd::Doctor {
             path,
             threads,
             fixes,
         }) => {
-            let p = path.to_string_lossy().into_owned();
+            let p = scan_root(&path)?;
             if json {
                 // The report as data is the analyze document (spec CACHE-4).
-                let g = gather::gather(&p, threads, None);
                 let o = api::AnalyzeOpts {
                     folders: 8000,
                     inode_folders: 200,
                     files: 50,
                 };
-                println!("{}", api::analyze_json(&g, &p, &o));
-                return Ok(());
+                return run_analyze(&p, threads, &o);
             }
             let fs = sentinel::statvfs(&p)?;
             let mut writers = attrib::Writers::default();
@@ -993,9 +1040,7 @@ fn real_main() -> Result<()> {
         Some(Cmd::Where { mount, dir, top }) => {
             // Any folder: find the filesystem it is on, open that snapshot,
             // then show this folder's own sub-folders and what grew under it.
-            let abs = std::path::absolute(&mount)
-                .map(|p| protect::normalize(&p.to_string_lossy()))
-                .unwrap_or_else(|_| mount.clone());
+            let abs = walker::canonical_root(&mount);
             let mounts = sentinel::parse_mountinfo(
                 &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
             );
@@ -1006,103 +1051,7 @@ fn real_main() -> Result<()> {
                 .max_by_key(|m| m.len())
                 .unwrap_or("/")
                 .to_string();
-            let cur_path = snapshot::file_for(&dir, &fs);
-            // The previous snapshot first, trimmed to what the diff needs
-            // (16 MiB changes), so two full trees are never in memory.
-            let prev = snapshot::load_path(&cur_path.with_extension("prev.snap"))
-                .ok()
-                .flatten()
-                .map(|t| (walker::prune(&t.root, 1 << 20), t.started_at));
-            let cur = snapshot::load_path(&cur_path)?.with_context(|| {
-                format!("no snapshot for {fs} in {} yet; is `dux sentinel` running? (or use `dux biggest {abs}`)", dir.display())
-            })?;
-            let rel = abs.strip_prefix(fs.trim_end_matches('/')).unwrap_or(&abs);
-            let node = if rel.is_empty() || rel == "/" {
-                Some(&cur.root)
-            } else {
-                cur.root.find(rel)
-            };
-            let node = node.with_context(|| format!("{abs} is not in the snapshot of {fs} (taken {} ago); it may be newer, or on another filesystem", util::ago(cur.started_at)))?;
-            let base = abs.trim_end_matches('/');
-            let inside =
-                |p: &str| base.is_empty() || p == base || p.starts_with(&format!("{base}/"));
-            let changes: Vec<walker::Change> = prev
-                .as_ref()
-                .map(|(root, _)| {
-                    walker::diff(root, &cur.root, 16 << 20)
-                        .into_iter()
-                        .filter(|c| inside(&c.path))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if json {
-                let now = util::now_secs();
-                let mut rows: Vec<(String, u64)> = Vec::new();
-                for c in &node.children {
-                    rows.push((format!("{base}/{}", c.name), c.total_bytes));
-                    for g in &c.children {
-                        rows.push((format!("{base}/{}/{}", c.name, g.name), g.total_bytes));
-                    }
-                }
-                rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-                rows.truncate(top);
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "path": if base.is_empty() { "/" } else { base },
-                        "filesystem": fs,
-                        "bytes": node.total_bytes,
-                        "entries": node.total_entries,
-                        "snapshot_at": cur.started_at,
-                        "snapshot_age_seconds": (now - cur.started_at).max(0),
-                        "folders": rows.iter().map(|(p, b)| serde_json::json!({"path": p, "bytes": b})).collect::<Vec<_>>(),
-                        "previous_at": prev.as_ref().map(|(_, t)| *t),
-                        "changes": changes.iter().take(top).map(|c| serde_json::json!({"path": c.path, "before": c.before, "after": c.after, "delta": c.delta()})).collect::<Vec<_>>(),
-                    })
-                );
-                return Ok(());
-            }
-            println!(
-                "{abs}: {} in folders, as of {}",
-                human(node.total_bytes as i64),
-                match util::ago(cur.started_at).as_str() {
-                    "now" => "just now".to_string(),
-                    a => format!("{a} ago"),
-                }
-            );
-            let mut rows: Vec<(String, u64)> = Vec::new();
-            for c in &node.children {
-                rows.push((format!("{base}/{}", c.name), c.total_bytes));
-                for g in &c.children {
-                    rows.push((format!("{base}/{}/{}", c.name, g.name), g.total_bytes));
-                }
-            }
-            rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-            let width = util::term_width().max(60);
-            for (f, b) in rows.into_iter().take(top) {
-                println!(
-                    "{:>12}  {}",
-                    human(b as i64),
-                    util::shorten_middle(&f, width.saturating_sub(14))
-                );
-            }
-            if let Some((_, prev_at)) = &prev {
-                println!(
-                    "\nChanged since {} ago (previous snapshot)",
-                    util::ago(*prev_at)
-                );
-                if changes.is_empty() {
-                    println!("  nothing over 16 MiB");
-                }
-                for c in changes.iter().take(top) {
-                    let sign = if c.delta() >= 0 { "+" } else { "-" };
-                    println!(
-                        "{:>12}  {}",
-                        format!("{sign}{}", util::human_magnitude(c.delta())),
-                        util::shorten_middle(&c.path, width.saturating_sub(14))
-                    );
-                }
-            }
+            print!("{}", where_report(&abs, &fs, &dir, top, json)?);
         }
         Some(Cmd::Rescan {
             path,
@@ -1111,9 +1060,7 @@ fn real_main() -> Result<()> {
             threads,
             json,
         }) => {
-            let p = std::path::absolute(&path)
-                .map(|p| protect::normalize(&p.to_string_lossy()))
-                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            let p = walker::canonical_root(&path.to_string_lossy());
             if all {
                 let (entries, bytes) = rescan::rescan_all(&p, &dir, threads, None)?;
                 if json {
@@ -1156,6 +1103,9 @@ fn real_main() -> Result<()> {
             top,
         }) => {
             let r = docker::collect()?;
+            for w in &r.warnings {
+                eprintln!("dux: warning: {w}");
+            }
             if json {
                 println!("{}", api::docker_json(&r));
                 return Ok(());
@@ -1272,7 +1222,7 @@ fn real_main() -> Result<()> {
             threads,
             fixes,
         }) => {
-            let p = path.to_string_lossy().into_owned();
+            let p = scan_root(&path)?;
             let b = insight::biggest(&p, threads, top, sentinel::parse_bytes(&min)?)?;
             let users = insight::users();
             let now = util::now_secs();
@@ -1384,7 +1334,7 @@ fn real_main() -> Result<()> {
             threads,
             fixes,
         }) => {
-            let p = path.to_string_lossy().into_owned();
+            let p = scan_root(&path)?;
             let r = insight::logs(&p, threads, sentinel::parse_bytes(&min)?, sample)?;
             let now = util::now_secs();
             if json {
@@ -1578,7 +1528,7 @@ fn real_main() -> Result<()> {
             threads,
             fixes,
         }) => {
-            let p = path.to_string_lossy().into_owned();
+            let p = scan_root(&path)?;
             let (tree, snapshot_at) = match cache::load(&p, util::now_secs()) {
                 Some(c) => (c.tree, Some(c.at)),
                 None => (
@@ -1704,7 +1654,7 @@ fn real_main() -> Result<()> {
             }
         }
         Some(Cmd::Ui { path }) => {
-            ui::run(&path.to_string_lossy())?;
+            ui::run(&scan_root(&path)?)?;
         }
         Some(Cmd::Web {
             path,
@@ -1743,7 +1693,7 @@ fn real_main() -> Result<()> {
                 println!("dux web: open http://{listen}/?token={token}");
             }
             println!("dux web: read-only dashboard; API at /api/v1/..., Prometheus at /metrics (Authorization: Bearer <token>)");
-            let srv = web::Server::new(path.to_string_lossy().into_owned(), token, refresh);
+            let srv = web::Server::new(scan_root(&path)?, token, refresh);
             web::serve(srv, &listen)?;
         }
         Some(Cmd::Io {
@@ -2123,10 +2073,125 @@ fn real_main() -> Result<()> {
                 "{} is not a folder or a dux command; see `dux help`",
                 root.display()
             );
-            ui::run(&root.to_string_lossy())?;
+            ui::run(&scan_root(&root)?)?;
         }
     }
     Ok(())
+}
+
+/// `dux where`: the folder `abs` on filesystem `fs`, from the snapshot of
+/// `fs` in `dir` (and what grew since the snapshot before it), as text.
+fn where_report(abs: &str, fs: &str, dir: &Path, top: usize, json: bool) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    macro_rules! outln {
+        ($o:expr, $($t:tt)*) => {{
+            let _ = writeln!($o, $($t)*);
+        }};
+    }
+    let (abs, fs, dir) = (abs.to_string(), fs.to_string(), dir.to_path_buf());
+    let cur_path = snapshot::file_for(&dir, &fs);
+    // The previous snapshot first, trimmed to what the diff needs
+    // (16 MiB changes), so two full trees are never in memory.
+    let prev = snapshot::load_path(&cur_path.with_extension("prev.snap"))
+        .ok()
+        .flatten()
+        .map(|t| (walker::prune(&t.root, 1 << 20), t.started_at));
+    let cur = snapshot::load_path(&cur_path)?.with_context(|| {
+        format!("no snapshot for {fs} in {} yet; is `dux sentinel` running? (or use `dux biggest {abs}`)", dir.display())
+    })?;
+    let rel = abs.strip_prefix(fs.trim_end_matches('/')).unwrap_or(&abs);
+    let node = if rel.is_empty() || rel == "/" {
+        Some(&cur.root)
+    } else {
+        cur.root.find(rel)
+    };
+    let node = node.with_context(|| format!("{abs} is not in the snapshot of {fs} (taken {} ago); it may be newer, or on another filesystem", util::ago(cur.started_at)))?;
+    let base = abs.trim_end_matches('/');
+    let inside = |p: &str| base.is_empty() || p == base || p.starts_with(&format!("{base}/"));
+    let changes: Vec<walker::Change> = prev
+        .as_ref()
+        .map(|(root, _)| {
+            walker::diff(root, &cur.root, 16 << 20)
+                .into_iter()
+                .filter(|c| inside(&c.path))
+                .collect()
+        })
+        .unwrap_or_default();
+    if json {
+        let now = util::now_secs();
+        let mut rows: Vec<(String, u64)> = Vec::new();
+        for c in &node.children {
+            rows.push((format!("{base}/{}", c.name), c.total_bytes));
+            for g in &c.children {
+                rows.push((format!("{base}/{}/{}", c.name, g.name), g.total_bytes));
+            }
+        }
+        rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+        rows.truncate(top);
+        outln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "path": if base.is_empty() { "/" } else { base },
+                "filesystem": fs,
+                "bytes": node.total_bytes,
+                "entries": node.total_entries,
+                "snapshot_at": cur.started_at,
+                "snapshot_age_seconds": (now - cur.started_at).max(0),
+                "folders": rows.iter().map(|(p, b)| serde_json::json!({"path": p, "bytes": b})).collect::<Vec<_>>(),
+                "previous_at": prev.as_ref().map(|(_, t)| *t),
+                "changes": changes.iter().take(top).map(|c| serde_json::json!({"path": c.path, "before": c.before, "after": c.after, "delta": c.delta()})).collect::<Vec<_>>(),
+            })
+        );
+        return Ok(out);
+    }
+    outln!(
+        out,
+        "{abs}: {} in folders, as of {}",
+        human(node.total_bytes as i64),
+        match util::ago(cur.started_at).as_str() {
+            "now" => "just now".to_string(),
+            a => format!("{a} ago"),
+        }
+    );
+    let mut rows: Vec<(String, u64)> = Vec::new();
+    for c in &node.children {
+        rows.push((format!("{base}/{}", c.name), c.total_bytes));
+        for g in &c.children {
+            rows.push((format!("{base}/{}/{}", c.name, g.name), g.total_bytes));
+        }
+    }
+    rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+    let width = util::term_width().max(60);
+    for (f, b) in rows.into_iter().take(top) {
+        outln!(
+            out,
+            "{:>12}  {}",
+            human(b as i64),
+            util::shorten_middle(&f, width.saturating_sub(14))
+        );
+    }
+    if let Some((_, prev_at)) = &prev {
+        outln!(
+            out,
+            "\nChanged since {} ago (previous snapshot)",
+            util::ago(*prev_at)
+        );
+        if changes.is_empty() {
+            outln!(out, "  nothing over 16 MiB");
+        }
+        for c in changes.iter().take(top) {
+            let sign = if c.delta() >= 0 { "+" } else { "-" };
+            outln!(
+                out,
+                "{:>12}  {}",
+                format!("{sign}{}", util::human_magnitude(c.delta())),
+                util::shorten_middle(&c.path, width.saturating_sub(14))
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// "from the snapshot of 12 min ago (--fresh walks now)".
@@ -2365,4 +2430,141 @@ mod tests {
 
     // Scan a temp tree and assert: sparse files count 0 blocks, disk usage uses
     // blocks, path scoping isolates subtrees, hardlinks don't double-count.
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dux-main-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn exit_codes_follow_out_7() {
+        assert_eq!(exit_code(&anyhow::anyhow!("plain failure")), 1);
+        let refused = anyhow::Error::new(util::Refused("never-touch".into()));
+        assert_eq!(exit_code(&refused), 3);
+        assert_eq!(exit_code(&refused.context("while cleaning")), 3);
+        let usage = Cli::try_parse_from(["dux", "--no-such-flag"])
+            .err()
+            .unwrap();
+        assert_eq!(usage.exit_code(), 2);
+    }
+
+    #[test]
+    fn scan_roots_are_canonical_folders() {
+        let d = tmpdir("scanroot");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("f"), b"x").unwrap();
+        std::os::unix::fs::symlink(d.join("a"), d.join("l")).unwrap();
+        let canon = std::fs::canonicalize(d.join("a")).unwrap();
+        let canon = canon.to_str().unwrap();
+        assert_eq!(scan_root(&d.join("a/")).unwrap(), canon);
+        assert_eq!(scan_root(&d.join("a/b/..")).unwrap(), canon);
+        assert_eq!(scan_root(&d.join("l")).unwrap(), canon);
+        let e = scan_root(&d.join("missing")).unwrap_err().to_string();
+        assert!(e.contains("cannot open"), "{e}");
+        let e = scan_root(&d.join("f")).unwrap_err().to_string();
+        assert!(e.contains("not a folder"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn analyze_fails_only_when_the_walk_failed() {
+        let o = api::AnalyzeOpts {
+            folders: 10,
+            inode_folders: 10,
+            files: 10,
+        };
+        // No tree: the document is still produced, the command fails.
+        let g = gather::Gathered {
+            errors: vec![
+                "walk /x: no such folder".into(),
+                "docker: not installed".into(),
+            ],
+            ..gather::Gathered::default()
+        };
+        let (doc, res) = analyze_output(&g, "/x", &o);
+        let v: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        assert_eq!(v["schema"], "dux.analyze/1");
+        assert!(res.unwrap_err().to_string().contains("walk /x"));
+        let g = gather::Gathered::default();
+        assert!(analyze_output(&g, "/y", &o)
+            .1
+            .unwrap_err()
+            .to_string()
+            .contains("walk /y: failed"));
+        // A tree with only advisory Docker errors succeeds.
+        let d = tmpdir("analyze");
+        std::fs::write(d.join("f"), vec![1u8; 5000]).unwrap();
+        let g = gather::Gathered {
+            tree: Some(walker::walk(d.to_str().unwrap(), 1).unwrap()),
+            errors: vec!["docker: not installed".into()],
+            ..gather::Gathered::default()
+        };
+        let (doc, res) = analyze_output(&g, d.to_str().unwrap(), &o);
+        assert!(res.is_ok());
+        assert!(doc.contains("docker: not installed"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn where_reports_a_folder_from_its_filesystem_snapshot() {
+        let d = tmpdir("where");
+        let fsroot = d.join("fs");
+        std::fs::create_dir_all(fsroot.join("srv/app/data")).unwrap();
+        std::fs::create_dir_all(fsroot.join("var")).unwrap();
+        std::fs::write(fsroot.join("srv/app/data/blob"), vec![1u8; 300_000]).unwrap();
+        std::fs::write(fsroot.join("var/x"), vec![1u8; 100_000]).unwrap();
+        let fs = std::fs::canonicalize(&fsroot).unwrap();
+        let fs = fs.to_str().unwrap();
+        let snaps = d.join("snaps");
+        let e = where_report(fs, fs, &snaps, 10, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no snapshot for"), "{e}");
+        // An older, smaller snapshot first: what grew is listed.
+        let mut t = walker::walk(fs, 2).unwrap();
+        t.started_at -= 3600;
+        snapshot::save_full(&snaps, &t, &[]).unwrap();
+        let cur = snapshot::file_for(&snaps, fs);
+        std::fs::rename(&cur, cur.with_extension("prev.snap")).unwrap();
+        std::fs::write(fsroot.join("srv/app/data/big"), vec![1u8; 20 << 20]).unwrap();
+        snapshot::save_full(&snaps, &walker::walk(fs, 2).unwrap(), &[]).unwrap();
+        let text = where_report(fs, fs, &snaps, 10, false).unwrap();
+        assert!(text.contains("in folders, as of just now"), "{text}");
+        assert!(text.contains("/srv/app"), "{text}");
+        assert!(text.contains("Changed since"), "{text}");
+        assert!(text.contains("+20"), "{text}");
+        let sub = format!("{fs}/srv");
+        let j: serde_json::Value =
+            serde_json::from_str(&where_report(&sub, fs, &snaps, 1, true).unwrap()).unwrap();
+        assert_eq!(j["path"], sub.as_str());
+        assert_eq!(j["filesystem"], fs);
+        assert_eq!(j["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(j["folders"][0]["path"], format!("{fs}/srv/app"));
+        assert!(j["changes"][0]["delta"].as_i64().unwrap() >= 20 << 20);
+        let e = where_report(&format!("{fs}/nope"), fs, &snaps, 5, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("is not in the snapshot"), "{e}");
+        // Without a previous snapshot: no change section.
+        std::fs::remove_file(cur.with_extension("prev.snap")).unwrap();
+        let text = where_report(fs, fs, &snaps, 10, false).unwrap();
+        assert!(!text.contains("Changed since"), "{text}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn report_source_lines() {
+        let now = util::now_secs();
+        assert!(source_line(None, 12, 1.5, now).contains("walked 12 entries in 1.5s"));
+        assert!(source_line(Some(now), 12, 0.0, now).contains("snapshot just taken"));
+        assert!(snapshot_words(now - 7200, now).contains("ago; --fresh walks now"));
+        assert_eq!(clean_text("a\nb"), "a\\nb");
+        assert_eq!(
+            opt_bytes_text(&serde_json::json!(2048)),
+            format!("2048 ({})", util::human(2048))
+        );
+        assert_eq!(opt_bytes_text(&serde_json::Value::Null), "unknown");
+    }
 }
