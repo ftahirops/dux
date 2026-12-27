@@ -133,6 +133,23 @@ pub fn parse_docker_df(text: &str) -> Result<Vec<DfRow>, String> {
 /// Unreferenced CRI images (not referenced by any running OR stopped container)
 /// and their sum of reported sizes (bytes) from `crictl` JSON APIs.
 pub fn unused_cri_images(images_json: &str, ps_json: &str) -> Result<(u64, u64), String> {
+    let ids = unused_cri_image_ids(images_json, ps_json)?;
+    let mut bytes = 0u64;
+    for (_, sz) in &ids {
+        bytes = bytes
+            .checked_add(*sz)
+            .ok_or_else(|| "CRI image size sum overflow".to_string())?;
+    }
+    Ok((ids.len() as u64, bytes))
+}
+
+/// Image IDs `crictl rmi --prune` may remove (no running or stopped container
+/// references them by id, tag or digest, and the runtime has not pinned them)
+/// with their reported sizes, sorted by id.
+pub fn unused_cri_image_ids(
+    images_json: &str,
+    ps_json: &str,
+) -> Result<Vec<(String, u64)>, String> {
     let imgs: Value =
         serde_json::from_str(images_json).map_err(|e| format!("crictl images JSON: {e}"))?;
     let ps: Value = serde_json::from_str(ps_json).map_err(|e| format!("crictl ps JSON: {e}"))?;
@@ -162,8 +179,7 @@ pub fn unused_cri_images(images_json: &str, ps_json: &str) -> Result<(u64, u64),
         }
     }
 
-    let mut count = 0u64;
-    let mut bytes = 0u64;
+    let mut out = Vec::new();
     for im in img_arr {
         let id = im.get("id").and_then(|x| x.as_str()).unwrap_or("");
         let tags: Vec<String> = im
@@ -187,8 +203,18 @@ pub fn unused_cri_images(images_json: &str, ps_json: &str) -> Result<(u64, u64),
         let referenced = used_refs.contains(id)
             || tags.iter().any(|t| used_refs.contains(t))
             || digests.iter().any(|d| used_refs.contains(d));
-        if referenced {
+        // The runtime never removes a pinned image (the pod sandbox image).
+        let pinned = im.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false);
+        if referenced || pinned {
             continue;
+        }
+        if id.is_empty()
+            || id.len() > 160
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'.' || b == b'-')
+        {
+            return Err("crictl image id is not a plain identifier".into());
         }
         let sz: u64 = match im.get("size") {
             Some(Value::Number(n)) => n
@@ -200,12 +226,11 @@ pub fn unused_cri_images(images_json: &str, ps_json: &str) -> Result<(u64, u64),
                 .map_err(|_| "image size string invalid".to_string())?,
             _ => return Err("image entry missing size".into()),
         };
-        bytes = bytes
-            .checked_add(sz)
-            .ok_or_else(|| "CRI image size sum overflow".to_string())?;
-        count += 1;
+        out.push((id.to_string(), sz));
     }
-    Ok((count, bytes))
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 fn summary_row(def: &CleanerDef, target: PathBuf) -> InstancePlan {
@@ -306,6 +331,11 @@ pub fn plan_buildkit_df(def: &CleanerDef, text: &str) -> InstancePlan {
 pub fn plan_cri_images(def: &CleanerDef, images_json: &str, ps_json: &str) -> InstancePlan {
     let p = summary_row(def, PathBuf::from("/run/containerd"));
     let mut out = finalize_runtime(p, unused_cri_images(images_json, ps_json));
+    if out.status == Status::Eligible {
+        if let Ok(ids) = unused_cri_image_ids(images_json, ps_json) {
+            out.packages = ids.into_iter().map(|(id, _)| (id, None)).collect();
+        }
+    }
     out.manual_hint = "Report-only unreferenced CRI image list via crictl API; images used by running or stopped containers are kept. Manage with `crictl`/`k8s` tooling manually.".into();
     out
 }
@@ -366,10 +396,17 @@ pub fn collect_runtime_plan(def: &CleanerDef) -> InstancePlan {
             }
         }
         "containerd_runtime_preview" => {
-            let a = run_json_cmd("crictl", &["images", "-o", "json"]);
-            let b = run_json_cmd("crictl", &["ps", "-a", "-o", "json"]);
+            let a = super::kube::run_crictl(&["images", "-o", "json"]);
+            let b = super::kube::run_crictl(&["ps", "-a", "-o", "json"]);
             match (a, b) {
-                (Ok(ij), Ok(pj)) => plan_cri_images(def, &ij, &pj),
+                (Ok(ij), Ok(pj)) => {
+                    let mut p = plan_cri_images(def, &ij, &pj);
+                    let gc = std::fs::read_to_string(super::kube::KUBELET_CONFIG)
+                        .ok()
+                        .map(|t| super::kube::parse_kubelet_gc(&t));
+                    super::kube::promote_cri(&mut p, &super::kube::crictl_prefix(), gc.as_ref());
+                    p
+                }
                 _ => finalize_runtime(
                     summary_row(def, PathBuf::from(target)),
                     Err("crictl API query failed".into()),

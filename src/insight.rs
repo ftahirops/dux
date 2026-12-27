@@ -67,9 +67,25 @@ pub struct Biggest {
     pub snapshot_at: Option<i64>,
 }
 
+#[cfg(test)]
 pub fn biggest(root: &str, threads: usize, n: usize, min_bytes: u64) -> Result<Biggest> {
+    biggest_aged(root, threads, n, min_bytes, Default::default())
+}
+
+/// `biggest` limited to files whose age (mtime) passes `age`; the filter
+/// runs before the top-N cut, so N old files are listed when they exist.
+pub fn biggest_aged(
+    root: &str,
+    threads: usize,
+    n: usize,
+    min_bytes: u64,
+    age: crate::agefilter::AgeFilter,
+) -> Result<Biggest> {
+    let now0 = crate::util::now_secs();
     let opts = WalkOptions {
-        filter: Some(Box::new(move |f: &FileView| f.bytes >= min_bytes)),
+        filter: Some(Box::new(move |f: &FileView| {
+            f.bytes >= min_bytes && age.matches(f.mtime, now0)
+        })),
         max_found: 500_000,
         progress: None,
         ..Default::default()
@@ -84,7 +100,7 @@ pub fn biggest(root: &str, threads: usize, n: usize, min_bytes: u64) -> Result<B
             let files = c
                 .found
                 .into_iter()
-                .filter(|f| f.bytes >= min_bytes)
+                .filter(|f| f.bytes >= min_bytes && age.matches(f.mtime, now))
                 .collect();
             (c.tree, files, Some(c.at))
         }

@@ -899,6 +899,7 @@ pub fn allowed(item: &Item) -> Result<()> {
 pub fn check(item: &Item) -> Result<String> {
     allowed(item)?;
     crate::refuse_unless!(!kill_switch_active(), "actions disabled by {KILL_SWITCH}");
+    crate::gitbloat::precheck(&item.action)?;
     match &item.action {
         Action::Run { program, args } => {
             // runuser -u USER -- env VAR=... TOOL ARGS: the tool is the first
@@ -1164,6 +1165,8 @@ pub(crate) fn action_audit_label(a: &Action) -> String {
 pub fn apply(item: &Item) -> Result<()> {
     allowed(item)?;
     crate::refuse_unless!(!kill_switch_active(), "actions disabled by {KILL_SWITCH}");
+    // A `git gc` re-checks rebase/merge state and git locks at run time.
+    crate::gitbloat::precheck(&item.action)?;
     let label = action_audit_label(&item.action);
     let planned: u64 = match &item.action {
         Action::RemoveFiles { paths } => paths.len() as u64,

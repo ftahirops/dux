@@ -127,7 +127,7 @@ fn set_report_only_defaults(p: &mut InstancePlan, policy: &FilePolicy) {
     }
 }
 
-fn fill_user_files(
+pub(crate) fn fill_user_files(
     p: &mut InstancePlan,
     def: &CleanerDef,
     policy: &FilePolicy,
@@ -1478,8 +1478,8 @@ pub fn coverage_audits() -> Vec<CoverageAudit> {
         mk("npm_cache", ".npm/_cacache content blobs (no tmp/index-v5) 30d+", "hardlinks, symlinks, node_modules, active npm/node or open files", "selective file plan"),
         mk("pip_cache", ".cache/pip files 30d+", "virtualenvs outside cache, hardlinks, sqlite/locks, active pip/uv", "selective file plan"),
         mk("apt_autoclean", "apt-get -s autoclean Del/Remv obsolete archives >=16MiB", "busy dpkg/apt locks, protected paths, mismatched fresh package-set parity", "LC_ALL=C -s simulation; native manual apply only"),
-        mk("apt_autoremove_preview", "apt-get -s autoremove package list (report only)", "Essential/required, protected file, all linux-image/modules/headers, busy locks", "strict Remv grammar; no Action emitted"),
-        mk("pacman_cache_preview", "paccache -d -k 2 -vv --nocolor candidates in /var/cache/pacman/pkg", "packages leaving <2 versions, non-cache paths, active pacman/db.lck lock", "verified pacman-contrib 1.13.1 output grammar; report-only"),
+        mk("apt_autoremove_preview", "apt-get -s autoremove package list; apt-get autoremove --purge -y (CAUTION, manual)", "Essential/required, protected file, all linux-image/modules/headers, busy locks, a grown or changed list at apply", "strict Remv grammar; fresh screened re-simulation at apply"),
+        mk("pacman_cache_preview", "paccache -d -k 2 -vv --nocolor candidates in /var/cache/pacman/pkg", "packages leaving <2 versions, non-cache paths, active pacman/db.lck lock", "verified pacman-contrib 1.13.1 output grammar; paccache -r -k 2 after a fresh dry run at apply"),
         mk("yarn_cache", "~/.cache/yarn files 30d+", "project .yarn/cache zero-install dirs (never targeted), hardlinks, active yarn/node", "selective file plan"),
         mk("pnpm_store", "~/.local/share/pnpm/store files 30d+ report-only", "linked store files (nlink>1 skipped); report-only so shared-link store never modified", "report-only plan with explicit rating"),
         mk("bun_cache", "~/.bun/install/cache files 30d+", "global node_modules installs outside cache, hardlinks, active bun", "selective file plan"),
@@ -1492,8 +1492,8 @@ pub fn coverage_audits() -> Vec<CoverageAudit> {
         mk("gradle_cache", "~/.gradle/caches files 30d+", "daemon/ and notifications/ dirs, daemon and gradle lock files, java/gradle processes, hardlinks", "selective file plan with lock probes"),
         mk("maven_cache", "~/.m2/repository *.jar/*.pom/*.aar/*.war 30d+", "directories with maven-metadata-local.xml (local mvn install output), lock files, active mvn", "selective file plan preserving local artifacts"),
         mk("dnf_cache_preview", "*.rpm archives under /var/cache/libdnf5 and /var/cache/dnf >=16MiB (report-only)", "solv/sqlite metadata, repodata files, busy dnf/rpm processes; dnf clean has no dry-run", "verified Fedora 43 DNF5 layout; report-only"),
-        mk("dnf_obsolete_preview", "installed obsoleted RPMs from `dnf -q --cacheonly list --obsoletes` (report-only)", "core RPMs (glibc/bash/systemd/rpm...), kernel packages, protected file list, busy dnf", "verified Fedora 43 LC_ALL=C grammar; fixed argv cache-only"),
-        mk("zypper_cache_preview", "*.rpm archives strictly inside /var/cache/zypp/packages >=16MiB (report-only)", "solv/ and raw/ metadata caches, non-rpm files, busy zypper/rpm", "verified openSUSE 15.6 archive layout and zypper clean scope; report-only"),
+        mk("dnf_obsolete_preview", "installed obsoleted RPMs from `dnf -q --cacheonly list --obsoletes`; dnf remove of exactly those", "core RPMs (glibc/bash/systemd/rpm...), kernel packages, protected file list, busy dnf, anything another package requires (rpm -e --test)", "verified Fedora 43 LC_ALL=C grammar; fixed argv cache-only; exact set rechecked at apply"),
+        mk("zypper_cache_preview", "*.rpm archives in /var/cache/zypp/packages >=16MiB gate; zypper clean --all frees the whole /var/cache/zypp", "busy zypper/rpm or zypp.pid lock; metadata loss documented (next refresh re-downloads)", "verified openSUSE 15.6 archive layout; whole-cache measured estimate"),
         mk("apt_lists_preview", "files in /var/lib/apt/lists >=7d (report-only)", "partial/ and lock; offline impact documented; never executed", "CAUTION report-only with apt-get update recovery text"),
         mk("composer_cache", "~/.cache/composer files 30d+", "vcs/ and git/ clone dirs, composer.lock in projects (outside cache), hardlinks, active composer", "selective file plan"),
         mk("ci_github_actions", "registered GHA <runner>/.runner + _work/<job> dirs idle 7d+", "reserved _tool/_actions/_temp/_diag, .git, .docker, artifacts, credential filenames, job locks, Runner.Worker", "workspace lease/idle/credential rules verified in fixtures"),
@@ -1504,10 +1504,23 @@ pub fn coverage_audits() -> Vec<CoverageAudit> {
         mk("docker_runtime_preview", "`docker system df` daemon API reclaimable summary (report-only)", "/var/lib/docker never traversed; named volumes/containers not auto-targeted (A6.8-13, A6.24)", "runtime JSON parser fixtures + live runtime API when daemon present"),
         mk("podman_runtime_preview", "`podman system df --format json` API summary (report-only)", "/var/lib/containers never traversed; A6 exclusions preserved in legacy surfaces", "runtime JSON parser fixtures"),
         mk("buildkit_runtime_preview", "Build Cache row from `docker system df` API (report-only)", "internal overlay/snapshot stores never traversed", "runtime API summary parser fixtures"),
-        mk("containerd_runtime_preview", "`crictl images -o json` and `crictl ps -a -o json` unreferenced CRI images (report-only)", "images referenced by any running or stopped container kept; internal containerd store never walked", "CRI JSON parser fixtures"),
+        mk("containerd_runtime_preview", "`crictl images -o json` vs `crictl ps -a -o json` unreferenced CRI images; crictl rmi --prune", "images of any running or stopped container and pinned images kept; containerd store never walked; grown set refused at apply", "CRI JSON parser fixtures; kubelet image GC thresholds as advice"),
         mk("terraform_cache", "~/.terraform.d/plugin-cache report-only; .terraform/providers selector guard tested", ".tfstate, .tfstate.backup, *.tfvars, credentials.tfrc.json, .terraform/terraform.tfstate, modules.json", "infra_secret_or_state_path tests; report-only"),
         mk("ansible_cache", "~/.ansible/tmp files 7d+", "inventories, group_vars/host_vars, vault secrets, collections, playbooks outside tmp", "selective file plan on tmp dir only"),
         mk("pulumi_plugins", "~/.pulumi/plugins files 30d+", "~/.pulumi/stacks state/secrets never selected; A6.26 project .pulumi stays separate legacy RISKY typed warning", "selective file plan + PULUMI_WARNING regression check"),
+        mk("kubelet_pod_logs", "/var/log/pods/<ns>_<pod>_<uid> logs of pod UIDs crictl pods no longer lists, 1d+", "live pods' logs, unreadable or empty pod list while a kubelet runs, open files, non-log names", "crictl pods JSON fixtures; one instance per dead pod"),
+        mk("kubelet_emptydir_orphans", "/var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~empty-dir files of deleted pods", "running pods, pod folders changed in the last day, emptyDir on its own mount, open or in-use files", "crictl pods JSON fixtures; same-device check"),
+        mk("yum_clean", "/var/cache/yum on yum-only systems; yum clean all", "dnf systems (yum = dnf), busy yum or yum.pid lock, below 16 MiB", "measured cache tree"),
+        mk("flatpak_unused", "system Flatpak runtimes no app uses; flatpak uninstall --unused", "extensions (GL, Locale, Debug...) left out of the estimate, runtimes sharing a used runtime's name, a grown set at apply", "flatpak list fixtures (GLib sizes)"),
+        mk("rpm_old_kernels", "kernels beyond the newest installonly_limit (min 2); dnf remove --oldinstallonly", "the running kernel (refused outright), unknown running kernel, yum-only hosts (report only), busy dnf", "rpm -q kernel-core fixtures; running-kernel refusal tests"),
+        mk("browser_cache", "~/.cache/google-chrome and ~/.cache/chromium files 7d+", "profiles, cookies, history and logins in ~/.config, running browser, open files", "selective file plan"),
+        mk("firefox_cache2", "~/.cache/mozilla/firefox/<profile>/cache2 files 7d+", "~/.mozilla profiles never targeted, running firefox, open files", "selective file plan per profile"),
+        mk("ide_server_old", "~/.vscode-server or ~/.cursor-server bin/<commit> and cli/servers versions except the newest", "the newest version, any version a process runs from, works in or has open", "one instance per old version"),
+        mk("vscode_server_data", "~/.vscode-server/data/CachedExtensionVSIXs and logs files 7d+", "User settings, extensions, globalStorage and every other data folder; open logs", "selective file plan on two folders only"),
+        mk("jetbrains_cache", "~/.cache/JetBrains/<product> files 30d+", "recently used products, open files, running backends", "selective file plan per product"),
+        mk("mysql_binlogs", "SHOW BINARY LOGS older than 7 days by file mtime; PURGE BINARY LOGS BEFORE NOW() - INTERVAL 7 DAY (RISKY)", "the current log, replicas still reading or registered but disconnected, unknown facts; no password ever passed", "SHOW BINARY LOGS and processlist fixtures"),
+        mk("pg_replication_slot", "one inactive replication slot; pg_drop_replication_slot as postgres (RISKY, typed slot name)", "active slots, invalid names, pg_wal never deleted directly", "pg_replication_slots fixtures"),
+        mk("pg_wal_report", "pg_wal size, inactive slots holding WAL, archive_command failures (report only)", "never deletes WAL; pg_archivecleanup only suggested", "pg_ls_waldir and pg_stat_archiver fixtures"),
         mk("hf_cache", "unreferenced blobs + stale >=14d .incomplete files in HF hub blobs/", "snapshot-referenced blobs (resolved from snapshot symlinks), refs/, non-hex metadata, open transfers (fd/mmap check)", "symlink reference graph fixtures without following external links"),
     ]
 }

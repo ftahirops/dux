@@ -113,12 +113,12 @@ scope = "system"
     r#"
 schema = 1
 id = "builtin.apt-autoremove-preview"
-revision = 1
-name = "APT unused dependency preview (report only)"
+revision = 2
+name = "APT unused dependencies (autoremove --purge)"
 category = "package_obsolete"
 provider = "apt_autoremove_preview"
 safety = "caution"
-summary = "Preview apt autoremove packages (report-only; never auto-applied)"
+summary = "Remove packages apt-get -s autoremove lists, after screening; kernels, essential and protected packages refuse the plan"
 recovery = "Reinstall explicitly if a listed dependency is still needed"
 auto = false
 
@@ -140,12 +140,12 @@ scope = "system"
     r#"
 schema = 1
 id = "builtin.pacman-cache-preview"
-revision = 1
-name = "Pacman old package cache (report only)"
+revision = 2
+name = "Pacman old package cache (paccache -rk2)"
 category = "package_caches"
 provider = "pacman_cache_preview"
 safety = "caution"
-summary = "Preview paccache -d -k 2 candidates keeping at least 2 versions per package"
+summary = "Remove the paccache -d -k 2 candidates with paccache -r -k 2, keeping at least 2 versions per package"
 recovery = "Arch packages can be re-downloaded from pacman mirrors when online"
 auto = false
 
@@ -491,12 +491,12 @@ scope = "system"
     r#"
 schema = 1
 id = "builtin.dnf-obsolete-preview"
-revision = 1
-name = "DNF obsoleted packages (report only)"
+revision = 2
+name = "DNF obsoleted packages"
 category = "package_obsolete"
 provider = "dnf_obsolete_preview"
 safety = "caution"
-summary = "Preview installed obsoleted RPM packages from cache-only DNF5 simulation; never removes kernels or core RPMs"
+summary = "Remove installed obsoleted RPM packages nothing depends on (rpm -e --test); never kernels or core RPMs"
 recovery = "Reinstall explicitly with dnf if an obsoleted package is still needed"
 auto = false
 
@@ -518,13 +518,13 @@ scope = "system"
     r#"
 schema = 1
 id = "builtin.zypper-cache-preview"
-revision = 1
-name = "Zypper package archive cache (report only)"
+revision = 2
+name = "Zypper caches (zypper clean --all)"
 category = "package_caches"
 provider = "zypper_cache_preview"
 safety = "caution"
-summary = "Preview *.rpm archives strictly inside /var/cache/zypp/packages (metadata and web roots excluded)"
-recovery = "zypper re-downloads package archives on next install; run `sudo zypper clean` yourself to clear package cache"
+summary = "Clear package archives and repository metadata under /var/cache/zypp with zypper clean --all"
+recovery = "zypper re-downloads archives on install and metadata on the next refresh (needs repository access)"
 auto = false
 
 [detect]
@@ -815,12 +815,12 @@ scope = "system"
     r#"
 schema = 1
 id = "builtin.containerd-runtime-preview"
-revision = 1
-name = "Containerd unused CRI images (report only)"
+revision = 2
+name = "Containerd/Kubernetes unused CRI images (crictl rmi --prune)"
 category = "containers"
 provider = "containerd_runtime_preview"
 safety = "caution"
-summary = "Report CRI images not referenced by any container via `crictl` API (respects snapshot refs; never traverses containerd store)"
+summary = "Remove CRI images no running or stopped container uses with crictl rmi --prune (pinned images kept; containerd store never walked)"
 recovery = "Images can be pulled again from their registry by containerd when needed"
 auto = false
 
@@ -946,5 +946,410 @@ minimum_bytes = 104857600
 processes = []
 lock_files = []
 scope = "owner"
+"#,
+    r#"
+schema = 1
+id = "builtin.kubelet-dead-pod-logs"
+revision = 1
+name = "Kubernetes logs of pods that no longer exist"
+category = "logs"
+provider = "kubelet_pod_logs"
+safety = "safe"
+summary = "Remove container logs under /var/log/pods of pods crictl no longer lists (1+ day old); live pods' logs are never touched"
+recovery = "Not needed: the pod is gone; its logs are history only"
+auto = false
+
+[detect]
+scope = "approved_cache"
+root_id = "system-pod-logs"
+relative_path = "pods"
+requires_tools = []
+
+[retention]
+minimum_age_days = 1
+minimum_bytes = 1048576
+
+[activity]
+processes = []
+lock_files = []
+scope = "system"
+"#,
+    r#"
+schema = 1
+id = "builtin.kubelet-orphan-emptydir"
+revision = 1
+name = "Kubernetes emptyDir volumes of deleted pods"
+category = "containers"
+provider = "kubelet_emptydir_orphans"
+safety = "caution"
+summary = "Remove files in emptyDir volumes of pod UIDs crictl no longer lists, idle 1+ day, never on a mount and never of a running pod"
+recovery = "emptyDir data lives only as long as its pod; a recreated pod starts with an empty volume"
+auto = false
+
+[detect]
+scope = "approved_cache"
+root_id = "system-kubelet-pods"
+relative_path = "pods"
+requires_tools = []
+
+[retention]
+minimum_age_days = 1
+minimum_bytes = 1048576
+
+[activity]
+processes = []
+lock_files = []
+scope = "system"
+"#,
+    r#"
+schema = 1
+id = "builtin.yum-clean"
+revision = 1
+name = "YUM caches (yum clean all)"
+category = "package_caches"
+provider = "yum_clean"
+safety = "safe"
+summary = "Clear /var/cache/yum with yum clean all on yum-only systems (RHEL/CentOS 7)"
+recovery = "yum downloads metadata and packages again when needed (needs repository access)"
+auto = false
+
+[detect]
+scope = "approved_cache"
+root_id = "system-yum"
+relative_path = "yum"
+requires_tools = []
+
+[retention]
+minimum_age_days = 1
+minimum_bytes = 16777216
+
+[activity]
+processes = ["yum"]
+lock_files = []
+scope = "system"
+"#,
+    r#"
+schema = 1
+id = "builtin.flatpak-unused"
+revision = 1
+name = "Unused Flatpak runtimes (flatpak uninstall --unused)"
+category = "package_obsolete"
+provider = "flatpak_unused"
+safety = "caution"
+summary = "Remove system Flatpak runtimes and extensions no installed app uses with flatpak uninstall --unused"
+recovery = "flatpak install brings a runtime back if an app needs it again (needs remote access)"
+auto = false
+
+[detect]
+scope = "approved_cache"
+root_id = "system-flatpak"
+relative_path = "flatpak"
+requires_tools = []
+
+[retention]
+minimum_age_days = 1
+minimum_bytes = 16777216
+
+[activity]
+processes = ["flatpak"]
+lock_files = []
+scope = "system"
+"#,
+    r#"
+schema = 1
+id = "builtin.rpm-old-kernels"
+revision = 1
+name = "Old RPM kernels (dnf remove --oldinstallonly)"
+category = "package_obsolete"
+provider = "rpm_old_kernels"
+safety = "caution"
+summary = "Remove kernels older than the newest N (installonly_limit, at least 2); the running kernel is always kept"
+recovery = "Reinstall an older kernel with dnf install kernel-<version> if it is needed for a fallback boot"
+auto = false
+
+[detect]
+scope = "approved_cache"
+root_id = "system-boot"
+relative_path = "boot"
+requires_tools = []
+
+[retention]
+minimum_age_days = 1
+minimum_bytes = 0
+
+[activity]
+processes = ["dnf", "rpm"]
+lock_files = []
+scope = "system"
+"#,
+    r#"
+schema = 1
+id = "builtin.chrome-cache"
+revision = 1
+name = "Google Chrome disk cache"
+category = "tool_caches"
+provider = "browser_cache"
+safety = "safe"
+summary = "Remove Chrome cache files under ~/.cache/google-chrome (7+ days); profiles, cookies and history in ~/.config are never touched"
+recovery = "Chrome downloads cached web content again on demand"
+auto = false
+
+[detect]
+scope = "user_home"
+relative_path = ".cache/google-chrome"
+requires_tools = []
+marker = [".cache/google-chrome"]
+
+[retention]
+minimum_age_days = 7
+minimum_bytes = 16777216
+
+[activity]
+processes = ["chrome", "chromium"]
+lock_files = []
+scope = "owner"
+"#,
+    r#"
+schema = 1
+id = "builtin.chromium-cache"
+revision = 1
+name = "Chromium disk cache"
+category = "tool_caches"
+provider = "browser_cache"
+safety = "safe"
+summary = "Remove Chromium cache files under ~/.cache/chromium (7+ days); profiles, cookies and history in ~/.config are never touched"
+recovery = "Chromium downloads cached web content again on demand"
+auto = false
+
+[detect]
+scope = "user_home"
+relative_path = ".cache/chromium"
+requires_tools = []
+marker = [".cache/chromium"]
+
+[retention]
+minimum_age_days = 7
+minimum_bytes = 16777216
+
+[activity]
+processes = ["chrome", "chromium"]
+lock_files = []
+scope = "owner"
+"#,
+    r#"
+schema = 1
+id = "builtin.firefox-cache"
+revision = 1
+name = "Firefox disk cache (cache2 only)"
+category = "tool_caches"
+provider = "firefox_cache2"
+safety = "safe"
+summary = "Remove Firefox cache2 files under ~/.cache/mozilla/firefox/<profile>/cache2 (7+ days); profiles in ~/.mozilla are never touched"
+recovery = "Firefox downloads cached web content again on demand"
+auto = false
+
+[detect]
+scope = "user_home"
+relative_path = ".cache/mozilla/firefox"
+requires_tools = []
+marker = [".cache/mozilla/firefox"]
+
+[retention]
+minimum_age_days = 7
+minimum_bytes = 16777216
+
+[activity]
+processes = ["firefox"]
+lock_files = []
+scope = "owner"
+"#,
+    r#"
+schema = 1
+id = "builtin.vscode-server-old"
+revision = 1
+name = "Old VS Code Server versions"
+category = "tool_caches"
+provider = "ide_server_old"
+safety = "caution"
+summary = "Remove files of ~/.vscode-server/bin/<commit> and cli/servers versions except the newest; a version any process uses is kept"
+recovery = "VS Code downloads its server again on the next remote connection (needs internet access)"
+auto = false
+
+[detect]
+scope = "user_home"
+relative_path = ".vscode-server"
+requires_tools = []
+marker = [".vscode-server"]
+
+[retention]
+minimum_age_days = 7
+minimum_bytes = 1048576
+
+[activity]
+processes = []
+lock_files = []
+scope = "owner"
+"#,
+    r#"
+schema = 1
+id = "builtin.cursor-server-old"
+revision = 1
+name = "Old Cursor server versions"
+category = "tool_caches"
+provider = "ide_server_old"
+safety = "caution"
+summary = "Remove files of ~/.cursor-server/bin/<commit> and cli/servers versions except the newest; a version any process uses is kept"
+recovery = "Cursor downloads its server again on the next remote connection (needs internet access)"
+auto = false
+
+[detect]
+scope = "user_home"
+relative_path = ".cursor-server"
+requires_tools = []
+marker = [".cursor-server"]
+
+[retention]
+minimum_age_days = 7
+minimum_bytes = 1048576
+
+[activity]
+processes = []
+lock_files = []
+scope = "owner"
+"#,
+    r#"
+schema = 1
+id = "builtin.vscode-server-cache"
+revision = 1
+name = "VS Code Server cached VSIX files and logs"
+category = "tool_caches"
+provider = "vscode_server_data"
+safety = "safe"
+summary = "Remove ~/.vscode-server/data/CachedExtensionVSIXs and old logs (7+ days); settings, extensions and state stay"
+recovery = "Not needed: VSIX downloads are re-fetched when an extension is installed again; logs are history only"
+auto = false
+
+[detect]
+scope = "user_home"
+relative_path = ".vscode-server/data"
+requires_tools = []
+marker = [".vscode-server/data"]
+
+[retention]
+minimum_age_days = 7
+minimum_bytes = 1048576
+
+[activity]
+processes = []
+lock_files = []
+scope = "owner"
+"#,
+    r#"
+schema = 1
+id = "builtin.jetbrains-cache"
+revision = 1
+name = "JetBrains IDE and remote-dev caches"
+category = "tool_caches"
+provider = "jetbrains_cache"
+safety = "caution"
+summary = "Remove files under ~/.cache/JetBrains/<product> unused for 30+ days (old versions, indexes, remote-dev backends)"
+recovery = "The IDE rebuilds indexes and downloads its remote backend again (slower first start)"
+auto = false
+
+[detect]
+scope = "user_home"
+relative_path = ".cache/JetBrains"
+requires_tools = []
+marker = [".cache/JetBrains"]
+
+[retention]
+minimum_age_days = 30
+minimum_bytes = 16777216
+
+[activity]
+processes = []
+lock_files = []
+scope = "owner"
+"#,
+    r#"
+schema = 1
+id = "builtin.mysql-binlogs"
+revision = 1
+name = "MySQL/MariaDB binary logs older than 7 days"
+category = "logs"
+provider = "mysql_binlogs"
+safety = "risky"
+summary = "PURGE BINARY LOGS BEFORE NOW() - INTERVAL 7 DAY through the local mysql client; the current log is kept and lagging replicas refuse the plan"
+recovery = "Purged binary logs are gone: point-in-time recovery and new replicas need a fresh full backup"
+auto = false
+
+[detect]
+scope = "approved_cache"
+root_id = "system-mysql"
+relative_path = "binlog"
+requires_tools = []
+
+[retention]
+minimum_age_days = 7
+minimum_bytes = 0
+
+[activity]
+processes = []
+lock_files = []
+scope = "system"
+"#,
+    r#"
+schema = 1
+id = "builtin.pg-inactive-slot"
+revision = 1
+name = "PostgreSQL inactive replication slot"
+category = "logs"
+provider = "pg_replication_slot"
+safety = "risky"
+summary = "Drop one inactive replication slot that holds WAL; typed confirmation of the slot name; pg_wal files are never deleted directly"
+recovery = "The replica or consumer that used the slot must be re-synchronized (new base backup or re-subscribe)"
+auto = false
+
+[detect]
+scope = "approved_cache"
+root_id = "system-postgresql"
+relative_path = "pg_replslot"
+requires_tools = []
+
+[retention]
+minimum_age_days = 1
+minimum_bytes = 0
+
+[activity]
+processes = []
+lock_files = []
+scope = "system"
+"#,
+    r#"
+schema = 1
+id = "builtin.pg-wal-report"
+revision = 1
+name = "PostgreSQL WAL size, slots and archiver (report only)"
+category = "logs"
+provider = "pg_wal_report"
+safety = "caution"
+summary = "Report pg_wal size, inactive replication slots holding WAL and archive_command failures; never deletes WAL"
+recovery = "Nothing is changed; fix archive_command or drop a stale slot and PostgreSQL recycles WAL itself"
+auto = false
+
+[detect]
+scope = "approved_cache"
+root_id = "system-postgresql"
+relative_path = "pg_wal"
+requires_tools = []
+
+[retention]
+minimum_age_days = 1
+minimum_bytes = 0
+
+[activity]
+processes = []
+lock_files = []
+scope = "system"
 "#,
 ];

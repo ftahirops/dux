@@ -20,9 +20,28 @@ pub enum ConfirmMethod {
     TypedPath(String),
 }
 
-/// Expected typed confirmation token: exact native target path string.
+/// Expected typed confirmation token: the plan's explicit token (such as a
+/// replication slot name) or else the exact native target path string.
 pub fn expected_confirmation(plan: &InstancePlan) -> String {
-    plan.target.to_string_lossy().into_owned()
+    match &plan.confirm_token {
+        Some(t) => t.clone(),
+        None => plan.target.to_string_lossy().into_owned(),
+    }
+}
+
+/// How to apply an eligible plan after its preview; `None` when it never
+/// executes. RISKY plans are never applied with `--yes`.
+pub fn apply_hint(plan: &InstancePlan) -> Option<String> {
+    if plan.report_only {
+        return None;
+    }
+    if plan.safety == RuleSafety::Risky || plan.origin == OriginKind::Local {
+        return Some(format!(
+            "to apply, pass --confirm '{}' (typed exactly) or --interactive on a terminal",
+            expected_confirmation(plan)
+        ));
+    }
+    Some("to apply this built-in plan, pass --yes (or --confirm <exact target path>)".into())
 }
 
 pub fn verify_confirmation(
@@ -48,14 +67,23 @@ pub fn verify_confirmation(
             if plan.origin != OriginKind::Builtin {
                 return Err("local rules cannot use --yes; use --confirm <exact-target-path> or --interactive typed confirmation".into());
             }
+            if plan.safety == RuleSafety::Risky {
+                return Err(format!(
+                    "RISKY rule `{}` needs typed confirmation: --confirm '{}' or --interactive",
+                    plan.id,
+                    expected_confirmation(plan)
+                ));
+            }
             Ok("yes_flag")
         }
         ConfirmMethod::TypedPath(input) => {
             let want = expected_confirmation(plan);
             if input.trim().is_empty() || input != &want {
-                return Err(
-                    "typed confirmation does not exactly match the instance target path".into(),
-                );
+                return Err(if plan.confirm_token.is_some() {
+                    "typed confirmation does not exactly match the required text".into()
+                } else {
+                    "typed confirmation does not exactly match the instance target path".into()
+                });
             }
             Ok("typed_target")
         }
@@ -119,7 +147,12 @@ fn warning_lines(p: &InstancePlan) -> String {
         s.push_str("WARNING: review recovery and never-touch rules before confirming. Deleting cache data requires the documented application recovery procedure.\n");
     }
     s.push_str(&format!(
-        "type this exact target path to confirm: {}\n",
+        "type this exact {} to confirm: {}\n",
+        if p.confirm_token.is_some() {
+            "text"
+        } else {
+            "target path"
+        },
         expected_confirmation(p)
     ));
     s
@@ -306,6 +339,7 @@ pub fn bind_to_preview(
         || fresh.base_dir != preview.base_dir
         || fresh.activity != preview.activity
         || fresh.choice_group != preview.choice_group
+        || fresh.confirm_token != preview.confirm_token
     {
         return changed("rule policy");
     }

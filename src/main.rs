@@ -1,3 +1,4 @@
+mod agefilter;
 mod api;
 mod attrib;
 mod auto;
@@ -11,6 +12,7 @@ mod docker;
 mod dupes;
 mod fix;
 mod gather;
+mod gitbloat;
 mod insight;
 mod journal;
 mod live;
@@ -204,6 +206,12 @@ enum Cmd {
         /// Only list files at least this big
         #[arg(long, default_value = "50M")]
         min: String,
+        /// Only files unchanged for at least this long (90d, 2w, 6m, 1y)
+        #[arg(long, value_name = "AGE")]
+        older_than: Option<String>,
+        /// Only files changed within this long (d, w, m or y)
+        #[arg(long, value_name = "AGE")]
+        newer_than: Option<String>,
         #[arg(long, default_value_t = 4)]
         threads: usize,
         #[command(flatten)]
@@ -756,13 +764,11 @@ fn run_cleaners(op: CleanersOp, json: bool) -> Result<()> {
                         p.eligible_files(),
                         eb
                     );
-                    if p.origin == cleaners::schema::OriginKind::Local {
-                        println!(
-                            "to apply this local rule, pass --confirm '{}' (exact target path) or --interactive on a terminal",
-                            p.target.to_string_lossy()
-                        );
-                    } else if !p.report_only {
-                        println!("to apply this built-in plan, pass --yes (or --confirm <exact target path>)");
+                    if !p.manual_hint.is_empty() {
+                        println!("{}", clean_text(&p.manual_hint));
+                    }
+                    if let Some(h) = cleaners::apply::apply_hint(p) {
+                        println!("{h}");
                     }
                 }
                 return Ok(());
@@ -821,21 +827,10 @@ fn run_cleaners(op: CleanersOp, json: bool) -> Result<()> {
                     }
                 })
             };
-            // `plan` is the confirmed preview: the package set apt would
-            // remove now must be a non-empty subset of the one shown (same
-            // names and versions), never broader or replaced.
-            let mut native_recheck = |plan: &cleaners::preview::InstancePlan| {
-                let shown: std::collections::HashSet<&(String, Option<String>)> =
-                    plan.packages.iter().collect();
-                match cleaners::pkg::simulate_apt("autoclean") {
-                    Ok(fresh) => {
-                        let v: Vec<(String, Option<String>)> =
-                            fresh.into_iter().map(|c| (c.name, c.version)).collect();
-                        !v.is_empty() && v.iter().all(|p| shown.contains(p))
-                    }
-                    Err(_) => false,
-                }
-            };
+            // `plan` is the confirmed preview: the native command runs only
+            // when a fresh check finds a non-empty subset of what it showed.
+            let mut native_recheck =
+                |plan: &cleaners::preview::InstancePlan| cleaners::extra::recheck(plan);
             let mut audit = |v: serde_json::Value| cleanup::audit(v);
             let rep = cleaners::apply::run_cleaner_apply(
                 p,
@@ -1332,11 +1327,15 @@ fn real_main() -> Result<()> {
             folders,
             long,
             min,
+            older_than,
+            newer_than,
             threads,
             fixes,
         }) => {
             let p = scan_root(&path)?;
-            let b = insight::biggest(&p, threads, top, sentinel::parse_bytes(&min)?)?;
+            let age = agefilter::AgeFilter::parse(older_than.as_deref(), newer_than.as_deref())
+                .map_err(anyhow::Error::msg)?;
+            let b = insight::biggest_aged(&p, threads, top, sentinel::parse_bytes(&min)?, age)?;
             let users = insight::users();
             let now = util::now_secs();
             let folder_rows = || -> Vec<(String, u64)> {
@@ -1361,7 +1360,11 @@ fn real_main() -> Result<()> {
                 }
             );
             if !folders {
-                println!("\nBiggest files");
+                if age.active() {
+                    println!("\nBiggest files {} (age = last change)", age.label());
+                } else {
+                    println!("\nBiggest files");
+                }
                 if b.files.is_empty() {
                     println!("  none over {min}");
                 }
@@ -1435,7 +1438,7 @@ fn real_main() -> Result<()> {
                 .collect();
             fix::offer("the biggest files", s, &fixes)?;
             if !fixes.fix && fixes.select.is_none() {
-                println!("More: -n 30 · --files · --folders · -l (owners, full paths) · dux where <folder>");
+                println!("More: -n 30 · --files · --folders · -l (owners, full paths) · --older-than 90d · dux where <folder>");
             }
         }
         Some(Cmd::Dupes {
@@ -1736,6 +1739,26 @@ fn real_main() -> Result<()> {
                     );
                 }
             }
+            let bloat = gitbloat::scan(&projects, 40);
+            if !bloat.is_empty() {
+                println!(
+                    "\nGit repositories git gc would shrink    loose  garbage  frees about  path"
+                );
+                for b in bloat.iter().take(top) {
+                    println!(
+                        "  {:>7} objects {:>10} {:>8} {:>12}  {}{}",
+                        b.stats.count,
+                        h(b.stats.size_kib.saturating_mul(1024)),
+                        h(b.stats.size_garbage_kib.saturating_mul(1024)),
+                        h(b.estimate),
+                        b.repo,
+                        b.busy
+                            .as_deref()
+                            .map(|w| format!("  [{w}]"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
             let mut s: Vec<fix::Suggestion> = insight::pp_plan(&projects, 0, now)
                 .into_iter()
                 .map(fix::assess)
@@ -1745,6 +1768,7 @@ fn real_main() -> Result<()> {
                     x.title.push_str(" [active project: rebuild needed]");
                 }
             }
+            s.extend(bloat.iter().map(gitbloat::suggestion));
             fix::offer("projects", s, &fixes)?;
         }
         Some(Cmd::Cleaners { op }) => {
