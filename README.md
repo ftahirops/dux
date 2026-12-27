@@ -5,7 +5,7 @@ tells you which folder grew, which process or service is writing it, and the
 cleanup that frees the space, rated SAFE, CAUTION or RISKY.
 
 ```
-dux                 terminal UI: Disk usage, Activity, Usage by group, Cleanup, History
+dux                 terminal UI: Disk usage, Disk map, Activity, Usage by group, Cleanup, History
 dux setup           guided setup: alerts (with a test), thresholds, never-touch, automatic cleanup
 dux doctor /        health report: usage, top folders, known space users, what dux fix frees
 dux where /var      where the space is under any folder, and what grew
@@ -33,9 +33,9 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 `--fresh` walks the disk now.
 
 `dux --version` shows the exact release and commit (for example
-`dux 1.3.0 (<commit>)`).
+`dux 1.3.1 (<commit>)`).
 
-> **Release 1.3.0**, built to the approved specification
+> **Release 1.3.1**, built to the approved specification
 > [docs/SPEC.md](docs/SPEC.md) and cleaner development spec
 > [docs/CLEANER_SPEC.md](docs/CLEANER_SPEC.md). This release ships for x86_64
 > (`.deb`, `.rpm`, static musl binary). Platforms that embed dux: see
@@ -43,6 +43,17 @@ Reports read the sentinel's last snapshot when it is under 75 minutes old;
 
 ## What is new in 1.3
 
+**1.3.1** (fixes):
+- `dux web --token` (or `DUX_WEB_TOKEN`) never prints the token or copies it
+  to a file; only a random token is kept in `/run/dux/web-token` (0600).
+- After a journal vacuum the UI shows the new size at once and measures it
+  again in the background.
+- Projects follow removals: cleaned build output comes off the project's
+  size; a removed project leaves the list.
+- Docker image picks are kept when a confirmation is cancelled.
+- Never-touch checks every file of a cleaner batch, not just their folder.
+
+**1.3.0:**
 - **Disk map** (view 2): the disk as WinDirStat-style blocks; click a block
   to open it, see what it holds underneath.
 - **Multi-select and bulk actions** on Disk usage, Disk map, Logs, Docker and
@@ -492,9 +503,10 @@ never removed).
 
 ```
 dux web --listen 127.0.0.1:8099        # prints the URL with its access token
+dux web --listen 127.0.0.1:8099 --token "$TOKEN"   # your token; never printed or stored
 ```
 
-- **Dashboard:** the same five views, read-only, refreshed every 5 minutes.
+- **Dashboard:** the main views, read-only, refreshed every 5 minutes.
 - **API:** `/api/v1/disks`, `folders`, `biggest`, `logs`, `docker`,
   `projects`, `fixes`, `cleaners` (summary only), `activity`, `history`, `history/folders` and `health`.
   Each returns the same JSON as the matching CLI `--json`; see

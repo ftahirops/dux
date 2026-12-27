@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.1 (unreleased)
+## 1.3.1 (2026-12-27)
 
 - `dux web` with `--token` or `DUX_WEB_TOKEN` no longer prints the token or copies it to `/run/dux/web-token`; only a random token is stored there.
 - After a journal vacuum the UI shows the smaller journal at once and measures it again in the background.
