@@ -24,6 +24,11 @@ pub struct Event {
     pub who: String,
     pub pid: Option<u32>,
     pub message: String,
+    /// Who really logged it, from fields journald sets itself and a sender
+    /// cannot forge: "kernel", "unit:<service>" or "uid:<n>". `who` may come
+    /// from SYSLOG_IDENTIFIER or the process name, which any user can set,
+    /// so rate limits count per `source`, not per `who`.
+    pub source: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,11 +98,21 @@ pub fn classify(line: &str) -> Option<Event> {
             .unwrap_or_else(|| "unknown".into())
     };
     let pid = field("_PID").and_then(|p| p.parse().ok());
+    let unit =
+        field("_SYSTEMD_UNIT").filter(|u| u.ends_with(".service") && !u.starts_with("user@"));
+    let source = if transport_kernel {
+        "kernel".to_string()
+    } else if let Some(u) = unit {
+        format!("unit:{u}")
+    } else {
+        format!("uid:{}", field("_UID").unwrap_or_else(|| "?".into()))
+    };
     Some(Event {
         kind,
         who,
         pid,
         message: message.chars().take(300).collect(),
+        source,
     })
 }
 
@@ -110,6 +125,7 @@ pub fn classify_kmsg(line: &str) -> Option<Event> {
         who: "kernel".into(),
         pid: None,
         message: msg.chars().take(300).collect(),
+        source: "kernel".into(),
     })
 }
 
@@ -117,18 +133,28 @@ pub fn classify_kmsg(line: &str) -> Option<Event> {
 /// journalctl is restarted if it exits, at most once every 30 s.
 pub fn follow() -> Receiver<Event> {
     let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
-    let _ = std::thread::Builder::new()
-        .name("dux-journal".into())
-        .spawn(move || loop {
+    let started = crate::util::spawn_named("dux-journal", move || loop {
+        // A panic while following is logged and the follow starts again.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ran = run_journalctl(&tx);
             if tx.send_probe_closed() {
-                return;
+                return true;
             }
-            if !ran && read_kmsg(&tx) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(30));
-        });
+            !ran && read_kmsg(&tx)
+        }));
+        match r {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(p) => tracing::error!(
+                "following the journal panicked: {}",
+                crate::util::panic_text(&*p)
+            ),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    });
+    if let Err(e) = started {
+        tracing::warn!("cannot follow the journal (no thread): {e}; write failures are not seen");
+    }
     rx
 }
 
@@ -146,6 +172,7 @@ impl Closed for SyncSender<Event> {
             who: String::new(),
             pid: None,
             message: String::new(),
+            source: String::new(),
         }) {
             Ok(()) => false,
             Err(TrySendError::Full(_)) => false,
@@ -175,34 +202,43 @@ fn run_journalctl(tx: &SyncSender<Event>) -> bool {
         return false;
     };
     if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines() {
-            let Ok(line) = line else { break };
-            if let Some(e) = classify(&line) {
-                match tx.try_send(e) {
-                    Ok(()) => {}
-                    // Full: drop the event rather than grow memory.
-                    Err(TrySendError::Full(_)) => {}
-                    Err(TrySendError::Disconnected(_)) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return true;
-                    }
-                }
-            }
-        }
+        forward(BufReader::new(out), tx);
     }
     let _ = child.kill();
     let _ = child.wait();
     true
 }
 
+/// Pass the matching lines of `journalctl -o json` on. Returns true when
+/// the receiver is gone.
+fn forward(r: impl BufRead, tx: &SyncSender<Event>) -> bool {
+    for line in r.lines() {
+        let Ok(line) = line else { break };
+        if let Some(e) = classify(&line) {
+            match tx.try_send(e) {
+                Ok(()) => {}
+                // Full: drop the event rather than grow memory.
+                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => return true,
+            }
+        }
+    }
+    false
+}
+
 /// Follow kernel messages from the end. Returns true when the receiver is gone.
 fn read_kmsg(tx: &SyncSender<Event>) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open("/dev/kmsg") else {
         return false;
     };
     let _ = f.seek(SeekFrom::End(0));
+    read_records(f, tx)
+}
+
+/// Read kmsg records (one per read) and pass the matching ones on.
+/// Returns true when the receiver is gone.
+fn read_records(mut f: impl std::io::Read, tx: &SyncSender<Event>) -> bool {
     let mut buf = vec![0u8; 8192];
     loop {
         // Each read returns one record.
@@ -225,28 +261,92 @@ fn read_kmsg(tx: &SyncSender<Event>) -> bool {
     }
 }
 
-/// Turns events into alerts: one per (kind, who) per 10 minutes, counting
-/// the repeats in between.
-#[derive(Default)]
+/// Turns events into alerts: one per (kind, source) per 10 minutes,
+/// counting the repeats in between, and at most `JOURNAL_MAX_PER_HOUR`
+/// journal alerts in all per hour. Any local user can write a matching line
+/// to the journal, so neither the number of senders nor the names they log
+/// under can flood the alert channels or grow memory.
 pub struct Limiter {
     last: HashMap<(Kind, String), (i64, u32)>,
+    /// When each journal alert of the last hour went out.
+    sent: std::collections::VecDeque<i64>,
+    /// Events held back by the hourly cap since the last alert.
+    held: u32,
+    pub max_per_hour: usize,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Limiter {
+            last: HashMap::new(),
+            sent: Default::default(),
+            held: 0,
+            max_per_hour: JOURNAL_MAX_PER_HOUR,
+        }
+    }
 }
 
 pub const ALERT_GAP: i64 = 600;
+/// Journal-derived alerts per hour, all senders together.
+pub const JOURNAL_MAX_PER_HOUR: usize = 12;
+/// Senders remembered at most; the oldest are forgotten first.
+pub const MAX_SOURCES: usize = 256;
 
 impl Limiter {
+    /// Senders currently remembered.
+    #[cfg(test)]
+    pub fn sources(&self) -> usize {
+        self.last.len()
+    }
+
+    /// Forget senders quiet for an hour, then the oldest, leaving room for one
+    /// more below `MAX_SOURCES`.
+    fn prune(&mut self, now: i64) {
+        self.last.retain(|_, (t, _)| now - *t < 3600);
+        if self.last.len() >= MAX_SOURCES {
+            let mut ages: Vec<((Kind, String), i64)> = self
+                .last
+                .iter()
+                .map(|(k, (t, _))| (k.clone(), *t))
+                .collect();
+            ages.sort_by_key(|(_, t)| *t);
+            // Room for the one about to be added.
+            let extra = self.last.len() + 1 - MAX_SOURCES;
+            for (k, _) in ages.into_iter().take(extra) {
+                self.last.remove(&k);
+            }
+        }
+    }
+
     pub fn alert(&mut self, e: &Event, host: &str, now: i64) -> Option<Alert> {
         if e.who.is_empty() {
             return None;
         }
-        let k = (e.kind, e.who.clone());
+        while self.sent.front().is_some_and(|&t| now - t >= 3600) {
+            self.sent.pop_front();
+        }
+        let src = if e.source.is_empty() {
+            e.who.clone()
+        } else {
+            e.source.clone()
+        };
+        let k = (e.kind, src);
+        if !self.last.contains_key(&k) && self.last.len() >= MAX_SOURCES {
+            self.prune(now);
+        }
         let entry = self.last.entry(k).or_insert((i64::MIN / 2, 0));
         if now - entry.0 < ALERT_GAP {
-            entry.1 += 1;
+            entry.1 = entry.1.saturating_add(1);
+            return None;
+        }
+        if self.sent.len() >= self.max_per_hour {
+            // Over the hourly cap: counted, said in the next alert.
+            self.held = self.held.saturating_add(1);
             return None;
         }
         let repeats = entry.1;
         *entry = (now, 0);
+        self.sent.push_back(now);
         let (severity, what, key) = match e.kind {
             Kind::NoSpace => (
                 Severity::Critical,
@@ -262,11 +362,22 @@ impl Limiter {
             e.pid.map(|p| format!(" (pid {p})")).unwrap_or_default(),
             e.message
         );
+        if let Some(uid) = e.source.strip_prefix("uid:") {
+            // The name is what the sender chose; the user id is not.
+            body.push_str(&format!("\n(logged by user id {uid})"));
+        }
         if repeats > 0 {
             body.push_str(&format!(
                 "\n({repeats} more like this in the previous {} min)",
                 ALERT_GAP / 60
             ));
+        }
+        if self.held > 0 {
+            body.push_str(&format!(
+                "\n({} more journal events were held back by the hourly limit)",
+                self.held
+            ));
+            self.held = 0;
         }
         Some(Alert {
             severity,
@@ -324,6 +435,7 @@ mod tests {
             who: "app.service".into(),
             pid: Some(1),
             message: "write failed: No space left on device".into(),
+            source: "unit:app.service".into(),
         };
         let a = lim.alert(&e, "h", 1000).unwrap();
         assert_eq!(a.key, "enospc:app.service");
@@ -337,5 +449,99 @@ mod tests {
             ..e
         };
         assert!(lim.alert(&probe, "h", 5000).is_none());
+    }
+
+    fn spoof(name: &str, uid: u32) -> Event {
+        classify(&format!(
+            r#"{{"MESSAGE":"x: No space left on device","SYSLOG_IDENTIFIER":"{name}","_COMM":"logger","_UID":"{uid}","_PID":"9"}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_user_cannot_flood_by_logging_under_many_names() {
+        let mut lim = Limiter::default();
+        // One user logs under 50 different names: one alert, since the
+        // limit counts the user id journald recorded, not the chosen name.
+        let a = lim.alert(&spoof("postgres", 1000), "h", 100).unwrap();
+        assert!(a.body.contains("logged by user id 1000"), "{}", a.body);
+        assert_eq!(a.key, "enospc:postgres", "the name is still shown");
+        for i in 0..50 {
+            assert!(lim
+                .alert(&spoof(&format!("app{i}"), 1000), "h", 101)
+                .is_none());
+        }
+        let b = lim
+            .alert(&spoof("again", 1000), "h", 100 + ALERT_GAP)
+            .unwrap();
+        assert!(b.body.contains("50 more like this"), "{}", b.body);
+        assert_eq!(lim.sources(), 1);
+    }
+
+    #[test]
+    fn journal_alerts_have_a_global_hourly_cap_and_a_bounded_memory() {
+        let mut lim = Limiter::default();
+        let mut sent = 0;
+        // Many distinct users (or units): at most the hourly cap goes out.
+        for uid in 0..1000u32 {
+            if lim.alert(&spoof("x", uid), "h", 1000).is_some() {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, JOURNAL_MAX_PER_HOUR);
+        assert!(lim.sources() <= MAX_SOURCES, "{}", lim.sources());
+        // An hour later the cap is free again, and says what was held back.
+        let a = lim.alert(&spoof("y", 5000), "h", 1000 + 3600).unwrap();
+        assert!(
+            a.body.contains("held back by the hourly limit"),
+            "{}",
+            a.body
+        );
+        // Quiet senders are forgotten.
+        lim.prune(1000 + 3 * 3600);
+        assert_eq!(lim.sources(), 0);
+    }
+
+    #[test]
+    fn the_source_comes_from_trusted_fields() {
+        let k = classify(r#"{"MESSAGE":"EXT4-fs error (device sda1): x","_TRANSPORT":"kernel"}"#)
+            .unwrap();
+        assert_eq!(k.source, "kernel");
+        let u = classify(r#"{"MESSAGE":"No space left on device","_SYSTEMD_UNIT":"db.service","SYSLOG_IDENTIFIER":"evil","_UID":"0"}"#)
+            .unwrap();
+        assert_eq!(u.source, "unit:db.service");
+        assert_eq!(
+            classify_kmsg("3,1,2,-;EXT4-fs error x").unwrap().source,
+            "kernel"
+        );
+    }
+
+    #[test]
+    fn journal_lines_and_kmsg_records_are_forwarded_until_the_receiver_goes() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let lines = concat!(
+            r#"{"MESSAGE":"write: No space left on device","_SYSTEMD_UNIT":"a.service","_UID":"0"}"#,
+            "\n",
+            "unrelated\n",
+            r#"{"MESSAGE":"Disk quota exceeded","_COMM":"cp","_UID":"1000"}"#,
+            "\n",
+            r#"{"MESSAGE":"Disk quota exceeded","_COMM":"cp","_UID":"1000"}"#,
+            "\n",
+        );
+        // The third match finds the queue full and is dropped.
+        assert!(!forward(std::io::Cursor::new(lines), &tx));
+        let got: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].kind, got[1].kind), (Kind::NoSpace, Kind::Quota));
+        assert_eq!(got[1].source, "uid:1000");
+        // Records come one per read, like /dev/kmsg; EOF ends the reader.
+        let rec = "3,9,9,-;EXT4-fs error (device sdb1): bad block".as_bytes();
+        assert!(!read_records(rec, &tx));
+        assert_eq!(rx.try_recv().unwrap().kind, Kind::FsError);
+        assert!(!tx.send_probe_closed());
+        drop(rx);
+        assert!(forward(std::io::Cursor::new(lines), &tx), "receiver gone");
+        assert!(read_records(rec, &tx));
+        assert!(tx.send_probe_closed());
     }
 }
