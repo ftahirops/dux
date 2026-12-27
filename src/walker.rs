@@ -194,6 +194,40 @@ const SHARDS: usize = 64;
 /// A filesystem path can be deeper than the stack can recurse; stop well
 /// before stack overflow and count the rest as skipped.
 const MAX_DEPTH: usize = 1024;
+/// Stack of each walk thread. walk_dir recurses once per folder level
+/// (plus rayon's join frames, and stolen jobs run on top of a waiting
+/// thread's stack), so the 2 MiB default overflows long before MAX_DEPTH.
+const WALK_STACK: usize = 32 << 20;
+/// More walk threads than this only add contention (and stack reservations).
+pub const MAX_THREADS: usize = 64;
+
+/// The walk thread count a caller asked for, kept within 1..=MAX_THREADS.
+pub fn clamp_threads(threads: usize) -> usize {
+    threads.clamp(1, MAX_THREADS)
+}
+
+/// The canonical form of a scan root: absolute, symlinks resolved, no
+/// trailing slash or `.`/`..` parts ("/var/" -> "/var", "." -> the working
+/// folder, "/var/run" -> "/run"). Mount skipping, snapshot names and every
+/// reported path depend on it. A path that cannot be resolved (missing, or
+/// not UTF-8 once resolved) is returned lexically normalised instead.
+pub fn canonical_root(root: &str) -> String {
+    if let Ok(p) = std::fs::canonicalize(root) {
+        if let Some(s) = p.to_str() {
+            return s.to_string();
+        }
+    }
+    match std::path::absolute(root) {
+        Ok(p) => crate::protect::normalize(&p.to_string_lossy()),
+        Err(_) => root.to_string(),
+    }
+}
+
+/// An entry that vanished between readdir and stat/open (a temp file, a
+/// log rotated away): normal on a live system, not an error.
+fn vanished(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENOENT)
+}
 
 fn mount_points_under(root: &[u8]) -> HashSet<Vec<u8>> {
     let mut out = HashSet::new();
@@ -323,9 +357,11 @@ fn walk_dir(
     ctx.dirs.fetch_add(1, Ordering::Relaxed);
     let entries = match read_entries(fd) {
         Ok(e) => e,
-        Err(_) => {
-            node.errors += 1;
-            ctx.errors.fetch_add(1, Ordering::Relaxed);
+        Err(e) => {
+            if !vanished(&e) {
+                node.errors += 1;
+                ctx.errors.fetch_add(1, Ordering::Relaxed);
+            }
             return finish(node);
         }
     };
@@ -352,8 +388,10 @@ fn walk_dir(
             }
         }
         let Some(st) = stat_at(fd, &ename) else {
-            node.errors += 1;
-            ctx.errors.fetch_add(1, Ordering::Relaxed);
+            if !vanished(&std::io::Error::last_os_error()) {
+                node.errors += 1;
+                ctx.errors.fetch_add(1, Ordering::Relaxed);
+            }
             continue;
         };
         let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
@@ -468,11 +506,15 @@ fn walk_dir(
             child_path.extend_from_slice(cname.to_bytes());
             let cfd = open_dir_at(fd, &cname);
             if cfd < 0 {
-                ctx.errors.fetch_add(1, Ordering::Relaxed);
+                // Removed since it was listed: keep its last known size, no error.
+                let gone = vanished(&std::io::Error::last_os_error());
+                if !gone {
+                    ctx.errors.fetch_add(1, Ordering::Relaxed);
+                }
                 return DirNode {
                     name: child_name,
                     own_bytes: blocks,
-                    errors: 1,
+                    errors: u32::from(!gone),
                     ..DirNode::default()
                 }
                 .finished();
@@ -608,6 +650,11 @@ pub fn walk_with(root: &str, threads: usize, opts: WalkOptions) -> Result<(Tree,
     let _walking = WalkGuard::new();
     let started_at = crate::util::now_secs();
     let t = Instant::now();
+    // Walk the real folder: "/var/", ".", "a/../b" and symlinked roots
+    // (/var/run) would otherwise give relative or doubled paths, miss the
+    // mount points below them, or fail on O_NOFOLLOW.
+    let canonical = canonical_root(root);
+    let root = canonical.as_str();
     let croot = CString::new(root).context("path contains NUL")?;
     let st = stat_at(libc::AT_FDCWD, &croot).with_context(|| format!("stat {root}"))?;
     let root_bytes = OsStr::new(root).as_bytes().to_vec();
@@ -629,7 +676,8 @@ pub fn walk_with(root: &str, threads: usize, opts: WalkOptions) -> Result<(Tree,
         return Err(std::io::Error::last_os_error()).with_context(|| format!("open {root}"));
     }
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
+        .num_threads(clamp_threads(threads))
+        .stack_size(WALK_STACK)
         .thread_name(|i| format!("dux-walk-{i}"))
         .build()
         .context("building walk thread pool")?;
@@ -1109,6 +1157,108 @@ mod tests {
                 .any(|c| c.path.ends_with("data/b") && c.delta() < 0),
             "the shrinking folder must be found: {ch:?}"
         );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_tree_as_deep_as_max_depth_walks_without_overflowing_the_stack() {
+        let d = tmpdir("deep");
+        let mut p = d.clone();
+        for _ in 0..MAX_DEPTH + 8 {
+            p.push("d");
+        }
+        std::fs::create_dir_all(&p).unwrap();
+        write(&p.join("f"), 5000);
+        for threads in [1, 4] {
+            let t = walk(d.to_str().unwrap(), threads).unwrap();
+            // Folders below MAX_DEPTH are counted as skipped, not walked.
+            assert!(t.stats.errors >= 1, "{:?}", t.stats.errors);
+            assert!(t.stats.dirs as usize > MAX_DEPTH, "{}", t.stats.dirs);
+            let mut n = &t.root;
+            let mut levels = 0;
+            while let Some(c) = n.children.first() {
+                n = c;
+                levels += 1;
+            }
+            assert!(levels > MAX_DEPTH, "{levels}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn scan_roots_are_canonicalised() {
+        let d = tmpdir("canon");
+        std::fs::create_dir_all(d.join("real/sub")).unwrap();
+        write(&d.join("real/sub/f"), 9000);
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        let real = d.join("real").to_str().unwrap().to_string();
+        let canon = std::fs::canonicalize(&real).unwrap();
+        let canon = canon.to_str().unwrap();
+        for form in [
+            format!("{real}/"),
+            format!("{real}/sub/.."),
+            format!("{real}/./"),
+            d.join("link").to_str().unwrap().to_string(),
+        ] {
+            assert_eq!(canonical_root(&form), canon, "{form}");
+            let t = walk(&form, 2).unwrap();
+            assert_eq!(t.root_path, canon, "{form}");
+            assert_eq!(t.stats.errors, 0, "{form}");
+            assert!(t.root.find("sub").is_some(), "{form}");
+            assert!(t.root.total_bytes >= 9000, "{form}");
+        }
+        // Missing paths are normalised lexically and still fail to walk.
+        assert_eq!(canonical_root("/nonexistent-dux/a/../b/"), "/nonexistent-dux/b");
+        assert!(walk("/nonexistent-dux/b", 1).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn relative_roots_become_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        let canon = std::fs::canonicalize(&cwd).unwrap();
+        assert_eq!(canonical_root("."), canon.to_str().unwrap());
+    }
+
+    #[test]
+    fn thread_counts_are_clamped() {
+        assert_eq!(clamp_threads(0), 1);
+        assert_eq!(clamp_threads(4), 4);
+        assert_eq!(clamp_threads(10_000), MAX_THREADS);
+        let d = tmpdir("threads");
+        write(&d.join("f"), 100);
+        assert!(walk(d.to_str().unwrap(), 100_000).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn vanished_entries_are_not_errors() {
+        assert!(vanished(&std::io::Error::from_raw_os_error(libc::ENOENT)));
+        assert!(!vanished(&std::io::Error::from_raw_os_error(libc::EACCES)));
+        // A folder that disappears while being walked: run walks while
+        // another thread creates and removes many entries; no walk may
+        // count the removals as errors.
+        let d = tmpdir("vanish");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = {
+            let (d, stop) = (d.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let sub = d.join(format!("t{}", i % 50));
+                    let _ = std::fs::create_dir_all(sub.join("x"));
+                    let _ = std::fs::write(sub.join("x/f"), b"1");
+                    let _ = std::fs::remove_dir_all(&sub);
+                    i += 1;
+                }
+            })
+        };
+        for _ in 0..30 {
+            let t = walk(d.to_str().unwrap(), 4).unwrap();
+            assert_eq!(t.stats.errors, 0);
+        }
+        stop.store(true, Ordering::Relaxed);
+        churn.join().unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
