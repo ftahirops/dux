@@ -76,6 +76,13 @@ pub enum Action {
     /// identity it had when planned; a file that no longer matches it is
     /// refused at the descriptor-relative unlink.
     RemoveFiles { paths: Vec<PlannedFile> },
+    /// A file or folder the user picked by hand in the TUI's Disk usage
+    /// and confirmed by typing (RISKY). Never planned by dux, never run by
+    /// automatic cleanup. Applied only while it is still the entry that was
+    /// picked (device and inode), and never to a system, never-listed,
+    /// never-touch or mount-point path, through a symlink, or across a
+    /// filesystem (`check_picked`).
+    RemovePicked { path: PathBuf, dev: u64, ino: u64 },
 }
 
 /// One file of a selective plan with the identity it was planned with.
@@ -827,7 +834,9 @@ pub fn open_now() -> HashSet<(u64, u64)> {
 /// The paths an action changes, for never-touch and approved-folder checks.
 pub fn targets(item: &Item) -> Option<Vec<PathBuf>> {
     Some(match &item.action {
-        Action::Remove { path } | Action::RemoveTree { path } => {
+        Action::Remove { path }
+        | Action::RemoveTree { path }
+        | Action::RemovePicked { path, .. } => {
             vec![path.clone()]
         }
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
@@ -838,7 +847,9 @@ pub fn targets(item: &Item) -> Option<Vec<PathBuf>> {
 
 pub fn allowed(item: &Item) -> Result<()> {
     let targets: Vec<PathBuf> = match &item.action {
-        Action::Remove { path } | Action::RemoveTree { path } => {
+        Action::Remove { path }
+        | Action::RemoveTree { path }
+        | Action::RemovePicked { path, .. } => {
             vec![path.clone()]
         }
         Action::RemoveFiles { paths } => paths.iter().map(|f| f.path.clone()).collect(),
@@ -963,6 +974,108 @@ pub fn check(item: &Item) -> Result<String> {
                 crate::util::human(dir_bytes(path) as i64)
             ))
         }
+        Action::RemovePicked { path, dev, ino } => {
+            let dir = check_picked(path, *dev, *ino)?;
+            Ok(format!(
+                "would remove {} {}",
+                if dir { "folder" } else { "file" },
+                path.display()
+            ))
+        }
+    }
+}
+
+/// Every check a hand-picked delete (`Action::RemovePicked`) makes, at
+/// planning and again at the moment of the action (SAFE-3..6): an absolute
+/// path that is its own real location (no symlink on the way), not a
+/// system or top-level path, not never-listed (databases, swap, app state),
+/// not on, in or holding a never-touch path, still the entry picked
+/// (device and inode, so still on the scanned filesystem), a regular file
+/// or a real folder, and with no filesystem mounted at or inside it.
+/// Returns whether it is a folder.
+pub fn check_picked(path: &Path, dev: u64, ino: u64) -> Result<bool> {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "{} is not an absolute path",
+        path.display()
+    );
+    let real = real_location(path)?;
+    let lexical = std::path::absolute(path)?;
+    crate::refuse_unless!(
+        real == lexical,
+        "{} is reached through a symlink ({}); not deleted",
+        path.display(),
+        real.display()
+    );
+    let p = lexical.to_string_lossy().into_owned();
+    crate::refuse_unless!(
+        !system_path(&p),
+        "{p} is a system or top-level path; dux will not delete it"
+    );
+    crate::refuse_unless!(
+        !crate::catalog::never(&p),
+        "{p} is never deleted by dux (database, swap, container or app state)"
+    );
+    crate::protect::check(&lexical)?;
+    let m = std::fs::symlink_metadata(&lexical).with_context(|| p.clone())?;
+    crate::refuse_unless!(
+        m.dev() == dev && m.ino() == ino,
+        "{p} is not the entry that was picked (replaced, moved or on another filesystem); not deleted"
+    );
+    crate::refuse_unless!(
+        m.is_dir() || m.file_type().is_file(),
+        "{p} is not a regular file or a real folder; not deleted"
+    );
+    crate::refuse_unless!(
+        !has_mount_inside(&p)?,
+        "{p} is a mount point or has a filesystem mounted inside it; not deleted"
+    );
+    Ok(m.is_dir())
+}
+
+/// The first file under `dir` (same filesystem, no symlinks followed) that
+/// a process has open, if any. Errors when /proc cannot be scanned.
+fn open_file_under(dir: &Path) -> Result<Option<PathBuf>> {
+    let open = open_files().ok_or_else(|| {
+        anyhow::Error::new(crate::util::Refused(format!(
+            "cannot scan /proc for open files; {} not deleted",
+            dir.display()
+        )))
+    })?;
+    if open.is_empty() {
+        return Ok(None);
+    }
+    Ok(files_under(dir, 4096)
+        .into_iter()
+        .find(|(_, m)| open.contains(&(m.dev(), m.ino())))
+        .map(|(p, _)| p))
+}
+
+/// Apply a hand-picked delete: every `check_picked` check again, then a
+/// file through its parent's handle (identity re-checked, not open), or a
+/// folder tree that holds no open file, never leaving its filesystem.
+fn remove_picked(path: &Path, dev: u64, ino: u64) -> Result<()> {
+    if check_picked(path, dev, ino)? {
+        if let Some(f) = open_file_under(path)? {
+            crate::refuse_unless!(
+                false,
+                "{} is open in a process; {} not deleted",
+                f.display(),
+                path.display()
+            );
+        }
+        remove_dir_same_fs(path).with_context(|| format!("removing {}", path.display()))
+    } else {
+        let m = std::fs::symlink_metadata(path)?;
+        let f = PlannedFile {
+            path: path.to_path_buf(),
+            dev,
+            ino,
+            mtime: m.mtime(),
+            size: m.len(),
+            single_link: false,
+        };
+        remove_file_beneath_checked(path, Some(&f))
     }
 }
 
@@ -1114,6 +1227,7 @@ fn apply_single(action: &Action) -> Result<()> {
             tail_and_truncate(path, *keep)
         }
         Action::RemoveTree { path } => remove_tree(path),
+        Action::RemovePicked { path, dev, ino } => remove_picked(path, *dev, *ino),
     }
 }
 
@@ -2080,6 +2194,7 @@ mod tests {
                 Action::RemoveFiles { paths } => {
                     format!("remove_files:{}", paths.len())
                 }
+                Action::RemovePicked { path, .. } => format!("picked:{}", path.display()),
             })
             .collect();
         kinds.sort();
@@ -2498,6 +2613,93 @@ mod tests {
         apply(&it(Action::RemoveTree { path: nm.clone() })).unwrap();
         assert!(!f.exists() && !nm.exists());
         apply(&tail).unwrap_err();
+        set_test_audit_log(None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn picked_deletes_check_everything_again_and_refuse_risky_places() {
+        let d = tmp("picked");
+        set_test_audit_log(Some(d.join("audit.log")));
+        let id = |p: &Path| {
+            let m = std::fs::symlink_metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        let it = |path: &Path| {
+            let (dev, ino) = id(path);
+            Item {
+                level: 4,
+                what: format!("delete {}", path.display()),
+                action: Action::RemovePicked {
+                    path: path.to_path_buf(),
+                    dev,
+                    ino,
+                },
+                frees: 1,
+                provenance: Provenance::Unprovenanced,
+            }
+        };
+        let f = d.join("big.bin");
+        std::fs::write(&f, vec![1u8; 4096]).unwrap();
+        let dir = d.join("old/deep");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"x").unwrap();
+        let (fd, fi) = id(&f);
+        assert!(!check_picked(&f, fd, fi).unwrap(), "a file");
+        assert!(check_picked(&d.join("old"), id(&d.join("old")).0, id(&d.join("old")).1).unwrap());
+        assert!(check(&it(&f)).unwrap().contains("would remove file"));
+        // Replaced since it was picked: refused.
+        let e = check_picked(&f, fd, fi + 1).unwrap_err();
+        assert!(format!("{e:#}").contains("not the entry"), "{e:#}");
+        // Relative, through a symlink, never-listed, system: refused.
+        assert!(check_picked(Path::new("rel/x"), 1, 1).is_err());
+        std::os::unix::fs::symlink(d.join("old"), d.join("link")).unwrap();
+        let via = d.join("link/deep");
+        let e = check_picked(&via, id(&dir).0, id(&dir).1).unwrap_err();
+        assert!(format!("{e:#}").contains("symlink"), "{e:#}");
+        let db = d.join("shop.sqlite");
+        std::fs::write(&db, b"x").unwrap();
+        let e = check_picked(&db, id(&db).0, id(&db).1).unwrap_err();
+        assert!(format!("{e:#}").contains("never deleted"), "{e:#}");
+        for sys in ["/etc/hostname", "/usr", "/home", "/var/lib/docker"] {
+            if let Ok(m) = std::fs::symlink_metadata(sys) {
+                let e = check_picked(Path::new(sys), m.dev(), m.ino()).unwrap_err();
+                assert!(format!("{e:#}").contains("system"), "{sys}: {e:#}");
+            }
+        }
+        // A mount point (any one on this host that is not a system path).
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        if let Some(mp) = mounts
+            .lines()
+            .filter_map(|l| l.split(' ').nth(4))
+            .map(crate::sentinel::unescape_mount)
+            .find(|m| !system_path(m) && !crate::catalog::never(m) && Path::new(m).is_dir())
+        {
+            if let Ok(m) = std::fs::symlink_metadata(&mp) {
+                let r = check_picked(Path::new(&mp), m.dev(), m.ino());
+                assert!(r.is_err(), "mount point {mp} refused");
+            }
+        }
+        // Kill switch: nothing applied.
+        let kill = d.join("kill");
+        std::fs::write(&kill, b"").unwrap();
+        set_test_kill_switch(Some(kill));
+        assert!(apply(&it(&f)).is_err());
+        set_test_kill_switch(None);
+        assert!(f.exists());
+        // Applied: audited, the file and the folder tree are gone.
+        apply(&it(&f)).unwrap();
+        apply(&it(&d.join("old"))).unwrap();
+        assert!(!f.exists() && !d.join("old").exists());
+        let recs = audit_lines(&d.join("audit.log"));
+        assert!(recs
+            .iter()
+            .any(|r| r["action"].as_str().unwrap_or("").contains("RemovePicked")));
+        assert_eq!(
+            targets(&it(&db)).unwrap(),
+            vec![db.clone()],
+            "never-touch scope is the path"
+        );
         set_test_audit_log(None);
         std::fs::remove_dir_all(&d).unwrap();
     }
