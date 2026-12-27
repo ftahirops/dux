@@ -1509,8 +1509,10 @@ minimum_bytes = 0
         &root.join("no-brake"),
         &mut || Ok(ProcessTable::default()),
         &mut |it| {
-            if let crate::cleanup::Action::Remove { path } = &it.action {
-                std::fs::remove_file(path)?;
+            if let crate::cleanup::Action::RemoveFiles { paths } = &it.action {
+                for f in paths {
+                    std::fs::remove_file(&f.path)?;
+                }
             }
             Ok(())
         },
@@ -1531,8 +1533,10 @@ minimum_bytes = 0
         &root.join("no-brake"),
         &mut || Ok(ProcessTable::default()),
         &mut |it| {
-            if let crate::cleanup::Action::Remove { path } = &it.action {
-                std::fs::remove_file(path)?;
+            if let crate::cleanup::Action::RemoveFiles { paths } = &it.action {
+                for f in paths {
+                    std::fs::remove_file(&f.path)?;
+                }
             }
             Ok(())
         },

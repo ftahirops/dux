@@ -163,6 +163,11 @@ pub struct InstancePlan {
     pub native_args: Vec<String>,
     pub manual_hint: String,
     pub min_age_days: u64,
+    /// Rule `retention.minimum_bytes`, enforced again at apply time.
+    pub min_bytes: u64,
+    /// Newest-N series retention the plan was built with (0 = none),
+    /// enforced again at apply time.
+    pub series_keep: usize,
     pub packages: Vec<(String, Option<String>)>,
     pub activity: ActivityReq,
     /// SHA-256 hex of canonical definition policy + provider version (C02).
@@ -198,6 +203,8 @@ impl InstancePlan {
             native_args: Vec::new(),
             manual_hint: String::new(),
             min_age_days: 1,
+            min_bytes: 0,
+            series_keep: 0,
             packages: Vec::new(),
             activity: ActivityReq {
                 processes: Vec::new(),
@@ -516,22 +523,150 @@ pub fn acquire_cross_process_lock_at(lock_path: &Path) -> Result<std::fs::File, 
     Ok(f)
 }
 
-fn default_cross_process_lock() -> Result<Option<std::fs::File>, String> {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return Ok(None);
+/// The cross-process cleaner lock file: /run/lock/dux-cleaner.lock for root,
+/// none otherwise; a per-process temp file under `cargo test` so tests never
+/// take the host's lock.
+fn cross_process_lock_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(std::env::temp_dir().join(format!("dux-cleaner-test-{}.lock", std::process::id())))
     }
-    let dir = Path::new("/run/lock");
-    if !dir.is_dir() {
-        return Ok(None);
+    #[cfg(not(test))]
+    {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return None;
+        }
+        let dir = Path::new("/run/lock");
+        dir.is_dir().then(|| dir.join("dux-cleaner.lock"))
     }
-    acquire_cross_process_lock_at(&dir.join("dux-cleaner.lock")).map(Some)
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock_path() -> PathBuf {
+    cross_process_lock_path().unwrap()
+}
+
+/// Held for one whole cleaner execution, from the fresh snapshot to the last
+/// unlink: the in-process mutex and the cross-process flock (C04).
+pub struct ExecGuard {
+    _lock: Option<std::fs::File>,
+    _mutex: std::sync::MutexGuard<'static, ()>,
+}
+
+pub fn exec_guard() -> Result<ExecGuard, String> {
+    let m = EXEC_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = match cross_process_lock_path() {
+        Some(p) => Some(acquire_cross_process_lock_at(&p)?),
+        None => None,
+    };
+    Ok(ExecGuard {
+        _lock: lock,
+        _mutex: m,
+    })
+}
+
+fn empty_report() -> ExecuteReport {
+    ExecuteReport {
+        status: ExecStatus::Skipped,
+        completed: 0,
+        failed: 0,
+        skipped: 0,
+        errors: Vec::new(),
+    }
+}
+
+/// Same identity as planned (no-follow stat of the path now)?
+fn still_planned(f: &FileItem) -> Option<std::fs::Metadata> {
+    let m = std::fs::symlink_metadata(&f.path).ok()?;
+    (m.file_type().is_file()
+        && m.nlink() == 1
+        && m.dev() == f.dev
+        && m.ino() == f.ino
+        && m.mtime() == f.mtime
+        && m.len() == f.size)
+        .then_some(m)
+}
+
+/// Apply-time retention (C09): the rule's minimum bytes over the files that
+/// are still exactly as planned, and newest-N series retention recomputed
+/// from what is in each series' folder now.
+pub(crate) fn recheck_retention(plan: &InstancePlan, chosen: &[&FileItem]) -> Result<(), String> {
+    let mut sum = 0u64;
+    for f in chosen.iter().filter(|f| still_planned(f).is_some()) {
+        sum = sum.checked_add(f.allocated).ok_or_else(|| {
+            format!(
+                "{}: eligible bytes overflow",
+                Reason::VisibilityUnknown.as_str()
+            )
+        })?;
+    }
+    if sum < plan.min_bytes {
+        return Err(format!(
+            "{}: {sum} bytes still eligible, below the rule minimum of {}",
+            Reason::Retained.as_str(),
+            plan.min_bytes
+        ));
+    }
+    if plan.series_keep == 0 {
+        return Ok(());
+    }
+    let key = super::retention::directory_family_key;
+    let chosen_paths: HashSet<&Path> = chosen.iter().map(|f| f.path.as_path()).collect();
+    let mut families: std::collections::BTreeMap<String, PathBuf> = Default::default();
+    for f in chosen {
+        families
+            .entry(key(&f.path))
+            .or_insert_with(|| f.path.parent().unwrap_or(Path::new("/")).to_path_buf());
+    }
+    for (fam, dir) in families {
+        let rd = std::fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "{}: cannot list a series folder: {e}",
+                Reason::VisibilityUnknown.as_str()
+            )
+        })?;
+        let mut members: Vec<(i64, PathBuf)> = Vec::new();
+        for e in rd {
+            let e = e.map_err(|e| format!("{}: {e}", Reason::VisibilityUnknown.as_str()))?;
+            let p = e.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.file_type().is_file() && key(&p) == fam {
+                members.push((m.mtime(), p));
+            }
+        }
+        members.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                b.1.file_name()
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .cmp(a.1.file_name().unwrap_or_default().as_bytes())
+            })
+        });
+        if members
+            .iter()
+            .take(plan.series_keep)
+            .any(|(_, p)| chosen_paths.contains(p.as_path()))
+        {
+            return Err(format!(
+                "{}: a selected file is now one of the newest {} of its series",
+                Reason::Retained.as_str(),
+                plan.series_keep
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Revalidate and execute a selective file plan through `apply_one`
 /// (production: `cleanup::apply`; tests: temp-root-safe closure).
 /// Never executes bulk local plans, non-eligible plans or report-only plans.
 /// Stops on failed checks or identity changes; never retries blindly.
+/// (Production goes through `apply::run_cleaner_apply`, which holds the
+/// guard from before its fresh snapshot.)
+#[cfg(test)]
 pub fn execute_files(
     plan: &InstancePlan,
     bulk: bool,
@@ -541,25 +676,40 @@ pub fn execute_files(
     collect_proc: &mut dyn FnMut() -> Result<ProcessTable, String>,
     apply_one: &mut dyn FnMut(&crate::cleanup::Item) -> anyhow::Result<()>,
 ) -> ExecuteReport {
-    let mut out = ExecuteReport {
-        status: ExecStatus::Skipped,
-        completed: 0,
-        failed: 0,
-        skipped: 0,
-        errors: Vec::new(),
-    };
-    let _guard = EXEC_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    if !confirmed {
-        out.errors.push("explicit confirmation required".into());
-        return out;
-    }
-    let _cross_proc = match default_cross_process_lock() {
+    let _guard = match exec_guard() {
         Ok(g) => g,
         Err(e) => {
+            let mut out = empty_report();
             out.errors.push(e);
             return out;
         }
     };
+    execute_files_locked(
+        plan,
+        bulk,
+        confirmed,
+        now,
+        brake_path,
+        collect_proc,
+        apply_one,
+    )
+}
+
+/// `execute_files` for a caller already holding `exec_guard()`.
+pub(crate) fn execute_files_locked(
+    plan: &InstancePlan,
+    bulk: bool,
+    confirmed: bool,
+    now: i64,
+    brake_path: &Path,
+    collect_proc: &mut dyn FnMut() -> Result<ProcessTable, String>,
+    apply_one: &mut dyn FnMut(&crate::cleanup::Item) -> anyhow::Result<()>,
+) -> ExecuteReport {
+    let mut out = empty_report();
+    if !confirmed {
+        out.errors.push("explicit confirmation required".into());
+        return out;
+    }
     if plan.origin == OriginKind::Local && bulk {
         out.errors
             .push("local rules are manual-only and cannot run in bulk".into());
@@ -579,6 +729,11 @@ pub fn execute_files(
         return out;
     }
     let total = chosen.len() as u64;
+    if let Err(e) = recheck_retention(plan, &chosen) {
+        out.errors.push(e);
+        out.skipped = total;
+        return out;
+    }
     for (batch_no, batch) in chosen.chunks(64).enumerate() {
         if brake_path.exists() {
             out.errors
@@ -638,11 +793,20 @@ pub fn execute_files(
                 ));
                 break;
             }
+            // The planned identity travels with the path, so the unlink
+            // itself (descriptor-relative, no-follow) refuses a replacement.
             let item = crate::cleanup::Item {
                 level: 3,
                 what: format!("{} (cleaner {})", plan.summary, plan.id),
-                action: crate::cleanup::Action::Remove {
-                    path: f.path.clone(),
+                action: crate::cleanup::Action::RemoveFiles {
+                    paths: vec![crate::cleanup::PlannedFile {
+                        path: f.path.clone(),
+                        dev: f.dev,
+                        ino: f.ino,
+                        mtime: f.mtime,
+                        size: f.size,
+                        single_link: true,
+                    }],
                 },
                 frees: f.allocated,
                 provenance: crate::cleanup::Provenance::Unprovenanced,
@@ -677,6 +841,7 @@ pub fn execute_files(
 
 /// Execute a native command alternative (e.g. APT autoclean) after fresh
 /// simulation parity confirmed by `recheck`.
+#[cfg(test)]
 pub fn execute_native(
     plan: &InstancePlan,
     confirmed: bool,
@@ -684,26 +849,31 @@ pub fn execute_native(
     recheck: &mut dyn FnMut() -> bool,
     apply_one: &mut dyn FnMut(&crate::cleanup::Item) -> anyhow::Result<()>,
 ) -> ExecuteReport {
-    let mut out = ExecuteReport {
-        status: ExecStatus::Skipped,
-        completed: 0,
-        failed: 0,
-        skipped: 0,
-        errors: Vec::new(),
+    let _guard = match exec_guard() {
+        Ok(g) => g,
+        Err(e) => {
+            let mut out = empty_report();
+            out.errors.push(e);
+            return out;
+        }
     };
-    let _guard = EXEC_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    execute_native_locked(plan, confirmed, brake_path, recheck, apply_one)
+}
+
+/// `execute_native` for a caller already holding `exec_guard()`.
+pub(crate) fn execute_native_locked(
+    plan: &InstancePlan,
+    confirmed: bool,
+    brake_path: &Path,
+    recheck: &mut dyn FnMut() -> bool,
+    apply_one: &mut dyn FnMut(&crate::cleanup::Item) -> anyhow::Result<()>,
+) -> ExecuteReport {
+    let mut out = empty_report();
     if !confirmed || plan.status != Status::Eligible || plan.report_only {
         out.errors
             .push("native action requires confirmation and an eligible executable plan".into());
         return out;
     }
-    let _cross_proc = match default_cross_process_lock() {
-        Ok(g) => g,
-        Err(e) => {
-            out.errors.push(e);
-            return out;
-        }
-    };
     if plan.origin == OriginKind::Local {
         out.errors
             .push("local rules never execute native package commands".into());
@@ -1216,9 +1386,11 @@ mod tests {
         std::fs::write(&f2.path, vec![b'y'; 8192]).unwrap();
         let removed = std::cell::RefCell::new(Vec::new());
         let mut apply_real = |it: &crate::cleanup::Item| -> anyhow::Result<()> {
-            if let crate::cleanup::Action::Remove { path } = &it.action {
-                std::fs::remove_file(path)?;
-                removed.borrow_mut().push(path.clone());
+            if let crate::cleanup::Action::RemoveFiles { paths } = &it.action {
+                for f in paths {
+                    std::fs::remove_file(&f.path)?;
+                    removed.borrow_mut().push(f.path.clone());
+                }
             }
             Ok(())
         };

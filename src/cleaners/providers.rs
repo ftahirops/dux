@@ -137,6 +137,7 @@ fn fill_user_files(
 ) {
     p.observed_at = now;
     p.min_age_days = def.retention.minimum_age_days;
+    p.series_keep = policy.series_keep;
     let walk = registry::enumerate_walk(
         target,
         def.retention.minimum_age_days,
@@ -943,6 +944,9 @@ pub fn plan_ci_workspaces(
             true,
         );
         p.files = walk.files;
+        // Stack state, tfvars, vault files, inventories and secrets are never
+        // selected from a workspace (T28), like every other cache plan.
+        p.files.retain(|f| !infra_secret_or_state_path(&f.path));
         if ci_job_lease_held(&target) {
             p.status = Status::Blocked;
             p.reason = Some(Reason::LockHeld);

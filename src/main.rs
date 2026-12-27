@@ -690,18 +690,17 @@ fn run_cleaners(op: CleanersOp, json: bool) -> Result<()> {
             let mut collect_proc =
                 || cleaners::activity::ProcessTable::collect(std::path::Path::new("/proc"));
             let mut apply_one = |it: &cleanup::Item| cleanup::apply(it);
+            // `plan` is the confirmed preview: the package set apt would
+            // remove now must be a non-empty subset of the one shown (same
+            // names and versions), never broader or replaced.
             let mut native_recheck = |plan: &cleaners::preview::InstancePlan| {
-                let planned: Vec<(String, Option<String>)> = {
-                    let mut v = plan.packages.clone();
-                    v.sort();
-                    v
-                };
+                let shown: std::collections::HashSet<&(String, Option<String>)> =
+                    plan.packages.iter().collect();
                 match cleaners::pkg::simulate_apt("autoclean") {
                     Ok(fresh) => {
-                        let mut v: Vec<(String, Option<String>)> =
+                        let v: Vec<(String, Option<String>)> =
                             fresh.into_iter().map(|c| (c.name, c.version)).collect();
-                        v.sort();
-                        v == planned && !v.is_empty()
+                        !v.is_empty() && v.iter().all(|p| shown.contains(p))
                     }
                     Err(_) => false,
                 }

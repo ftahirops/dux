@@ -136,6 +136,7 @@ pub(crate) fn is_credential_file_name(name: &str) -> bool {
     SUF.iter().any(|s| low.ends_with(s))
 }
 
+#[cfg(test)]
 /// Enumerate regular single-link files beneath `dir` (never following symlinks),
 /// classifying inclusion by mtime age only. Skips non-cache control files.
 pub fn enumerate_cache_files(
@@ -180,6 +181,12 @@ pub(crate) fn enumerate_walk(
         hardlinks_skipped: 0,
         overflow: false,
     };
+    // Never leave the target's filesystem (SAFE-6): a mount inside a cache
+    // folder (a bind mount, another disk) is skipped with everything on it.
+    let Ok(root_md) = std::fs::symlink_metadata(dir) else {
+        return out;
+    };
+    let root_dev = root_md.dev();
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
     while let Some((d, depth)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
@@ -190,7 +197,7 @@ pub(crate) fn enumerate_walk(
             let Ok(md) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if md.file_type().is_symlink() {
+            if md.file_type().is_symlink() || md.dev() != root_dev {
                 continue;
             }
             if md.is_dir() {
@@ -377,6 +384,7 @@ pub(crate) fn base_instance_from_def(
     p.provider = def.provider.clone();
     p.provider_rank = provider_class_rank(&def.provider, def.origin);
     p.min_age_days = def.retention.minimum_age_days;
+    p.min_bytes = def.retention.minimum_bytes;
     p.activity = def.activity.clone();
     p.status = Status::Eligible;
     p.reason = None;
@@ -429,9 +437,36 @@ pub fn plan_local_provider(
         return p;
     }
     let mut p = base_instance_from_def(def, target.clone(), target.clone(), 0);
+    // A local rule has no owning account: its process-name rules must match
+    // a process of any user, not only uid 0.
+    p.activity.scope = ActivityScope::System;
     p.observed_at = now;
     p.manual_hint = "local rule: explicit per-instance confirmation required; never bulk".into();
-    p.files = enumerate_cache_files(&target, def.retention.minimum_age_days, now, None, 4).files;
+    // Never-listed places (A6.18), credential files and infrastructure state
+    // are never selected, whatever an administrator's rule says.
+    let walk = enumerate_walk(
+        &target,
+        def.retention.minimum_age_days,
+        now,
+        &[],
+        4,
+        &[],
+        false,
+        true,
+        true,
+        0,
+        true,
+    );
+    if walk.overflow {
+        p.status = Status::Blocked;
+        p.reason = Some(Reason::VisibilityUnknown);
+        p.estimate = preview::Estimate::Unknown;
+        p.finalize_status();
+        return p;
+    }
+    p.files = walk.files;
+    p.files
+        .retain(|f| !super::providers::infra_secret_or_state_path(&f.path));
     apply_activity_and_retention(&mut p, def, table);
     p
 }

@@ -92,6 +92,13 @@ pub fn parse_root_entry(s: &str) -> Result<ApprovedRoot, String> {
             return Err(format!("root path `{path_s}` has dot or empty component"));
         }
     }
+    // A system or top-level folder (/usr, /home, /var/lib/docker...) or a
+    // never-listed place (A6.18) can never be approved for local rules.
+    if crate::cleanup::system_path(path_s) || crate::catalog::never(path_s) {
+        return Err(format!(
+            "root path `{path_s}` is a system, top-level or never-listed folder"
+        ));
+    }
     Ok(ApprovedRoot {
         id: id.to_string(),
         path: PathBuf::from(path_s),
