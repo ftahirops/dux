@@ -1,9 +1,18 @@
 //! The organised views of `dux ui`: Docker (stacks, containers, images,
 //! volumes, logs, storage, each with a detail page and actions), Logs grouped
-//! by what they belong to, Projects grouped by location, the action runner
-//! with live progress, and the History of every action dux took.
+//! by what they belong to, Projects grouped by location, the Overview cards,
+//! the action runner with live progress, and the History of every action
+//! dux took. Every screen is drawn with the shared panel language of
+//! `widgets` and the colours of `theme`.
 
-use super::{hdr, hl, App, Overlay, DOCKER, HISTORY, LOGS, OVERVIEW, PROJECTS, SERVICES};
+use super::{
+    detail_panel,
+    layout::Class,
+    note_panel, pct_of, render_list,
+    theme::t,
+    widgets::{self, bar_spans, col, framed, kv, panel, tx, Cx, Hit, List},
+    App, ListView, Overlay, DOCKER, HISTORY, LOGS, OVERVIEW, PROJECTS, SERVICES,
+};
 use crate::cleanup::{Action, Item};
 use crate::docker::{Report, Stack};
 use crate::fix::Safety;
@@ -12,7 +21,7 @@ use crate::util::human;
 use crossterm::event::KeyCode;
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Clear, Gauge, Paragraph, Row, Table, TableState, Tabs, Wrap},
+    widgets::{Block, Clear, Padding, Paragraph, Wrap},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{channel, Receiver};
@@ -58,8 +67,8 @@ pub struct State {
     /// "What's inside" a container's writable layer or a volume, by
     /// resource name, computed when its detail page opens.
     inside: BTreeMap<String, Result<Vec<(String, u64)>, String>>,
-    history: Vec<HistoryRow>,
-    history_at: Option<Instant>,
+    pub(super) history: Vec<HistoryRow>,
+    pub(super) history_at: Option<Instant>,
 }
 
 // ------------------------------------------------------------ the runner ---
@@ -231,21 +240,18 @@ impl Job {
     }
 }
 
-pub fn draw_job(f: &mut Frame, job: &Job, area: Rect) {
-    let w = area.width.saturating_sub(8).min(120);
-    let want = u16::try_from(job.items.len() + 9)
+/// The progress window of a running job: a modal box over everything.
+pub(super) fn draw_job(f: &mut Frame, app: &App, area: Rect) {
+    let Some(job) = &app.v.job else { return };
+    let w = area.width.saturating_sub(8).clamp(1, 120).min(area.width);
+    let want = u16::try_from(job.items.len() + 8)
         .unwrap_or(u16::MAX)
         .max(10);
     let h = want
         .min(area.height.saturating_sub(2))
         .max(1)
         .min(area.height);
-    let r = Rect {
-        x: area.x + area.width.saturating_sub(w) / 2,
-        y: area.y + area.height.saturating_sub(h) / 2,
-        width: w,
-        height: h,
-    };
+    let r = super::layout::centered(area, w, h);
     f.render_widget(Clear, r);
     let (ok, failed, freed) = job.counts();
     let total = job.items.len().max(1);
@@ -255,74 +261,86 @@ pub fn draw_job(f: &mut Frame, job: &Job, area: Rect) {
         .unwrap_or_else(Instant::now)
         .duration_since(job.started)
         .as_secs_f64();
-    let title = if job.done() {
-        format!(
-            " {}: finished in {elapsed:.1}s · Enter or Esc to close ",
-            job.title
+    let (right, border) = if job.done() {
+        (
+            format!("finished in {elapsed:.1}s · Enter or Esc closes"),
+            if failed > 0 { t().warn() } else { t().ok() },
         )
     } else {
-        format!(" {}: running {elapsed:.0}s ", job.title)
+        (format!("running {elapsed:.0}s"), t().border_focus())
     };
-    let block = Block::default().borders(Borders::ALL).title(title);
+    let block = framed(&job.title, &right, r.width, border);
     let inner = block.inner(r);
     f.render_widget(block, r);
+    if inner.height == 0 {
+        return;
+    }
     let parts = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Min(3),
+        Constraint::Min(0),
     ])
     .split(inner);
+    let label = format!(" {}/{} done ", ok + failed, total);
+    let mut spans = vec![Span::styled(label.clone(), t().strong())];
+    spans.extend(bar_spans(
+        (ok + failed) as f64 / total as f64,
+        usize::from(inner.width).saturating_sub(label.len() + 1),
+        if failed > 0 { t().warn() } else { t().ok() },
+    ));
+    f.render_widget(Paragraph::new(Line::from(spans)), parts[0]);
     f.render_widget(
-        Gauge::default()
-            .gauge_style(Style::default().fg(if failed > 0 {
-                Color::Yellow
-            } else {
-                Color::Green
-            }))
-            .ratio((ok + failed) as f64 / total as f64)
-            .label(format!("{}/{} done", ok + failed, total)),
-        parts[0],
-    );
-    f.render_widget(
-        Paragraph::new(format!(
-            "{ok} done · {failed} failed · freed {} measured on disk (expected about {})",
-            human(freed),
-            human(expected as i64)
+        Paragraph::new(Span::styled(
+            format!(
+                " {ok} done · {failed} failed · freed {} measured on disk (expected about {})",
+                human(freed),
+                human(expected as i64)
+            ),
+            t().text(),
         )),
         parts[1],
     );
-    let rows: Vec<Row> = job
-        .items
+    let cols = [
+        col("", 3),
+        col("expected", 11).r(),
+        col("what", 20).flex(),
+        col("result", 14).flex().p(2),
+    ];
+    let current = job
+        .steps
         .iter()
-        .zip(&job.steps)
-        .map(|(it, s)| {
-            let (mark, note, c) = match s {
-                Step::Pending => ("  ", String::new(), Color::DarkGray),
-                Step::Running => ("..", "running".into(), Color::Cyan),
-                Step::Done(b) => ("OK", format!("freed {}", human((*b).max(0))), Color::Green),
-                Step::Failed(e) => ("!!", e.clone(), Color::Red),
-            };
-            Row::new(vec![
-                mark.to_string(),
-                human(it.frees as i64),
-                it.what.clone(),
-                note,
-            ])
-            .style(Style::default().fg(c))
-        })
-        .collect();
-    f.render_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Length(3),
-                Constraint::Length(11),
-                Constraint::Percentage(55),
-                Constraint::Min(10),
-            ],
-        )
-        .header(hdr(&["", "expected", "what", "result"])),
+        .position(|s| matches!(s, Step::Running | Step::Pending))
+        .unwrap_or(job.steps.len().saturating_sub(1));
+    render_list(
+        f,
+        app,
         parts[2],
+        Block::new(),
+        ListView {
+            list: None,
+            cols: &cols,
+            n: job.items.len(),
+            sel: current,
+            empty: "",
+        },
+        |i| {
+            let it = &job.items[i];
+            let (mark, note, style) = match &job.steps[i] {
+                Step::Pending => ("  ", String::new(), t().muted()),
+                Step::Running => ("..", "running".into(), t().accent()),
+                Step::Done(b) => ("OK", format!("freed {}", human((*b).max(0))), t().ok()),
+                Step::Failed(e) => ("!!", e.clone(), t().crit()),
+            };
+            (
+                vec![
+                    tx(mark),
+                    tx(human(it.frees as i64)),
+                    tx(it.what.clone()),
+                    tx(note),
+                ],
+                style,
+            )
+        },
     );
 }
 
@@ -396,57 +414,41 @@ fn draw_image_action_bar(f: &mut Frame, r: &Report, picks: &BTreeSet<String>, ar
             b_picked = b_picked.saturating_add(im.unique);
         }
     }
-    let kspan = |k: &str, color: Color| {
-        Span::styled(
-            format!(" {k} "),
-            Style::default()
-                .fg(Color::Black)
-                .bg(color)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
+    let kspan = |k: &str| Span::styled(format!(" {k} "), t().key());
     let line1 = Line::from(vec![
-        Span::styled(
-            "Unused images: ",
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("Unused images ", t().muted()),
         Span::styled(
             format!("{} ({})", unused.len(), human(b_unused as i64)),
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+            t().warn().add_modifier(Modifier::BOLD),
         ),
-        Span::raw("    ·    "),
-        Span::styled("Picked: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled("   Picked ", t().muted()),
         Span::styled(
             format!("{p_count} ({})", human(b_picked as i64)),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            t().ok().add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            "   ·   in-use images protected",
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled("   in-use images are protected", t().muted()),
     ]);
     let line2 = Line::from(vec![
-        kspan("u", Color::Yellow),
+        kspan("u"),
         Span::raw(" remove ALL unused  "),
-        kspan("Space", Color::Yellow),
+        kspan("Space"),
         Span::raw(" pick/unpick  "),
-        kspan("a", Color::Cyan),
+        kspan("a"),
         Span::raw(" pick all unused  "),
-        kspan("c", Color::DarkGray),
+        kspan("c"),
         Span::raw(" clear  "),
-        kspan("A", Color::Green),
+        kspan("A"),
         Span::raw(" apply picked"),
     ]);
     f.render_widget(
-        Paragraph::new(vec![line1, line2]).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
-                .title(" Bulk image cleanup (asks confirmation before removing) "),
+        Paragraph::new(vec![line1, line2]).style(t().text()).block(
+            framed(
+                "Bulk image cleanup",
+                "asks before removing",
+                area.width,
+                t().warn(),
+            )
+            .padding(Padding::horizontal(1)),
         ),
         area,
     );
@@ -498,7 +500,7 @@ fn runtime_run(runtime: &str, what: String, args: &[&str], frees: u64) -> Item {
     }
 }
 
-fn draw_docker_overview(f: &mut Frame, r: &Report, area: Rect) {
+fn draw_docker_overview(f: &mut Frame, app: &App, r: &Report, area: Rect) {
     let running = r.containers.iter().filter(|c| c.running()).count();
     let unused_img: u64 = r.unused_images().map(|i| i.unique).sum();
     let unused_vol: u64 = r.unused_volumes().map(|v| v.size).sum();
@@ -508,18 +510,10 @@ fn draw_docker_overview(f: &mut Frame, r: &Report, area: Rect) {
         .filter(|c| !c.running())
         .map(|c| c.writable)
         .sum();
-    let total =
-        r.images_total() + r.writable_total() + r.logs_total() + r.volumes_total() + r.build_cache;
-    let row = |k: &str, b: u64, note: String| {
-        Row::new(vec![
-            k.to_string(),
-            human(b as i64),
-            format!("{:>5.1}%", b as f64 * 100.0 / total.max(1) as f64),
-            note,
-        ])
-    };
-    let rows = vec![
-        row(
+    let total = docker_total(r);
+    let logs = log_containers(r);
+    let rows: Vec<(&str, u64, String)> = vec![
+        (
             "Images",
             r.images_total(),
             format!(
@@ -529,8 +523,8 @@ fn draw_docker_overview(f: &mut Frame, r: &Report, area: Rect) {
                 human(unused_img as i64)
             ),
         ),
-        row(
-            "Containers (writable layers)",
+        (
+            "Writable layers",
             r.writable_total(),
             format!(
                 "{} running, {} stopped · stopped hold {}",
@@ -539,19 +533,18 @@ fn draw_docker_overview(f: &mut Frame, r: &Report, area: Rect) {
                 human(stopped_w as i64)
             ),
         ),
-        row(
+        (
             "Container logs",
             r.logs_total(),
             format!(
                 "{} containers log; biggest {}",
-                log_containers(r).len(),
-                log_containers(r)
-                    .first()
+                logs.len(),
+                logs.first()
                     .map(|&i| r.containers[i].name.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| "-".into())
             ),
         ),
-        row(
+        (
             "Volumes",
             r.volumes_total(),
             format!(
@@ -561,201 +554,231 @@ fn draw_docker_overview(f: &mut Frame, r: &Report, area: Rect) {
                 human(unused_vol as i64)
             ),
         ),
-        row(
+        (
             "Build cache",
             r.build_cache,
             format!("{} reclaimable", human(r.build_cache_reclaimable as i64)),
         ),
     ];
-    let parts = Layout::vertical([Constraint::Length(9), Constraint::Min(4)]).split(area);
-    f.render_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Length(30),
-                Constraint::Length(11),
-                Constraint::Length(7),
-                Constraint::Min(20),
-            ],
-        )
-        .header(hdr(&["what", "size", "share", "details"]))
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " Docker uses {} · data root {} ",
-            human(total as i64),
-            r.root_dir
-        ))),
+    let parts = if app.cls.get() == Class::Wide {
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area)
+    } else {
+        Layout::vertical([Constraint::Length(9), Constraint::Min(4)]).split(area)
+    };
+    let cols = [
+        col("what", 16),
+        col("size", 11).r(),
+        col("share", 16).p(2),
+        col("details", 16).flex().p(3),
+    ];
+    render_list(
+        f,
+        app,
         parts[0],
+        panel(
+            "Docker",
+            &format!("{} · data root {}", human(total as i64), r.root_dir),
+            parts[0].width,
+            false,
+        ),
+        ListView {
+            list: None,
+            cols: &cols,
+            n: rows.len(),
+            sel: 0,
+            empty: "",
+        },
+        |i| {
+            let (k, b, note) = &rows[i];
+            (
+                vec![
+                    tx(*k),
+                    tx(human(*b as i64)),
+                    Cx::Bar {
+                        pct: pct_of(*b, total),
+                        fill: *b as f64 / total.max(1) as f64,
+                        style: t().accent(),
+                    },
+                    tx(note.clone()),
+                ],
+                t().text(),
+            )
+        },
     );
     let stacks = r.stacks();
-    let srows: Vec<Row> = stacks
-        .iter()
-        .take(12)
-        .map(|s| {
-            Row::new(vec![
-                s.name.clone(),
-                format!("{}/{}", s.running, s.containers.len()),
-                human(s.total() as i64),
-                s.working_dir.clone().unwrap_or_default(),
-            ])
-        })
-        .collect();
-    f.render_widget(
-        Table::new(
-            srows,
-            [
-                Constraint::Length(30),
-                Constraint::Length(8),
-                Constraint::Length(11),
-                Constraint::Min(20),
-            ],
-        )
-        .header(hdr(&["stack", "running", "uses", "source folder"]))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Biggest stacks (→ Stacks for details) "),
-        ),
+    let cols = [
+        col("stack", 16).flex(),
+        col("running", 7).r(),
+        col("uses", 11).r(),
+        col("source folder", 16).flex().mid().p(2),
+    ];
+    render_list(
+        f,
+        app,
         parts[1],
+        panel(
+            "Biggest stacks",
+            "→ Stacks for details",
+            parts[1].width,
+            false,
+        ),
+        ListView {
+            list: None,
+            cols: &cols,
+            n: stacks.len().min(12),
+            sel: 0,
+            empty: "No compose stacks.",
+        },
+        |i| {
+            let s = &stacks[i];
+            (
+                vec![
+                    tx(s.name.clone()),
+                    tx(format!("{}/{}", s.running, s.containers.len())),
+                    tx(human(s.total() as i64)),
+                    tx(s.working_dir.clone().unwrap_or_default()),
+                ],
+                t().text(),
+            )
+        },
     );
 }
 
-fn draw_docker_list(
-    f: &mut Frame,
-    r: &Report,
-    sub: usize,
-    area: Rect,
-    state: &mut TableState,
-    img_picks: &BTreeSet<String>,
-) {
-    let block = |t: String| Block::default().borders(Borders::ALL).title(t);
+fn draw_docker_list(f: &mut Frame, app: &App, r: &Report, sub: usize, area: Rect) {
+    let img_picks = &app.v.img_picks;
+    let lv = |cols, n, empty| ListView {
+        list: Some(List::Screen(DOCKER)),
+        cols,
+        n,
+        sel: app.sel[DOCKER],
+        empty,
+    };
+    let pn = |t: &str, right: String| panel(t, &right, area.width, true);
     match sub {
         D_STACKS => {
             let st = r.stacks();
-            let rows: Vec<Row> = st
-                .iter()
-                .map(|s| {
-                    Row::new(vec![
-                        s.name.clone(),
-                        format!("{}/{}", s.running, s.containers.len()),
-                        human(s.total() as i64),
-                        human(s.image_bytes as i64),
-                        human(s.writable as i64),
-                        human(s.logs as i64),
-                        human(s.volume_bytes as i64),
-                        s.working_dir.clone().unwrap_or_else(|| "-".into()),
-                    ])
-                })
-                .collect();
-            f.render_stateful_widget(
-                Table::new(
-                    rows,
-                    [
-                        Constraint::Length(26),
-                        Constraint::Length(8),
-                        Constraint::Length(11),
-                        Constraint::Length(11),
-                        Constraint::Length(11),
-                        Constraint::Length(11),
-                        Constraint::Length(11),
-                        Constraint::Min(16),
-                    ],
-                )
-                .header(hdr(&[
-                    "stack", "running", "total", "images", "writable", "logs", "volumes", "source",
-                ]))
-                .block(block(format!(
-                    " {} compose stacks · Enter: stack page · t: truncate its big logs ",
-                    st.len()
-                )))
-                .row_highlight_style(hl()),
+            let cols = [
+                col("stack", 16).flex(),
+                col("running", 7).r(),
+                col("total", 11).r(),
+                col("images", 11).r().p(3),
+                col("writable", 11).r().p(2),
+                col("logs", 11).r().p(3),
+                col("volumes", 11).r().p(2),
+                col("source", 16).flex().mid().p(1),
+            ];
+            render_list(
+                f,
+                app,
                 area,
-                state,
+                pn(
+                    "Compose stacks",
+                    format!("{} · Enter opens a stack", st.len()),
+                ),
+                lv(&cols, st.len(), "No compose stacks."),
+                |i| {
+                    let s = &st[i];
+                    (
+                        vec![
+                            tx(s.name.clone()),
+                            tx(format!("{}/{}", s.running, s.containers.len())),
+                            tx(human(s.total() as i64)),
+                            tx(human(s.image_bytes as i64)),
+                            tx(human(s.writable as i64)),
+                            tx(human(s.logs as i64)),
+                            tx(human(s.volume_bytes as i64)),
+                            tx(s.working_dir.clone().unwrap_or_else(|| "-".into())),
+                        ],
+                        t().text(),
+                    )
+                },
             );
         }
         D_CONTAINERS => {
-            let rows: Vec<Row> = r
-                .containers
-                .iter()
-                .map(|c| {
-                    let st = if c.running() {
-                        Color::Green
-                    } else {
-                        Color::Yellow
-                    };
-                    Row::new(vec![
-                        if c.runtime == "podman" {
-                            format!("{} [podman]", c.name)
-                        } else {
-                            c.name.clone()
-                        },
-                        c.state.clone(),
-                        stack_of(c),
-                        human((c.writable + c.log_bytes) as i64),
-                        human(c.writable as i64),
-                        human(c.log_bytes as i64),
-                        c.mounts.len().to_string(),
-                        c.image.clone(),
-                    ])
-                    .style(Style::default().fg(st))
-                })
-                .collect();
-            f.render_stateful_widget(
-                Table::new(
-                    rows,
-                    [
-                        Constraint::Length(26),
-                        Constraint::Length(9),
-                        Constraint::Length(16),
-                        Constraint::Length(11),
-                        Constraint::Length(11),
-                        Constraint::Length(11),
-                        Constraint::Length(7),
-                        Constraint::Min(16),
-                    ],
-                )
-                .header(hdr(&[
-                    "container",
-                    "state",
-                    "stack",
-                    "uses",
-                    "writable",
-                    "log",
-                    "mounts",
-                    "image",
-                ]))
-                .block(block(format!(
-                    " {} containers · Enter: details · t: truncate log · x: remove (stopped only) ",
-                    r.containers.len()
-                )))
-                .row_highlight_style(hl()),
+            let cols = [
+                col("container", 18).flex(),
+                col("state", 8).p(3),
+                col("stack", 14).p(2),
+                col("uses", 11).r(),
+                col("writable", 11).r().p(3),
+                col("log", 11).r().p(3),
+                col("mounts", 6).r().p(1),
+                col("image", 16).flex().p(1),
+            ];
+            render_list(
+                f,
+                app,
                 area,
-                state,
+                pn(
+                    "Containers",
+                    format!("{} · x removes a stopped one", r.containers.len()),
+                ),
+                lv(&cols, r.containers.len(), "No containers."),
+                |i| {
+                    let c = &r.containers[i];
+                    (
+                        vec![
+                            tx(if c.runtime == "podman" {
+                                format!("{} [podman]", c.name)
+                            } else {
+                                c.name.clone()
+                            }),
+                            tx(c.state.clone()),
+                            tx(stack_of(c)),
+                            tx(human((c.writable + c.log_bytes) as i64)),
+                            tx(human(c.writable as i64)),
+                            tx(human(c.log_bytes as i64)),
+                            tx(c.mounts.len().to_string()),
+                            tx(c.image.clone()),
+                        ],
+                        if c.running() { t().ok() } else { t().warn() },
+                    )
+                },
             );
         }
         D_IMAGES => {
             let image_users = r.image_users();
-            let unused_of = |i: usize| !image_in_use(r, i);
             let n_unused = unused_image_indices(r).len();
-            let b_unused: u64 = (0..r.images.len())
-                .filter(|&i| unused_of(i))
-                .map(|i| r.images[i].unique)
-                .sum();
-            let rows: Vec<Row> = r
-                .images
+            let b_unused: u64 = unused_image_indices(r)
                 .iter()
-                .enumerate()
-                .map(|(i, im)| {
-                    let unused = unused_of(i);
-                    let users: Vec<String> = image_users[i]
-                        .iter()
-                        .map(|&c| r.containers[c].name.clone())
-                        .collect();
+                .map(|&i| r.images[i].unique)
+                .sum();
+            let cols = [
+                col("pick", 4),
+                col("group", 7).p(2),
+                col("image", 20).flex(),
+                col("size", 11).r().p(3),
+                col("unique", 11).r(),
+                col("shared", 11).r().p(1),
+                col("status", 14).p(2),
+                col("created", 13).p(1),
+                col("used by", 12).flex().p(0),
+            ];
+            render_list(
+                f,
+                app,
+                area,
+                pn(
+                    "Images",
+                    format!(
+                        "{} · {n_unused} unused, {}",
+                        r.images.len(),
+                        human(b_unused as i64)
+                    ),
+                ),
+                lv(&cols, r.images.len(), "No images."),
+                |i| {
+                    let im = &r.images[i];
+                    let unused = !image_in_use(r, i);
+                    let users: Vec<String> = image_users
+                        .get(i)
+                        .map(|u| u.iter().map(|&c| r.containers[c].name.clone()).collect())
+                        .unwrap_or_default();
                     let status = if unused {
                         "UNUSED".to_string()
                     } else {
                         format!("{} container(s)", users.len().max(im.containers as usize))
                     };
-                    let group = if unused { "UNUSED" } else { "IN USE" };
                     let picked = unused && img_picks.contains(&image_pick_key(im));
                     let mark = if !unused {
                         " - "
@@ -764,166 +787,112 @@ fn draw_docker_list(
                     } else {
                         "[ ]"
                     };
-                    let st = if picked {
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD)
+                    let style = if picked {
+                        t().ok().add_modifier(Modifier::BOLD)
                     } else if unused {
-                        Style::default().fg(Color::Yellow)
+                        t().warn()
                     } else {
-                        Style::default().fg(Color::DarkGray)
+                        t().muted()
                     };
-                    Row::new(vec![
-                        mark.to_string(),
-                        group.to_string(),
-                        im.name.clone(),
-                        human(im.size as i64),
-                        human(im.unique as i64),
-                        human(im.shared as i64),
-                        status,
-                        im.created.clone(),
-                        users.join(", "),
-                    ])
-                    .style(st)
-                })
-                .collect();
-            f.render_stateful_widget(
-                Table::new(
-                    rows,
-                    [
-                        Constraint::Length(4),
-                        Constraint::Length(8),
-                        Constraint::Min(24),
-                        Constraint::Length(10),
-                        Constraint::Length(10),
-                        Constraint::Length(10),
-                        Constraint::Length(14),
-                        Constraint::Length(12),
-                        Constraint::Min(12),
-                    ],
-                )
-                .header(hdr(&[
-                    "pick", "group", "image", "size", "unique", "shared", "status", "created",
-                    "used by",
-                ]))
-                .block(block(format!(
-                    " {} images ({} unused, {}) · x remove one · Space pick multiple ",
-                    r.images.len(),
-                    n_unused,
-                    human(b_unused as i64)
-                )))
-                .row_highlight_style(hl()),
-                area,
-                state,
+                    (
+                        vec![
+                            tx(mark),
+                            tx(if unused { "UNUSED" } else { "IN USE" }),
+                            tx(im.name.clone()),
+                            tx(human(im.size as i64)),
+                            tx(human(im.unique as i64)),
+                            tx(human(im.shared as i64)),
+                            tx(status),
+                            tx(im.created.clone()),
+                            tx(users.join(", ")),
+                        ],
+                        style,
+                    )
+                },
             );
         }
         D_VOLUMES => {
-            let unused_of = |i: usize| r.volumes[i].links == 0 && r.users_of_volume(i).is_empty();
-            let n_unused = (0..r.volumes.len()).filter(|&i| unused_of(i)).count();
-            let b_unused: u64 = (0..r.volumes.len())
-                .filter(|&i| unused_of(i))
-                .map(|i| r.volumes[i].size)
-                .sum();
-            let rows: Vec<Row> = r
-                .volumes
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
+            let cols = [
+                col("status", 7),
+                col("volume", 20).flex(),
+                col("size", 11).r(),
+                col("stack", 14).p(2),
+                col("used by", 16).flex().p(1),
+                col("on disk", 16).flex().mid().p(0),
+            ];
+            render_list(
+                f,
+                app,
+                area,
+                pn(
+                    "Volumes",
+                    format!(
+                        "{}, {} · x removes an unused one (RISKY)",
+                        r.volumes.len(),
+                        human(r.volumes_total() as i64)
+                    ),
+                ),
+                lv(&cols, r.volumes.len(), "No volumes."),
+                |i| {
+                    let v = &r.volumes[i];
                     let users: Vec<String> = r
                         .users_of_volume(i)
                         .iter()
                         .map(|&c| r.containers[c].name.clone())
                         .collect();
                     let unused = v.links == 0 && users.is_empty();
-                    let first_of_group = i == 0 || unused_of(i) != unused_of(i - 1);
-                    let group = match (first_of_group, unused) {
-                        (true, false) => format!("IN USE ({})", r.volumes.len() - n_unused),
-                        (true, true) => format!("UNUSED ({n_unused}, {})", human(b_unused as i64)),
-                        _ => String::new(),
-                    };
-                    Row::new(vec![
-                        group,
-                        v.compose_name
-                            .clone()
-                            .unwrap_or_else(|| v.name.chars().take(28).collect()),
-                        human(v.size as i64),
-                        v.project.clone().unwrap_or_else(|| "-".into()),
-                        if unused {
-                            "UNUSED".into()
-                        } else {
-                            users.join(", ")
-                        },
-                        v.mountpoint.clone(),
-                    ])
-                    .style(Style::default().fg(if unused {
-                        Color::Yellow
-                    } else {
-                        Color::Reset
-                    }))
-                })
-                .collect();
-            f.render_stateful_widget(
-                Table::new(
-                    rows,
-                    [
-                        Constraint::Length(20),
-                        Constraint::Length(30),
-                        Constraint::Length(11),
-                        Constraint::Length(16),
-                        Constraint::Length(30),
-                        Constraint::Min(16),
-                    ],
-                )
-                .header(hdr(&[
-                    "group", "volume", "size", "stack", "used by", "on disk",
-                ]))
-                .block(block(format!(
-                    " {} volumes, {} · Enter: details · x: remove unused (RISKY) ",
-                    r.volumes.len(),
-                    human(r.volumes_total() as i64)
-                )))
-                .row_highlight_style(hl()),
-                area,
-                state,
+                    (
+                        vec![
+                            tx(if unused { "UNUSED" } else { "IN USE" }),
+                            tx(v.compose_name.clone().unwrap_or_else(|| v.name.clone())),
+                            tx(human(v.size as i64)),
+                            tx(v.project.clone().unwrap_or_else(|| "-".into())),
+                            tx(if unused { "-".into() } else { users.join(", ") }),
+                            tx(v.mountpoint.clone()),
+                        ],
+                        if unused { t().warn() } else { t().text() },
+                    )
+                },
             );
         }
         D_LOGS => {
-            let rows: Vec<Row> = log_containers(r)
-                .iter()
-                .map(|&i| {
-                    let c = &r.containers[i];
-                    Row::new(vec![
-                        human(c.log_bytes as i64),
-                        c.name.clone(),
-                        stack_of(c),
-                        c.state.clone(),
-                        c.log_path.clone(),
-                    ])
-                })
-                .collect();
-            f.render_stateful_widget(
-                Table::new(
-                    rows,
-                    [
-                        Constraint::Length(11),
-                        Constraint::Length(26),
-                        Constraint::Length(16),
-                        Constraint::Length(9),
-                        Constraint::Min(20),
-                    ],
-                )
-                .header(hdr(&["size", "container", "stack", "state", "log file"]))
-                .block(block(format!(
-                    " Container logs: {} · t: truncate (keeps the last 10 MiB aside) ",
-                    human(r.logs_total() as i64)
-                )))
-                .row_highlight_style(hl()),
+            let logs = log_containers(r);
+            let cols = [
+                col("size", 11).r(),
+                col("container", 18).flex(),
+                col("stack", 14).p(2),
+                col("state", 8).p(1),
+                col("log file", 16).flex().mid().p(0),
+            ];
+            render_list(
+                f,
+                app,
                 area,
-                state,
+                pn(
+                    "Container logs",
+                    format!(
+                        "{} · t truncates (keeps the last 10 MiB aside)",
+                        human(r.logs_total() as i64)
+                    ),
+                ),
+                lv(&cols, logs.len(), "No container logs."),
+                |i| {
+                    let c = &r.containers[logs[i]];
+                    (
+                        vec![
+                            tx(human(c.log_bytes as i64)),
+                            tx(c.name.clone()),
+                            tx(stack_of(c)),
+                            tx(c.state.clone()),
+                            tx(c.log_path.clone()),
+                        ],
+                        t().text(),
+                    )
+                },
             );
         }
         _ => {
-            let explain = |p: &str| -> &str {
+            let explain = |p: &str| -> &'static str {
                 if p.ends_with("/overlay2") {
                     "image layers and container writable layers"
                 } else if p.ends_with("/volumes") {
@@ -942,39 +911,46 @@ fn draw_docker_list(
                     ""
                 }
             };
-            let rows: Vec<Row> = r
-                .on_disk
-                .iter()
-                .map(|(p, b)| Row::new(vec![human(*b as i64), p.clone(), explain(p).to_string()]))
-                .collect();
-            f.render_stateful_widget(
-                Table::new(rows, [Constraint::Length(11), Constraint::Percentage(50), Constraint::Min(20)])
-                    .header(hdr(&["size", "folder", "what it holds"]))
-                    .block(block(format!(" Docker and containerd storage on disk · build cache {} ({} reclaimable) · b: prune build cache ", human(r.build_cache as i64), human(r.build_cache_reclaimable as i64))))
-                    .row_highlight_style(hl()),
+            let cols = [
+                col("size", 11).r(),
+                col("folder", 20).flex().mid(),
+                col("what it holds", 20).flex().p(1),
+            ];
+            render_list(
+                f,
+                app,
                 area,
-                state,
+                pn(
+                    "Storage on disk",
+                    format!(
+                        "build cache {} ({} reclaimable) · b prunes it",
+                        human(r.build_cache as i64),
+                        human(r.build_cache_reclaimable as i64)
+                    ),
+                ),
+                lv(&cols, r.on_disk.len(), "Nothing measured on disk."),
+                |i| {
+                    let (p, b) = &r.on_disk[i];
+                    (
+                        vec![tx(human(*b as i64)), tx(p.clone()), tx(explain(p))],
+                        t().text(),
+                    )
+                },
             );
         }
     }
 }
 
-fn kv(k: &str, v: String) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{k:<12}"), Style::default().fg(Color::Cyan)),
-        Span::raw(v),
-    ])
-}
-
-fn draw_stack_page(f: &mut Frame, r: &Report, s: &Stack, area: Rect) {
+fn draw_stack_page(f: &mut Frame, app: &App, r: &Report, s: &Stack, area: Rect) {
+    // Images and volumes only when there is room for the services too.
+    let bottom_h = if area.height >= 26 { 8 } else { 0 };
     let parts = Layout::vertical([
-        Constraint::Length(8),
-        Constraint::Min(5),
-        Constraint::Length(8),
+        Constraint::Length(6),
+        Constraint::Min(4),
+        Constraint::Length(bottom_h),
     ])
     .split(area);
     let info = vec![
-        kv("stack", s.name.clone()),
         kv(
             "source",
             s.working_dir
@@ -1004,91 +980,110 @@ fn draw_stack_page(f: &mut Frame, r: &Report, s: &Stack, area: Rect) {
                 human(s.volume_bytes as i64)
             ),
         ),
-        Line::from("keys  t truncate this stack's big logs · Esc back")
-            .style(Style::default().fg(Color::DarkGray)),
     ];
     f.render_widget(
-        Paragraph::new(info).block(Block::default().borders(Borders::ALL).title(" Stack ")),
+        Paragraph::new(info).wrap(Wrap { trim: false }).block(
+            panel(
+                &format!("Stack {}", s.name),
+                "Esc back",
+                parts[0].width,
+                true,
+            )
+            .padding(Padding::horizontal(1)),
+        ),
         parts[0],
     );
-    let crow: Vec<Row> = s
-        .containers
-        .iter()
-        .map(|&i| {
-            let c = &r.containers[i];
-            Row::new(vec![
-                c.service.clone().unwrap_or_else(|| c.name.clone()),
-                c.name.clone(),
-                c.status.clone(),
-                human(c.writable as i64),
-                human(c.log_bytes as i64),
-                c.image.clone(),
-                c.ports.clone(),
-            ])
-        })
-        .collect();
-    f.render_widget(
-        Table::new(
-            crow,
-            [
-                Constraint::Length(16),
-                Constraint::Length(24),
-                Constraint::Length(22),
-                Constraint::Length(10),
-                Constraint::Length(10),
-                Constraint::Length(30),
-                Constraint::Min(10),
-            ],
-        )
-        .header(hdr(&[
-            "service",
-            "container",
-            "status",
-            "writable",
-            "log",
-            "image",
-            "ports",
-        ]))
-        .block(Block::default().borders(Borders::ALL).title(" Services ")),
+    let cols = [
+        col("service", 14),
+        col("container", 18).flex(),
+        col("status", 18).p(2),
+        col("writable", 11).r().p(3),
+        col("log", 11).r().p(3),
+        col("image", 16).flex().p(1),
+        col("ports", 10).flex().p(0),
+    ];
+    render_list(
+        f,
+        app,
         parts[1],
+        panel("Services", "", parts[1].width, false),
+        ListView {
+            list: None,
+            cols: &cols,
+            n: s.containers.len(),
+            sel: 0,
+            empty: "No containers.",
+        },
+        |k| {
+            let c = &r.containers[s.containers[k]];
+            (
+                vec![
+                    tx(c.service.clone().unwrap_or_else(|| c.name.clone())),
+                    tx(c.name.clone()),
+                    tx(c.status.clone()),
+                    tx(human(c.writable as i64)),
+                    tx(human(c.log_bytes as i64)),
+                    tx(c.image.clone()),
+                    tx(c.ports.clone()),
+                ],
+                t().text(),
+            )
+        },
     );
+    if bottom_h == 0 {
+        return;
+    }
     let bottom = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(parts[2]);
-    let irows: Vec<Row> = s
-        .images
-        .iter()
-        .map(|&i| {
-            Row::new(vec![
-                human(r.images[i].unique as i64),
-                r.images[i].name.clone(),
-            ])
-        })
-        .collect();
-    f.render_widget(
-        Table::new(irows, [Constraint::Length(10), Constraint::Min(10)])
-            .header(hdr(&["unique", "image"]))
-            .block(Block::default().borders(Borders::ALL).title(" Images ")),
+    let cols = [col("unique", 11).r(), col("image", 10).flex()];
+    render_list(
+        f,
+        app,
         bottom[0],
+        panel("Images", "", bottom[0].width, false),
+        ListView {
+            list: None,
+            cols: &cols,
+            n: s.images.len(),
+            sel: 0,
+            empty: "",
+        },
+        |k| {
+            let im = &r.images[s.images[k]];
+            (
+                vec![tx(human(im.unique as i64)), tx(im.name.clone())],
+                t().text(),
+            )
+        },
     );
-    let vrows: Vec<Row> = s
-        .volumes
-        .iter()
-        .map(|&v| {
-            Row::new(vec![
-                human(r.volumes[v].size as i64),
-                r.volumes[v]
-                    .compose_name
-                    .clone()
-                    .unwrap_or_else(|| r.volumes[v].name.clone()),
-            ])
-        })
-        .collect();
-    f.render_widget(
-        Table::new(vrows, [Constraint::Length(10), Constraint::Min(10)])
-            .header(hdr(&["size", "volume"]))
-            .block(Block::default().borders(Borders::ALL).title(" Volumes ")),
+    let cols = [col("size", 11).r(), col("volume", 10).flex()];
+    render_list(
+        f,
+        app,
         bottom[1],
+        panel("Volumes", "", bottom[1].width, false),
+        ListView {
+            list: None,
+            cols: &cols,
+            n: s.volumes.len(),
+            sel: 0,
+            empty: "",
+        },
+        |k| {
+            let v = &r.volumes[s.volumes[k]];
+            (
+                vec![
+                    tx(human(v.size as i64)),
+                    tx(v.compose_name.clone().unwrap_or_else(|| v.name.clone())),
+                ],
+                t().text(),
+            )
+        },
     );
+}
+
+fn heading(s: &str) -> Line<'static> {
+    Line::styled(s.to_string(), t().strong())
 }
 
 fn draw_docker_detail(f: &mut Frame, app: &App, r: &Report, sub: usize, i: usize, area: Rect) {
@@ -1097,7 +1092,7 @@ fn draw_docker_detail(f: &mut Frame, app: &App, r: &Report, sub: usize, i: usize
     match sub {
         D_STACKS => {
             if let Some(s) = r.stacks().get(i) {
-                draw_stack_page(f, r, s, area);
+                draw_stack_page(f, app, r, s, area);
             }
             return;
         }
@@ -1110,7 +1105,7 @@ fn draw_docker_detail(f: &mut Frame, app: &App, r: &Report, sub: usize, i: usize
             let Some(c) = ci.and_then(|ci| r.containers.get(ci)) else {
                 return;
             };
-            title = format!(" Container {} ", c.name);
+            title = format!("Container {}", c.name);
             lines.push(kv(
                 "name",
                 format!("{} ({})", c.name, crate::docker::program(c.runtime)),
@@ -1171,7 +1166,7 @@ fn draw_docker_detail(f: &mut Frame, app: &App, r: &Report, sub: usize, i: usize
                 },
             ));
             lines.push(Line::from(""));
-            lines.push(Line::from("mounts").style(Style::default().add_modifier(Modifier::BOLD)));
+            lines.push(heading("mounts"));
             for m in &c.mounts {
                 let vol = r.volume_for_mount(m).map(|v| &r.volumes[v]);
                 lines.push(Line::from(match vol {
@@ -1192,29 +1187,22 @@ fn draw_docker_detail(f: &mut Frame, app: &App, r: &Report, sub: usize, i: usize
             );
             if let Some(Ok(v)) = res {
                 if let Some(advice) = crate::docker::layer_advice(c, v) {
-                    lines.push(
-                        Line::from(format!("advice {advice}"))
-                            .style(Style::default().fg(Color::Yellow)),
-                    );
+                    lines.push(Line::styled(format!("advice {advice}"), t().warn()));
                 }
             }
             lines.push(Line::from(""));
             let rt = crate::docker::program(c.runtime);
-            lines.push(
-                Line::from(format!(
-                    "next   {rt} logs --tail 50 {} · {rt} inspect {}",
-                    c.name, c.name
-                ))
-                .style(Style::default().fg(Color::Cyan)),
-            );
-            lines.push(
-                Line::from("keys   t truncate log · x remove (stopped only) · Esc back")
-                    .style(Style::default().fg(Color::DarkGray)),
-            );
+            lines.push(Line::from(vec![
+                Span::styled(format!("{:<11} ", "next"), t().muted()),
+                Span::styled(
+                    format!("{rt} logs --tail 50 {} · {rt} inspect {}", c.name, c.name),
+                    t().accent(),
+                ),
+            ]));
         }
         D_IMAGES => {
             let Some(im) = r.images.get(i) else { return };
-            title = format!(" Image {} ", im.name);
+            title = format!("Image {}", im.name);
             lines.push(kv("image", im.name.clone()));
             lines.push(kv("id", im.id.clone()));
             lines.push(kv(
@@ -1229,10 +1217,7 @@ fn draw_docker_detail(f: &mut Frame, app: &App, r: &Report, sub: usize, i: usize
             lines.push(kv("created", im.created.clone()));
             lines.push(Line::from(""));
             let users = r.users_of_image(i);
-            lines.push(
-                Line::from(format!("used by {} container(s)", users.len()))
-                    .style(Style::default().add_modifier(Modifier::BOLD)),
-            );
+            lines.push(heading(&format!("used by {} container(s)", users.len())));
             for c in users {
                 let c = &r.containers[c];
                 lines.push(Line::from(format!(
@@ -1243,21 +1228,15 @@ fn draw_docker_detail(f: &mut Frame, app: &App, r: &Report, sub: usize, i: usize
                 )));
             }
             lines.push(Line::from(""));
-            lines.push(
-                Line::from(
-                    "removing an unused image frees its unique size; docker pull brings it back",
-                )
-                .style(Style::default().fg(Color::DarkGray)),
-            );
-            lines.push(
-                Line::from("keys   x remove (unused only) · Esc back")
-                    .style(Style::default().fg(Color::DarkGray)),
-            );
+            lines.push(Line::styled(
+                "Removing an unused image frees its unique size; docker pull brings it back.",
+                t().muted(),
+            ));
         }
         D_VOLUMES => {
             let Some(v) = r.volumes.get(i) else { return };
             title = format!(
-                " Volume {} ",
+                "Volume {}",
                 v.compose_name.clone().unwrap_or_else(|| v.name.clone())
             );
             lines.push(kv("name", v.name.clone()));
@@ -1274,84 +1253,87 @@ fn draw_docker_detail(f: &mut Frame, app: &App, r: &Report, sub: usize, i: usize
             lines.push(kv("on disk", v.mountpoint.clone()));
             lines.push(Line::from(""));
             let users = r.users_of_volume(i);
-            lines.push(
-                Line::from(format!(
-                    "mounted by {} container(s) (docker counts {} links)",
-                    users.len(),
-                    v.links
-                ))
-                .style(Style::default().add_modifier(Modifier::BOLD)),
-            );
+            lines.push(heading(&format!(
+                "mounted by {} container(s) (docker counts {} links)",
+                users.len(),
+                v.links
+            )));
             for c in users {
                 let c = &r.containers[c];
                 lines.push(Line::from(format!("  {}  {}", c.name, c.state)));
             }
             inside_lines("inside the volume", app.v.inside.get(&v.name), &mut lines);
             lines.push(Line::from(""));
-            lines.push(
-                Line::from(
-                    "RISKY: a volume can hold a database or uploads; removing it cannot be undone",
-                )
-                .style(Style::default().fg(Color::Red)),
-            );
-            lines.push(
-                Line::from("keys   x remove (unused only, confirm with D) · Esc back")
-                    .style(Style::default().fg(Color::DarkGray)),
-            );
+            lines.push(Line::styled(
+                "RISKY: a volume can hold a database or uploads; removing it cannot be undone.",
+                t().crit(),
+            ));
         }
         _ => return,
     }
     f.render_widget(
         Paragraph::new(lines)
+            .style(t().text())
             .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title(title)),
+            .block(panel(&title, "Esc back", area.width, true).padding(Padding::horizontal(1))),
         area,
     );
 }
 
-pub(super) fn draw_docker(f: &mut Frame, app: &App, area: Rect, state: &mut TableState) {
+pub(super) fn draw_docker(f: &mut Frame, app: &App, area: Rect) {
     let Some(r) = &app.data.docker else {
-        f.render_widget(
-            Paragraph::new("Docker is not available on this host.")
-                .block(Block::default().borders(Borders::ALL)),
+        app.page.set(1);
+        note_panel(
+            f,
             area,
+            "Docker",
+            "Docker is not available on this host.".into(),
         );
         return;
     };
-    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(4)]).split(area);
-    f.render_widget(
-        Tabs::new(DSUB.to_vec())
-            .select(app.v.dsub)
-            .highlight_style(Style::default().fg(Color::Black).bg(Color::Yellow))
-            .divider("│"),
-        parts[0],
-    );
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(area);
+    // The pages of Docker, switched with ← → or a click.
+    let items: Vec<(String, bool)> = DSUB
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.to_string(), i == app.v.dsub && app.v.ddetail.is_none()))
+        .collect();
+    let lead = "  pages ← → ";
+    let (mut spans, zones) = super::chips(&items, parts[0].x + widgets::width(lead) as u16, 0);
+    spans.insert(0, Span::styled(lead, t().muted()));
+    for (i, (x, w)) in zones.into_iter().enumerate() {
+        if x + w <= parts[0].x + parts[0].width {
+            app.hits
+                .borrow_mut()
+                .push((Rect::new(x, parts[0].y, w, 1), Hit::DSub(i)));
+        }
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), parts[0]);
     if let Some((sub, key)) = &app.v.ddetail {
+        app.page.set(1);
         match docker_index(r, *sub, key) {
             Some(i) => draw_docker_detail(f, app, r, *sub, i, parts[1]),
-            None => f.render_widget(
-                Paragraph::new(format!(
-                    "{key} is no longer there (it changed in the last scan). Esc to go back."
-                ))
-                .block(Block::default().borders(Borders::ALL)),
+            None => note_panel(
+                f,
                 parts[1],
+                "Gone",
+                format!("{key} is no longer there (it changed in the last scan). Esc to go back."),
             ),
         }
         return;
     }
     if app.v.dsub == D_OVERVIEW {
-        draw_docker_overview(f, r, parts[1]);
+        app.page.set(1);
+        draw_docker_overview(f, app, r, parts[1]);
     } else if app.v.dsub == D_IMAGES {
-        let sub_parts =
-            Layout::vertical([Constraint::Length(4), Constraint::Min(4)]).split(parts[1]);
-        draw_image_action_bar(f, r, &app.v.img_picks, sub_parts[0]);
-        draw_docker_list(f, r, app.v.dsub, sub_parts[1], state, &app.v.img_picks);
+        let p = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).split(parts[1]);
+        draw_image_action_bar(f, r, &app.v.img_picks, p[0]);
+        draw_docker_list(f, app, r, app.v.dsub, p[1]);
     } else {
-        draw_docker_list(f, r, app.v.dsub, parts[1], state, &app.v.img_picks);
+        draw_docker_list(f, app, r, app.v.dsub, parts[1]);
     }
 }
 
-/// Walk a container's writable layer or a volume for the detail page.
 fn load_inside(app: &mut App, r: &Report, sub: usize, key: &str) {
     let res = match sub {
         D_CONTAINERS | D_LOGS => r
@@ -1378,7 +1360,7 @@ fn inside_lines(
     lines: &mut Vec<Line<'static>>,
 ) {
     lines.push(Line::from(""));
-    lines.push(Line::from(title.to_string()).style(Style::default().add_modifier(Modifier::BOLD)));
+    lines.push(heading(title));
     match res {
         Some(Ok(v)) if v.is_empty() => lines.push(Line::from("  (empty)")),
         Some(Ok(v)) => {
@@ -1391,18 +1373,12 @@ fn inside_lines(
                 lines.push(Line::from(format!("{indent}{:>10}  {p}", human(*b as i64))));
             }
         }
-        Some(Err(e)) => lines.push(
-            Line::from(format!("  not available: {e}")).style(Style::default().fg(Color::DarkGray)),
-        ),
-        None => lines.push(
-            Line::from("  (open the page again to load)")
-                .style(Style::default().fg(Color::DarkGray)),
-        ),
+        Some(Err(e)) => lines.push(Line::styled(format!("  not available: {e}"), t().muted())),
+        None => lines.push(Line::styled("  (open the page again to load)", t().muted())),
     }
 }
 
-/// The stable name of row `i` in a Docker sub-view.
-fn docker_key(r: &Report, sub: usize, i: usize) -> Option<String> {
+pub(super) fn docker_key(r: &Report, sub: usize, i: usize) -> Option<String> {
     match sub {
         D_STACKS => r.stacks().get(i).map(|s| s.name.clone()),
         D_CONTAINERS => r.containers.get(i).map(|c| c.name.clone()),
@@ -1780,34 +1756,91 @@ pub(crate) fn tail_lines(path: &str, n: usize) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect, state: &mut TableState) {
+pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
     let now = crate::util::now_secs();
     let groups = log_groups(app);
     let rows = log_rows(app, &groups);
-    let parts = Layout::vertical([Constraint::Min(6), Constraint::Length(12)]).split(area);
-    let table_rows: Vec<Row> = rows
-        .iter()
-        .map(|r| match r {
+    let (list, detail) = super::layout::split_detail(area, app.cls.get(), 12, 64);
+    let total: u64 = app.data.logs.iter().map(|l| l.bytes).sum();
+    let name_w = fit(
+        rows.iter().map(|r| match r {
+            LogRow::Group(gi) => groups[*gi].owner.chars().count() + 2,
+            LogRow::File(_, li) => {
+                let p = &app.data.logs[*li].path;
+                p.rsplit('/').next().unwrap_or(p).chars().count() + 4
+            }
+        }),
+        14,
+        44,
+    );
+    let kind_w = fit(
+        rows.iter().map(|r| match r {
+            LogRow::Group(gi) => groups[*gi].category.chars().count(),
+            LogRow::File(_, li) => app.data.logs[*li]
+                .writer
+                .as_deref()
+                .map_or(0, |w| w.chars().count()),
+        }),
+        10,
+        28,
+    );
+    let cols = [
+        col("log group / file", name_w),
+        col("kind / writer", kind_w).p(2),
+        col("size", 11).r(),
+        col("files", 8).r().p(3),
+        col("rotated", 18).r().p(1),
+        col("changed", 7).r().p(2),
+    ];
+    render_list(
+        f,
+        app,
+        list,
+        panel(
+            "Logs",
+            &format!(
+                "{} in {} files · {} groups · journal {}",
+                human(total as i64),
+                app.data.logs.len(),
+                groups.len(),
+                app.data
+                    .journal_bytes
+                    .map(|j| human(j as i64))
+                    .unwrap_or_else(|| "-".into())
+            ),
+            list.width,
+            true,
+        ),
+        ListView {
+            list: Some(List::Screen(LOGS)),
+            cols: &cols,
+            n: rows.len(),
+            sel: app.sel[LOGS],
+            empty: "No logs over 1 MiB were found.",
+        },
+        |k| match &rows[k] {
             LogRow::Group(gi) => {
                 let g = &groups[*gi];
                 let open = app.v.log_open.contains(&g.key);
-                Row::new(vec![
-                    format!("{} {}", if open { "▾" } else { "▸" }, g.owner),
-                    g.category.to_string(),
-                    human(g.total as i64),
-                    if g.files.len() == 1 {
-                        "1 file".to_string()
-                    } else {
-                        format!("{} files", g.files.len())
-                    },
-                    if g.rotated > 0 {
-                        format!("{} rotated", human(g.rotated as i64))
-                    } else {
-                        String::new()
-                    },
-                    crate::insight::age_text(g.newest, now),
-                ])
-                .style(Style::default().add_modifier(Modifier::BOLD))
+                (
+                    vec![
+                        tx(format!("{} {}", if open { "▾" } else { "▸" }, g.owner)),
+                        tx(g.category),
+                        tx(human(g.total as i64)),
+                        tx(if g.files.len() == 1 {
+                            "1 file".to_string()
+                        } else {
+                            format!("{} files", g.files.len())
+                        }),
+                        tx(if g.rotated > 0 {
+                            format!("{} rotated", human(g.rotated as i64))
+                        } else {
+                            String::new()
+                        }),
+                        tx(crate::insight::age_text(g.newest, now)),
+                    ],
+                    t().strong(),
+                )
             }
             LogRow::File(_, li) => {
                 let l = &app.data.logs[*li];
@@ -1818,65 +1851,24 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect, state: &mut TableS
                 } else {
                     "active"
                 };
-                Row::new(vec![
-                    format!("    {}", l.path.rsplit('/').next().unwrap_or(&l.path)),
-                    l.writer.clone().unwrap_or_default(),
-                    human(l.bytes as i64),
-                    state.to_string(),
-                    String::new(),
-                    crate::insight::age_text(l.mtime, now),
-                ])
-                .style(Style::default().fg(if l.rotated {
-                    Color::DarkGray
-                } else {
-                    Color::Reset
-                }))
+                (
+                    vec![
+                        tx(format!(
+                            "    {}",
+                            l.path.rsplit('/').next().unwrap_or(&l.path)
+                        )),
+                        tx(l.writer.clone().unwrap_or_default()),
+                        tx(human(l.bytes as i64)),
+                        tx(state),
+                        tx(""),
+                        tx(crate::insight::age_text(l.mtime, now)),
+                    ],
+                    if l.rotated { t().muted() } else { t().text() },
+                )
             }
-        })
-        .collect();
-    let total: u64 = app.data.logs.iter().map(|l| l.bytes).sum();
-    let widths = [
-        fit(
-            rows.iter().map(|r| match r {
-                LogRow::Group(gi) => groups[*gi].owner.chars().count() + 2,
-                LogRow::File(_, li) => {
-                    let p = &app.data.logs[*li].path;
-                    p.rsplit('/').next().unwrap_or(p).chars().count() + 4
-                }
-            }),
-            14,
-            44,
-        ),
-        fit(
-            rows.iter().map(|r| match r {
-                LogRow::Group(gi) => groups[*gi].category.chars().count(),
-                LogRow::File(_, li) => app.data.logs[*li]
-                    .writer
-                    .as_deref()
-                    .map_or(0, |w| w.chars().count()),
-            }),
-            10,
-            28,
-        ),
-        Constraint::Length(11),
-        Constraint::Length(10),
-        Constraint::Length(19),
-        Constraint::Min(5),
-    ];
-    f.render_stateful_widget(
-        Table::new(table_rows, widths)
-            .header(hdr(&["log group / file", "kind / writer", "size", "files", "rotated", "changed"]))
-            .block(Block::default().borders(Borders::ALL).title(format!(
-                " Logs: {} in {} files, {} groups · journal {} · Enter opens a group · t truncate · r remove rotated · v vacuum journal ",
-                human(total as i64),
-                app.data.logs.len(),
-                groups.len(),
-                app.data.journal_bytes.map(|j| human(j as i64)).unwrap_or_else(|| "-".into())
-            )))
-            .row_highlight_style(hl()),
-        parts[0],
-        state,
+        },
     );
+    let Some(detail) = detail else { return };
     let sel = app.sel[LOGS].min(rows.len().saturating_sub(1));
     let mut lines: Vec<Line> = Vec::new();
     match rows.get(sel) {
@@ -1919,10 +1911,10 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect, state: &mut TableS
                     writers.into_iter().collect::<Vec<_>>().join(", ")
                 },
             ));
-            lines.push(
-                Line::from("Enter to see its files · r remove its rotated copies")
-                    .style(Style::default().fg(Color::DarkGray)),
-            );
+            lines.push(Line::styled(
+                "Enter shows its files · x removes its rotated copies",
+                t().muted(),
+            ));
         }
         Some(LogRow::File(gi, li)) => {
             let l = &app.data.logs[*li];
@@ -1951,33 +1943,25 @@ pub(super) fn draw_logs(f: &mut Frame, app: &App, area: Rect, state: &mut TableS
             lines.push(kv(
                 "safety",
                 if l.protected {
-                    "security or accounting log: dux never touches it".into()
+                    "security or accounting log: dux never touches it".to_string()
                 } else if crate::cleanup::is_binary_log(std::path::Path::new(&l.path)) {
-                    "binary journal: shrink with v (journalctl --vacuum-size)".into()
+                    "binary journal: shrink with v (journalctl --vacuum-size)".to_string()
                 } else if l.rotated {
-                    "SAFE to remove (r)".to_string()
+                    "SAFE to remove (x)".to_string()
                 } else {
                     "CAUTION: t truncates it in place and keeps the last 10 MiB aside".to_string()
                 },
             ));
-            lines.push(
-                Line::from("last lines").style(Style::default().add_modifier(Modifier::BOLD)),
-            );
-            for t in tail_lines(&l.path, 5) {
-                lines.push(Line::from(format!("  {t}")).style(Style::default().fg(Color::Gray)));
+            lines.push(heading("last lines"));
+            for t_ in tail_lines(&l.path, 5) {
+                lines.push(Line::styled(format!("  {t_}"), t().muted()));
             }
         }
-        None => lines.push(Line::from("No logs over 1 MiB were found.")),
+        None => lines.push(Line::styled("No logs over 1 MiB were found.", t().muted())),
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title(" Details ")),
-        parts[1],
-    );
+    detail_panel(f, detail, "Details", lines);
 }
 
-/// Truncate an active text log, keeping its last 10 MiB aside.
 pub(crate) fn log_truncate_item(l: &LogFile) -> Result<Item, String> {
     if l.protected || l.rotated || crate::cleanup::is_binary_log(std::path::Path::new(&l.path)) {
         return Err("only active text logs can be truncated".into());
@@ -2046,7 +2030,7 @@ fn log_action(app: &App, code: KeyCode) -> Result<Option<(Vec<Item>, bool)>, Str
             };
             Ok(Some((vec![log_truncate_item(&app.data.logs[*li])?], false)))
         }
-        KeyCode::Char('r') => {
+        KeyCode::Char('x') => {
             let files: Vec<usize> = match sel {
                 Some(LogRow::Group(gi)) => groups[*gi].files.clone(),
                 Some(LogRow::File(_, li)) => vec![*li],
@@ -2131,82 +2115,24 @@ fn proj_rows(app: &App) -> Vec<ProjRow> {
 }
 
 /// A column as wide as its widest cell, between `min` and `max`.
-pub(crate) fn fit(cells: impl Iterator<Item = usize>, min: u16, max: u16) -> Constraint {
-    Constraint::Length((cells.max().unwrap_or(0) as u16).clamp(min, max))
+/// A column as wide as its widest cell, between `min` and `max`.
+pub(crate) fn fit(cells: impl Iterator<Item = usize>, min: u16, max: u16) -> u16 {
+    (cells.max().unwrap_or(0).min(usize::from(u16::MAX)) as u16).clamp(min, max)
 }
 
 /// The cells of a "+N small" row: "+ 3 small projects", "under 1 MiB", size.
-pub(crate) fn small_cells(n: usize, bytes: u64, what: &str) -> Vec<String> {
+pub(crate) fn small_cells(n: usize, bytes: u64, what: &str) -> Vec<Cx> {
     vec![
-        format!("  + {n} small {what}"),
-        "each under 1 MiB".into(),
-        human(bytes as i64),
+        tx(format!("  + {n} small {what}")),
+        tx("each under 1 MiB"),
+        tx(human(bytes as i64)),
     ]
 }
 
-pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect, state: &mut TableState) {
+pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect) {
     let now = crate::util::now_secs();
     let rows = proj_rows(app);
-    let parts = Layout::vertical([Constraint::Min(6), Constraint::Length(9)]).split(area);
-    let trows: Vec<Row> = rows
-        .iter()
-        .map(|r| match r {
-            ProjRow::Group(k, v) => {
-                let ps = || v.iter().map(|&i| &app.data.projects[i]);
-                Row::new(vec![
-                    format!(
-                        "{} {k}",
-                        if app.v.proj_open.contains(k) {
-                            "▾"
-                        } else {
-                            "▸"
-                        }
-                    ),
-                    if v.len() == 1 {
-                        "1 project".to_string()
-                    } else {
-                        format!("{} projects", v.len())
-                    },
-                    human(ps().map(|p| p.total).sum::<u64>() as i64),
-                    human(ps().map(|p| p.artifacts).sum::<u64>() as i64),
-                    human(ps().map(|p| p.git).sum::<u64>() as i64),
-                    String::new(),
-                    String::new(),
-                ])
-                .style(Style::default().add_modifier(Modifier::BOLD))
-            }
-            ProjRow::Project(i) => {
-                let p = &app.data.projects[*i];
-                let idle = (now - p.last_activity).max(0) / 86_400;
-                Row::new(vec![
-                    format!("    {}", p.name),
-                    p.type_label(),
-                    human(p.total as i64),
-                    human(p.artifacts as i64),
-                    human(p.git as i64),
-                    format!("{idle}d"),
-                    // The place is on its group row: show the rest.
-                    match p.path.strip_prefix(&proj_location(&p.path)) {
-                        Some(r) if !r.is_empty() => format!("…{r}"),
-                        _ => p.path.clone(),
-                    },
-                ])
-                .style(Style::default().fg(
-                    if p.artifacts > 100 << 20 && idle > 30 {
-                        Color::Yellow
-                    } else {
-                        Color::Reset
-                    },
-                ))
-            }
-            ProjRow::Small(k, n, b) => Row::new(small_cells(
-                *n,
-                *b,
-                if k == "places" { "places" } else { "projects" },
-            ))
-            .style(Style::default().fg(Color::DarkGray)),
-        })
-        .collect();
+    let (list, detail) = super::layout::split_detail(area, app.cls.get(), 8, 60);
     let reclaim: u64 = app.data.projects.iter().map(|p| p.artifacts).sum();
     let places: BTreeSet<String> = app
         .data
@@ -2220,36 +2146,118 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect, state: &mut Ta
             _ => None,
         })
     };
-    let widths = [
-        fit(
-            rows.iter().map(|r| match r {
-                ProjRow::Group(k, _) => k.chars().count() + 2,
-                ProjRow::Project(i) => app.data.projects[*i].name.chars().count() + 4,
-                ProjRow::Small(..) => 0,
-            }),
-            12,
-            40,
+    let cols = [
+        col(
+            "project",
+            fit(
+                rows.iter().map(|r| match r {
+                    ProjRow::Group(k, _) => k.chars().count() + 2,
+                    ProjRow::Project(i) => app.data.projects[*i].name.chars().count() + 4,
+                    ProjRow::Small(..) => 20,
+                }),
+                12,
+                40,
+            ),
         ),
-        fit(shown().map(|p| p.type_label().chars().count()), 12, 40),
-        Constraint::Length(11),
-        Constraint::Length(12),
-        Constraint::Length(10),
-        Constraint::Length(6),
-        Constraint::Min(16),
+        col(
+            "type",
+            fit(shown().map(|p| p.type_label().chars().count()), 12, 30),
+        )
+        .p(2),
+        col("total", 11).r(),
+        col("build/cache", 11).r().p(3),
+        col("git", 11).r().p(1),
+        col("idle", 6).r().p(2),
+        col("path", 16).flex().mid().p(0),
     ];
-    f.render_stateful_widget(
-        Table::new(trows, widths)
-            .header(hdr(&["project", "type", "total", "build/cache", "git", "idle", "path"]))
-            .block(Block::default().borders(Borders::ALL).title(format!(
-                " Projects: {} in {} places · {} rebuildable build output · Enter opens a place, then a project ",
+    render_list(
+        f,
+        app,
+        list,
+        panel(
+            "Projects",
+            &format!(
+                "{} in {} places · {} rebuildable",
                 app.data.projects.len(),
                 places.len(),
                 human(reclaim as i64)
-            )))
-            .row_highlight_style(hl()),
-        parts[0],
-        state,
+            ),
+            list.width,
+            true,
+        ),
+        ListView {
+            list: Some(List::Screen(PROJECTS)),
+            cols: &cols,
+            n: rows.len(),
+            sel: app.sel[PROJECTS],
+            empty: "No projects found.",
+        },
+        |k| match &rows[k] {
+            ProjRow::Group(key, v) => {
+                let ps = || v.iter().map(|&i| &app.data.projects[i]);
+                (
+                    vec![
+                        tx(format!(
+                            "{} {key}",
+                            if app.v.proj_open.contains(key) {
+                                "▾"
+                            } else {
+                                "▸"
+                            }
+                        )),
+                        tx(if v.len() == 1 {
+                            "1 project".to_string()
+                        } else {
+                            format!("{} projects", v.len())
+                        }),
+                        tx(human(ps().map(|p| p.total).sum::<u64>() as i64)),
+                        tx(human(ps().map(|p| p.artifacts).sum::<u64>() as i64)),
+                        tx(human(ps().map(|p| p.git).sum::<u64>() as i64)),
+                        tx(""),
+                        tx(""),
+                    ],
+                    t().strong(),
+                )
+            }
+            ProjRow::Project(i) => {
+                let p = &app.data.projects[*i];
+                let idle = (now - p.last_activity).max(0) / 86_400;
+                (
+                    vec![
+                        tx(format!("    {}", p.name)),
+                        tx(p.type_label()),
+                        tx(human(p.total as i64)),
+                        tx(human(p.artifacts as i64)),
+                        tx(human(p.git as i64)),
+                        tx(format!("{idle}d")),
+                        // The place is on its group row: show the rest.
+                        tx(match p.path.strip_prefix(&proj_location(&p.path)) {
+                            Some(r) if !r.is_empty() => format!("…{r}"),
+                            _ => p.path.clone(),
+                        }),
+                    ],
+                    if p.artifacts > 100 << 20 && idle > 30 {
+                        t().warn()
+                    } else {
+                        t().text()
+                    },
+                )
+            }
+            ProjRow::Small(key, n, b) => (
+                small_cells(
+                    *n,
+                    *b,
+                    if key == "places" {
+                        "places"
+                    } else {
+                        "projects"
+                    },
+                ),
+                t().muted(),
+            ),
+        },
     );
+    let Some(detail) = detail else { return };
     let lines: Vec<Line> = match rows.get(app.sel[PROJECTS]) {
         Some(ProjRow::Project(i)) => {
             let p = &app.data.projects[*i];
@@ -2316,28 +2324,31 @@ pub(super) fn draw_projects(f: &mut Frame, app: &App, area: Rect, state: &mut Ta
         Some(ProjRow::Small(..)) => vec![Line::from(
             "Places and projects under 1 MiB are folded into this row. Enter shows them.",
         )],
-        None => vec![Line::from("No projects found.")],
+        None => vec![Line::styled("No projects found.", t().muted())],
     };
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).title(" Details ")),
-        parts[1],
-    );
+    detail_panel(f, detail, "Details", lines);
 }
 
 // ------------------------------------------------------------- overview ----
 
-/// One group on the Overview: (screen, name, bytes, what is biggest in it).
+/// One group on the Overview: its screen, name, size, what is biggest in
+/// it (name, bytes; biggest first) and a one-line note.
 pub(super) struct GroupRow {
     pub screen: usize,
     pub name: &'static str,
     pub bytes: u64,
-    pub biggest: String,
+    pub top: Vec<(String, u64)>,
+    pub note: String,
 }
 
 fn docker_total(r: &Report) -> u64 {
     r.images_total() + r.writable_total() + r.logs_total() + r.volumes_total() + r.build_cache
+}
+
+fn top3(mut v: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    v.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+    v.truncate(3);
+    v
 }
 
 /// The groups of view 3 with their sizes, biggest first.
@@ -2350,12 +2361,17 @@ pub(super) fn overview_rows(app: &App) -> Vec<GroupRow> {
                 screen: DOCKER,
                 name: "Docker",
                 bytes: docker_total(r),
-                biggest: format!(
-                    "images {} · volumes {} ({} unused) · build cache {}",
-                    human(r.images_total() as i64),
-                    human(r.volumes_total() as i64),
-                    human(unused as i64),
-                    human(r.build_cache as i64)
+                top: top3(vec![
+                    ("images".into(), r.images_total()),
+                    ("volumes".into(), r.volumes_total()),
+                    ("writable layers".into(), r.writable_total()),
+                    ("container logs".into(), r.logs_total()),
+                    ("build cache".into(), r.build_cache),
+                ]),
+                note: format!(
+                    "{} containers · {} unused in volumes",
+                    r.containers.len(),
+                    human(unused as i64)
                 ),
             });
         }
@@ -2363,63 +2379,59 @@ pub(super) fn overview_rows(app: &App) -> Vec<GroupRow> {
             screen: DOCKER,
             name: "Docker",
             bytes: 0,
-            biggest: "Docker or Podman not found".into(),
+            top: Vec::new(),
+            note: "Docker or Podman not found".into(),
         }),
     }
     let mut places: BTreeMap<String, u64> = BTreeMap::new();
     for p in &app.data.projects {
         *places.entry(proj_location(&p.path)).or_default() += p.total;
     }
-    let mut places: Vec<(String, u64)> = places.into_iter().collect();
-    places.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
     let build: u64 = app.data.projects.iter().map(|p| p.artifacts).sum();
     v.push(GroupRow {
         screen: PROJECTS,
         name: "Projects",
         bytes: app.data.projects.iter().map(|p| p.total).sum(),
-        biggest: format!(
-            "{} places; biggest {} · {} rebuildable build output",
+        note: format!(
+            "{} projects in {} places · {} rebuildable",
+            app.data.projects.len(),
             places.len(),
-            places
-                .iter()
-                .take(2)
-                .map(|(k, b)| format!("{k} {}", human(*b as i64)))
-                .collect::<Vec<_>>()
-                .join(", "),
             human(build as i64)
         ),
+        top: top3(places.into_iter().collect()),
     });
     v.push(GroupRow {
         screen: SERVICES,
         name: "Services",
         bytes: app.data.services.iter().map(|s| s.total).sum(),
-        biggest: app
-            .data
-            .services
-            .iter()
-            .take(3)
-            .map(|s| format!("{} {}", s.name, human(s.total as i64)))
-            .collect::<Vec<_>>()
-            .join(", "),
+        top: top3(
+            app.data
+                .services
+                .iter()
+                .map(|s| (s.name.clone(), s.total))
+                .collect(),
+        ),
+        note: format!("{} running services", app.data.services.len()),
     });
     let groups = log_groups(app);
     v.push(GroupRow {
         screen: LOGS,
         name: "Logs",
         bytes: app.data.logs.iter().map(|l| l.bytes).sum(),
-        biggest: groups
-            .iter()
-            .take(3)
-            .map(|g| format!("{} {}", g.owner, human(g.total as i64)))
-            .collect::<Vec<_>>()
-            .join(", "),
+        top: top3(groups.iter().map(|g| (g.owner.clone(), g.total)).collect()),
+        note: format!(
+            "{} files · journal {}",
+            app.data.logs.len(),
+            app.data
+                .journal_bytes
+                .map(|j| human(j as i64))
+                .unwrap_or_else(|| "-".into())
+        ),
     });
     v.sort_by_key(|g| std::cmp::Reverse(g.bytes));
     v
 }
 
-/// Space the Services group counts that Docker counts too: service data
-/// folders inside Docker's or containerd's data roots.
 pub(super) fn docker_in_services(app: &App) -> u64 {
     let Some(r) = &app.data.docker else {
         return 0;
@@ -2438,8 +2450,22 @@ pub(super) fn docker_in_services(app: &App) -> u64 {
         .sum()
 }
 
-pub(super) fn draw_overview(f: &mut Frame, app: &App, area: Rect, state: &mut TableState) {
+/// The letter that opens a group.
+fn group_key(screen: usize) -> char {
+    match screen {
+        DOCKER => 'd',
+        PROJECTS => 'p',
+        SERVICES => 's',
+        _ => 'l',
+    }
+}
+
+/// Usage by group (spec UI-7): one card per group with its size, its share
+/// of the disk used and its three biggest parts; 3 cards a row when wide,
+/// 2 when medium, 1 when narrow (2 when there is no height for 1).
+pub(super) fn draw_overview(f: &mut Frame, app: &App, area: Rect) {
     let rows = overview_rows(app);
+    app.page.set(rows.len().max(1));
     let used = app
         .data
         .disks
@@ -2447,70 +2473,98 @@ pub(super) fn draw_overview(f: &mut Frame, app: &App, area: Rect, state: &mut Ta
         .find(|d| d.path == app.root)
         .map(|d| d.usage.used)
         .unwrap_or(0);
-    let parts = Layout::vertical([Constraint::Min(6), Constraint::Length(6)]).split(area);
-    let trows: Vec<Row> = rows
-        .iter()
-        .map(|g| {
-            let key = match g.screen {
-                DOCKER => "d",
-                PROJECTS => "p",
-                SERVICES => "s",
-                _ => "l",
-            };
-            Row::new(vec![
-                format!("{key}  {}", g.name),
-                human(g.bytes as i64),
-                if used > 0 {
-                    format!("{:>5.1}%", g.bytes as f64 * 100.0 / used as f64)
-                } else {
-                    String::new()
-                },
-                g.biggest.clone(),
-            ])
-        })
-        .collect();
-    f.render_stateful_widget(
-        Table::new(
-            trows,
-            [
-                Constraint::Length(14),
-                Constraint::Length(11),
-                Constraint::Length(8),
-                Constraint::Min(20),
-            ],
-        )
-        .header(hdr(&["group", "size", "of used", "biggest in it"]))
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " Usage by group on {} ({} used) · Enter or the letter opens a group ",
-            app.root,
-            human(used as i64)
-        )))
-        .row_highlight_style(hl()),
-        parts[0],
-        state,
-    );
-    let mut lines = vec![Line::from(
-        "Groups overlap, so they do not add up to the disk: a project's logs are also under Logs, a service's data folders may hold Docker's data.",
-    )];
     let both = docker_in_services(app);
-    if both > 0 {
-        lines.push(Line::from(format!(
-            "{} of the Services total is Docker's and containerd's data, which Docker counts too.",
-            human(both as i64)
-        )));
+    let note_h: u16 = if both > 0 { 5 } else { 4 };
+    let mut ncol: usize = match app.cls.get() {
+        Class::Wide => 3,
+        Class::Medium => 2,
+        Class::Narrow => 1,
+    };
+    if ncol == 1 && usize::from(area.height) < rows.len() * 4 {
+        ncol = 2;
     }
-    lines.push(
-        Line::from("Everything else on the disk: 1 Disk usage. What can be cleaned: 4 Cleanup.")
-            .style(Style::default().fg(Color::DarkGray)),
-    );
-    f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" About these numbers "),
-        ),
-        parts[1],
-    );
+    let nrow = rows.len().div_ceil(ncol).max(1) as u16;
+    let show_note = area.height >= nrow * 4 + note_h;
+    let cards_h = area.height - if show_note { note_h } else { 0 };
+    let card_h = (cards_h / nrow).clamp(3, 8);
+    let sel = app.sel[OVERVIEW].min(rows.len().saturating_sub(1));
+    for (r, chunk) in rows.chunks(ncol).enumerate() {
+        let y = area.y + r as u16 * card_h;
+        if y + card_h > area.y + area.height {
+            break;
+        }
+        let line = Rect::new(area.x, y, area.width, card_h);
+        let cells = Layout::horizontal(vec![Constraint::Ratio(1, ncol as u32); ncol]).split(line);
+        for (c, g) in chunk.iter().enumerate() {
+            let i = r * ncol + c;
+            draw_card(f, app, cells[c], g, used, i == sel);
+            app.hits.borrow_mut().push((cells[c], Hit::Card(i)));
+        }
+    }
+    if show_note {
+        let y = area.y + nrow * card_h;
+        let r = Rect::new(area.x, y, area.width, note_h.min(area.y + area.height - y));
+        let mut lines = vec![Line::from(
+            "Groups overlap, so they do not add up to the disk: a project's logs are also under Logs, a service's data folders may hold Docker's data.",
+        )];
+        if both > 0 {
+            lines.push(Line::from(format!(
+                "{} of the Services total is Docker's and containerd's data, which Docker counts too.",
+                human(both as i64)
+            )));
+        }
+        lines.push(Line::styled(
+            "Everything else on the disk: 1 Disk usage. What can be cleaned: 4 Cleanup.",
+            t().muted(),
+        ));
+        detail_panel(f, r, "About these numbers", lines);
+    }
+}
+
+fn draw_card(f: &mut Frame, app: &App, area: Rect, g: &GroupRow, used: u64, focus: bool) {
+    let title = format!("{} {}", group_key(g.screen), g.name);
+    let block = panel(&title, &human(g.bytes as i64), area.width, focus);
+    let block = if focus {
+        block.title_style(t().selected())
+    } else {
+        block
+    };
+    let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width < 4 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    let mut lines = Vec::new();
+    let pct = if used > 0 { pct_of(g.bytes, used) } else { 0.0 };
+    let label = format!("{pct:>5.1}% of used ");
+    let mut spans = vec![Span::styled(label.clone(), t().strong())];
+    spans.extend(bar_spans(
+        pct / 100.0,
+        w.saturating_sub(label.len()),
+        t().accent(),
+    ));
+    lines.push(Line::from(spans));
+    let room = usize::from(inner.height).saturating_sub(1);
+    let items = room.min(3).min(g.top.len().max(1));
+    if g.top.is_empty() && room > 0 {
+        lines.push(Line::styled(widgets::trunc_end(&g.note, w), t().muted()));
+    } else {
+        for (name, b) in g.top.iter().take(items) {
+            let size = human(*b as i64);
+            let nw = w.saturating_sub(size.len() + 1);
+            lines.push(Line::from(vec![
+                Span::styled(widgets::pad(&widgets::printable(name), nw), t().text()),
+                Span::raw(" "),
+                Span::styled(size, t().text()),
+            ]));
+        }
+        if room > items && !g.note.is_empty() {
+            lines.push(Line::styled(widgets::trunc_end(&g.note, w), t().muted()));
+        }
+    }
+    let _ = app;
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 // -------------------------------------------------------------- history ----
@@ -2563,11 +2617,13 @@ pub(crate) fn load_history() -> Vec<HistoryRow> {
     v
 }
 
-pub(super) fn draw_history(f: &mut Frame, app: &mut App, area: Rect, state: &mut TableState) {
+pub(super) fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
     if app.v.history_at.is_none_or(|t| t.elapsed().as_secs() >= 5) {
         app.v.history = load_history();
         app.v.history_at = Some(Instant::now());
+        app.clamp_sel(HISTORY);
     }
+    let app = &*app;
     let now = crate::util::now_secs();
     let freed: i64 = app
         .v
@@ -2576,59 +2632,89 @@ pub(super) fn draw_history(f: &mut Frame, app: &mut App, area: Rect, state: &mut
         .filter(|h| h.ok.is_none())
         .map(|h| h.bytes)
         .sum();
-    let rows: Vec<Row> = app
-        .v
-        .history
-        .iter()
-        .map(|h| {
-            let (mark, c) = match h.ok {
-                Some(true) => ("done", Color::Green),
-                Some(false) => ("FAILED", Color::Red),
-                None => ("batch", Color::Cyan),
+    let (list, detail) = super::layout::split_detail(area, app.cls.get(), 6, 60);
+    let cols = [
+        col("when", 9).r(),
+        col("result", 7),
+        col("freed", 18).r().p(2),
+        col("action", 20).flex(),
+        col("note", 12).flex().p(1),
+    ];
+    render_list(
+        f,
+        app,
+        list,
+        panel(
+            "History",
+            &format!(
+                "batches freed {} measured · {}",
+                human(freed),
+                crate::cleanup::AUDIT_LOG
+            ),
+            list.width,
+            true,
+        ),
+        ListView {
+            list: Some(List::Screen(HISTORY)),
+            cols: &cols,
+            n: app.v.history.len(),
+            sel: app.sel[HISTORY],
+            empty: "dux has not changed anything on this host yet.",
+        },
+        |i| {
+            let h = &app.v.history[i];
+            let (mark, style) = match h.ok {
+                Some(true) => ("done", t().ok()),
+                Some(false) => ("FAILED", t().crit()),
+                None => ("batch", t().accent()),
             };
-            Row::new(vec![
-                format!("{} ago", crate::insight::age_text(h.t, now)),
-                mark.to_string(),
-                // A step records what it was expected to free; a batch line
-                // records what was measured on disk.
-                if h.ok.is_none() {
-                    format!("{} measured", human(h.bytes))
-                } else {
-                    format!("~{} expected", human(h.bytes))
-                },
-                h.what.clone(),
-                h.note.clone(),
-            ])
-            .style(Style::default().fg(c))
-        })
-        .collect();
-    f.render_stateful_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Length(10),
-                Constraint::Length(7),
-                Constraint::Length(22),
-                Constraint::Percentage(50),
-                Constraint::Min(10),
-            ],
-        )
-        .header(hdr(&["when", "result", "freed", "action", "note"]))
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " History: every action dux took ({}) · batches freed {} measured on disk ",
-            crate::cleanup::AUDIT_LOG,
-            human(freed)
-        )))
-        .row_highlight_style(hl()),
-        area,
-        state,
+            (
+                vec![
+                    tx(format!("{} ago", crate::insight::age_text(h.t, now))),
+                    tx(mark),
+                    // A step records what it was expected to free; a batch
+                    // line records what was measured on disk.
+                    tx(if h.ok.is_none() {
+                        format!("{} measured", human(h.bytes))
+                    } else {
+                        format!("~{} expected", human(h.bytes))
+                    }),
+                    tx(h.what.clone()),
+                    tx(h.note.clone()),
+                ],
+                style,
+            )
+        },
     );
+    if let Some(d) = detail {
+        let lines = match app.v.history.get(app.sel[HISTORY]) {
+            Some(h) => vec![
+                kv(
+                    "when",
+                    format!("{} ago", crate::insight::age_text(h.t, now)),
+                ),
+                kv("action", h.what.clone()),
+                kv(
+                    "result",
+                    match h.ok {
+                        Some(true) => "done".to_string(),
+                        Some(false) => "FAILED".to_string(),
+                        None => "batch total".to_string(),
+                    },
+                ),
+                kv("freed", human(h.bytes)),
+                kv("note", h.note.clone()),
+            ],
+            None => vec![Line::styled("Nothing recorded yet.", t().muted())],
+        };
+        detail_panel(f, d, "Entry", lines);
+    }
 }
 
 // ----------------------------------------------------------------- keys ----
 
-pub(super) fn rows(app: &App) -> usize {
-    match app.tab {
+pub(super) fn rows(app: &App, screen: usize) -> usize {
+    match screen {
         DOCKER => app
             .data
             .docker
@@ -2639,6 +2725,23 @@ pub(super) fn rows(app: &App) -> usize {
         OVERVIEW => overview_rows(app).len(),
         HISTORY => app.v.history.len(),
         _ => 0,
+    }
+}
+
+/// Switch the Docker page, remembering where the cursor was on each.
+pub(super) fn set_dsub(app: &mut App, sub: usize) {
+    app.v.dsel[app.v.dsub] = app.sel[DOCKER];
+    app.v.dsub = sub % DSUB.len();
+    app.sel[DOCKER] = app.v.dsel[app.v.dsub];
+    app.clamp_sel(DOCKER);
+}
+
+/// Keep the remembered Docker cursors on rows that exist after new data.
+pub(super) fn clamp(app: &mut App) {
+    if let Some(r) = &app.data.docker {
+        for (sub, sel) in app.v.dsel.iter_mut().enumerate() {
+            *sel = (*sel).min(docker_rows(r, sub).saturating_sub(1));
+        }
     }
 }
 
@@ -2671,7 +2774,7 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
         && matches!(app.tab, DOCKER | LOGS | PROJECTS)
         && matches!(
             code,
-            KeyCode::Char('t' | 'x' | 'b' | 'r' | 'v' | 'u' | 'A' | 'a') | KeyCode::Enter
+            KeyCode::Char('t' | 'x' | 'b' | 'v' | 'u' | 'A' | 'a') | KeyCode::Enter
         )
     {
         app.message = "Scanning; actions are available when the scan finishes.".into();
@@ -2682,6 +2785,8 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
             let Some(r) = app.data.docker.clone() else {
                 return false;
             };
+            // A detail page handles its own keys only: q, digits, Tab, ?
+            // and the group letters work there as everywhere.
             if app.v.ddetail.is_some() {
                 match code {
                     KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => app.v.ddetail = None,
@@ -2692,7 +2797,8 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
                             None => app.message = format!("{key} is no longer there; nothing done"),
                         }
                     }
-                    _ => {}
+                    KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {}
+                    _ => return false,
                 }
                 return true;
             }
@@ -2767,13 +2873,12 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
                 }
                 KeyCode::Right | KeyCode::Left => {
                     let n = DSUB.len();
-                    app.v.dsel[app.v.dsub] = app.sel[DOCKER];
-                    app.v.dsub = if code == KeyCode::Right {
-                        (app.v.dsub + 1) % n
+                    let to = if code == KeyCode::Right {
+                        app.v.dsub + 1
                     } else {
-                        (app.v.dsub + n - 1) % n
+                        app.v.dsub + n - 1
                     };
-                    app.sel[DOCKER] = app.v.dsel[app.v.dsub];
+                    set_dsub(app, to);
                     true
                 }
                 KeyCode::Enter if app.v.dsub != D_OVERVIEW && app.v.dsub != D_STORAGE => {
@@ -2812,7 +2917,7 @@ pub(super) fn key(app: &mut App, code: KeyCode) -> bool {
                 }
                 true
             }
-            KeyCode::Char('t' | 'r' | 'v') => {
+            KeyCode::Char('t' | 'x' | 'v') => {
                 let a = log_action(app, code);
                 run_or_say(app, a);
                 true
@@ -3203,15 +3308,8 @@ mod tests {
             .img_picks
             .insert(image_pick_key(&app.data.docker.as_ref().unwrap().images[1]));
         let mut term = Terminal::new(TestBackend::new(130, 35)).unwrap();
-        term.draw(|f| {
-            super::draw_docker(
-                f,
-                &app,
-                f.area(),
-                &mut ratatui::widgets::TableState::default(),
-            )
-        })
-        .unwrap();
+        term.draw(|f| super::draw_docker(f, &app, f.area()))
+            .unwrap();
         let buf = term.backend().buffer();
         let mut text = String::new();
         for y in 0..35 {
